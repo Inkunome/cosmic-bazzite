@@ -1617,9 +1617,12 @@ def cmd_eww_build(root):
         err(e)
     for e in containerfile_errors(read(root, "Containerfile")):
         err(e)
-    for e in eww_script_errors(read(root, EWW_SCRIPT),
-                               lambda rel: os.path.isfile(os.path.join(root, "build_files", rel))):
-        err(e)
+    if not os.path.isfile(os.path.join(root, EWW_SCRIPT)):
+        err(f"{EWW_SCRIPT} is missing: nothing builds the widget program")
+    else:
+        for e in eww_script_errors(read(root, EWW_SCRIPT),
+                                   lambda rel: os.path.isfile(os.path.join(root, "build_files", rel))):
+            err(e)
     finish(f"{len(EWW_SELF_TESTS)} self-test cases judged right; the widget program comes from no package repository, "
            "and is built in its own stage on the image's base from a commit pinned by its full hash, a checked digest, "
            "the repository's patch and the source's lock file")
