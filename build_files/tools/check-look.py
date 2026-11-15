@@ -17,6 +17,9 @@ reasons on failure.
   check-look.py --root DIR variables          every name read by an eww.yuck expression is defined
   check-look.py --root DIR device-fields      no :on... command of eww.yuck takes more from an audio device than its
                                               id or default flag (a self-test runs first)
+  check-look.py --root DIR eww-build          the widget program comes from no package repository: built in its own
+                                              stage from a pinned commit, a checked digest, the patch, --locked
+                                              (a self-test runs first)
   check-look.py png-size FILE W H             the PNG's size
 """
 import argparse
@@ -1448,6 +1451,180 @@ def cmd_device_fields(root):
            f"takes more from an audio device than its id or default flag ({reading} read a device source)")
 
 
+# ── 17. the widget program is built by the image from a pinned source, never installed from a package repository ──
+EWW_SCRIPT = "build_files/build-eww.sh"
+
+
+def code_lines(text):
+    """The lines of a shell script or Containerfile without comments, continued lines joined."""
+    out = []
+    for line in re.sub(r"\\\n", " ", text).splitlines():
+        out.append(re.sub(r"(^|\s)#.*", "", line))
+    return out
+
+
+def build_sh_errors(text):
+    """Reasons why build.sh would take the widget program from a package repository."""
+    errs = []
+    for line in code_lines(text):
+        for m in re.finditer(r"(?<![\w./-])[\w.-]+/eww(?![\w.-])", line):
+            errs.append(f"build.sh names the package repository {m.group(0)}: the widget program is built by the image")
+        m = re.search(r"(?<![\w-])(?:dnf5?|yum|rpm-ostree)(?![\w-])(.*)", line)
+        if m and re.search(r"(?<![\w-])install(?![\w-])", m.group(1)):
+            for w in m.group(1).split():
+                if re.fullmatch(r"eww(?:-[\w.-]*)?", w.strip("'\"")):
+                    errs.append(f"build.sh installs the package {w}: the widget program is built by the image")
+    return errs
+
+
+def from_lines(text):
+    """[(image, stage name or None)] of a Containerfile's FROM lines, in order."""
+    out = []
+    for line in code_lines(text):
+        m = re.match(r"\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?\s*$", line, re.I)
+        if m:
+            out.append((m.group(1), m.group(2)))
+    return out
+
+
+def containerfile_errors(text):
+    """Reasons why the Containerfile would not build the widget program in its own stage on the image's base."""
+    errs = []
+    froms = from_lines(text)
+    if not froms:
+        return ["Containerfile: no FROM line"]
+    base = froms[-1][0]
+    stages = {name: image for image, name in froms if name}
+    if stages.get("eww") != base:
+        errs.append(f"Containerfile: no stage `eww` built FROM the image's own base ({base}), so the widget program "
+                    "would not link against the libraries it runs with")
+    for image, name in froms:
+        if image != "scratch" and image != base and not re.search(r"@sha256:[0-9a-f]{64}$", image):
+            errs.append(f"Containerfile: the stage {name or image} starts FROM {image}, not pinned by its digest")
+    lines = code_lines(text)
+    starts = [i for i, line in enumerate(lines) if re.match(r"\s*FROM\s", line, re.I)]
+    eww_at = next((i for i in starts if re.search(r"\sAS\s+eww\s*$", lines[i], re.I)), None)
+    if eww_at is not None:
+        end = next((i for i in starts if i > eww_at), len(lines))
+        if not any(re.search(r"\s/ctx/build-eww\.sh\s*$", line) for line in lines[eww_at:end] if "RUN" in line):
+            errs.append("Containerfile: the stage `eww` does not run /ctx/build-eww.sh")
+    if not any(re.match(r"\s*COPY\s+--from=eww\s", line) for line in lines[starts[-1]:]):
+        errs.append("Containerfile: the image does not take the widget program from the stage `eww` (COPY --from=eww)")
+    return errs
+
+
+def eww_script_errors(text, patch_exists):
+    """Reasons why build-eww.sh would build from something else than a pinned, checked and patched source."""
+    errs = []
+    lines = code_lines(text)
+    code = "\n".join(lines)
+
+    def assigned(name, pattern):
+        values = re.findall(rf"^\s*{name}=(\S*)\s*$", code, re.M)
+        if len(values) != 1 or not re.fullmatch(pattern, values[0]):
+            errs.append(f"build-eww.sh: {name} must be assigned once, to {pattern} (found {values or 'nothing'})")
+            return None
+        return values[0]
+
+    assigned("EWW_COMMIT", "[0-9a-f]{40}")
+    assigned("EWW_ARCHIVE_SHA256", "[0-9a-f]{64}")
+    patch = assigned("EWW_PATCH", r"/ctx/patches/[\w.-]+\.patch")
+    if patch and not patch_exists(patch[len("/ctx/"):]):
+        errs.append(f"build-eww.sh: the patch {patch} is not in build_files/patches/")
+
+    def first(pattern):
+        return next((i for i, line in enumerate(lines) if re.search(pattern, line)), None)
+
+    fetch = first(r"(?<![\w-])curl\s.*/archive/\$\{?EWW_COMMIT\}?\.tar\.gz")
+    check = first(r"\$\{?EWW_ARCHIVE_SHA256\}?.*\|\s*sha256sum\s+--check")
+    extract = first(r"(?<![\w-])tar\s+-\w*x")
+    apply = first(r"(?<![\w-])git\s.*\sapply\s.*\$\{?EWW_PATCH\}?")
+    build = first(r"(?<![\w-])cargo\s+build\s.*--(?:frozen|locked)(?![\w-])")
+    for what, at in (("downloads the archive of $EWW_COMMIT", fetch), ("checks its SHA-256", check),
+                     ("extracts it", extract), ("applies $EWW_PATCH with git apply", apply),
+                     ("builds with cargo build --frozen or --locked", build)):
+        if at is None:
+            errs.append(f"build-eww.sh: no line that {what}")
+    if None not in (fetch, check, extract, apply, build) and not fetch < check < extract < apply < build:
+        errs.append("build-eww.sh: download, digest check, extraction, patch and build are not in that order")
+    if re.search(r"\|\s*(?:sudo\s+)?(?:ba|z|da)?sh(?![\w-])", code):
+        errs.append("build-eww.sh: pipes something into a shell")
+    if re.search(r"(?<![\w-])cargo\s+(?:build|fetch|install)(?!.*--(?:frozen|locked))", code):
+        errs.append("build-eww.sh: a cargo command without --locked or --frozen")
+    return errs
+
+
+EWW_GOOD_SCRIPT = """EWW_COMMIT=0123456789abcdef0123456789abcdef01234567
+EWW_ARCHIVE_SHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+EWW_PATCH=/ctx/patches/p.patch
+curl -fsSL -o "$w/e.tar.gz" "https://example.org/eww/archive/$EWW_COMMIT.tar.gz"
+echo "$EWW_ARCHIVE_SHA256  $w/e.tar.gz" | sha256sum --check --strict
+tar -xzf "$w/e.tar.gz" -C "$w"
+git -C "$src" apply "$EWW_PATCH"
+cargo fetch --locked
+cargo build --frozen --release
+"""
+EWW_GOOD_CONTAINERFILE = """FROM scratch AS ctx
+FROM docker.io/library/rust:1@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef AS rust
+FROM example.org/base:stable AS eww
+RUN --mount=type=bind,from=ctx,source=/,target=/ctx \\
+    /ctx/build-eww.sh
+FROM example.org/base:stable
+COPY --from=eww /out/ /
+RUN /ctx/build.sh
+"""
+# (case, which rule, text, must fail)
+EWW_SELF_TESTS = [
+    ("the repository enabled", "build.sh", "COPRS=(\n    varlad/eww\n)\n", True),
+    ("the package installed", "build.sh", "dnf5 install -y \\\n    jq \\\n    eww \\\n    mako\n", True),
+    ("a package of the same family", "build.sh", "dnf5 -y install eww-wayland\n", True),
+    ("named in a comment only", "build.sh", "# eww used to come from varlad/eww\ndnf5 install -y jq\n", False),
+    ("a neighbour's name", "build.sh", "dnf5 install -y ewwii-tools jq\n", False),
+    ("the good script", "script", EWW_GOOD_SCRIPT, False),
+    ("a short commit", "script", EWW_GOOD_SCRIPT.replace("01234567\n", "\n", 1), True),
+    ("no digest check", "script", EWW_GOOD_SCRIPT.replace("| sha256sum --check --strict", "> /dev/null"), True),
+    ("the check after the extraction", "script", EWW_GOOD_SCRIPT.replace(
+        'echo "$EWW_ARCHIVE_SHA256  $w/e.tar.gz" | sha256sum --check --strict\ntar -xzf "$w/e.tar.gz" -C "$w"\n',
+        'tar -xzf "$w/e.tar.gz" -C "$w"\necho "$EWW_ARCHIVE_SHA256  $w/e.tar.gz" | sha256sum --check --strict\n'), True),
+    ("no patch", "script", EWW_GOOD_SCRIPT.replace('git -C "$src" apply "$EWW_PATCH"\n', ""), True),
+    ("an unlocked build", "script", EWW_GOOD_SCRIPT.replace("cargo build --frozen", "cargo build"), True),
+    ("a script piped into a shell", "script", EWW_GOOD_SCRIPT + "curl -fsSL https://example.org/x | sh\n", True),
+    ("the good Containerfile", "Containerfile", EWW_GOOD_CONTAINERFILE, False),
+    ("the stage on another base", "Containerfile",
+     EWW_GOOD_CONTAINERFILE.replace("example.org/base:stable AS eww", "example.org/other:1 AS eww"), True),
+    ("an unpinned helper image", "Containerfile", EWW_GOOD_CONTAINERFILE.replace(
+        "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", ""), True),
+    ("the binary not copied", "Containerfile", EWW_GOOD_CONTAINERFILE.replace("COPY --from=eww /out/ /\n", ""), True),
+]
+
+
+def eww_rule(which, text, patch_exists):
+    if which == "build.sh":
+        return build_sh_errors(text)
+    if which == "script":
+        return eww_script_errors(text, patch_exists)
+    return containerfile_errors(text)
+
+
+def cmd_eww_build(root):
+    for case, which, text, must_fail in EWW_SELF_TESTS:
+        got = eww_rule(which, text, lambda rel: rel == "patches/p.patch")
+        if bool(got) != must_fail:
+            err(f"self-test '{case}': the check {'missed it' if must_fail else 'refused it'} ({'; '.join(got)})")
+    if errors:
+        finish("")
+    for e in build_sh_errors(read(root, "build_files/build.sh")):
+        err(e)
+    for e in containerfile_errors(read(root, "Containerfile")):
+        err(e)
+    for e in eww_script_errors(read(root, EWW_SCRIPT),
+                               lambda rel: os.path.isfile(os.path.join(root, "build_files", rel))):
+        err(e)
+    finish(f"{len(EWW_SELF_TESTS)} self-test cases judged right; the widget program comes from no package repository, "
+           "and is built in its own stage on the image's base from a commit pinned by its full hash, a checked digest, "
+           "the repository's patch and the source's lock file")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=".")
@@ -1478,6 +1655,8 @@ def main():
         cmd_variables(root)
     elif a.check == "device-fields":
         cmd_device_fields(root)
+    elif a.check == "eww-build":
+        cmd_eww_build(root)
     elif a.check == "png-size":
         cmd_png_size(a.args[0], int(a.args[1]), int(a.args[2]))
     else:

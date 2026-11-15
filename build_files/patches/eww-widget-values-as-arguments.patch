@@ -1,0 +1,63 @@
+Widget commands: the values reach /bin/sh as positional arguments, never inside the command string.
+
+Upstream eww v0.6.0 (commit d87c2fdbfdc012e76d229e4e9ea3325bc0f23e89) replaces the placeholders {} and {0}, {1}, ...
+inside the text of a command attribute and runs the result with `/bin/sh -c`, so a value (the text typed into an
+input, for example) is read by the shell. With this patch the command runs as
+
+    /bin/sh -c <command> eww <value0> <value1> ...
+
+and reads its values as "$1", "$2", ...; the placeholders are no longer replaced (the replacing function is kept for
+its upstream unit test only). `eww --version` names the patched build. Nothing else changes.
+Applied by build_files/build-eww.sh with `git apply`, which refuses a hunk that does not match exactly.
+
+diff --git a/crates/eww/src/opts.rs b/crates/eww/src/opts.rs
+index b635a28..55ec5ff 100644
+--- a/crates/eww/src/opts.rs
++++ b/crates/eww/src/opts.rs
+@@ -27,7 +27,7 @@ pub struct Opt {
+ 
+ #[derive(Parser, Debug, Serialize, Deserialize, PartialEq)]
+ #[clap(author = "ElKowar")]
+-#[clap(version, about)]
++#[clap(version = "0.6.0-patched (upstream v0.6.0, widget values passed as shell arguments)", about)]
+ pub(super) struct RawOpt {
+     /// Write out debug logs. (To read the logs, run `eww logs`).
+     #[arg(long = "debug", global = true)]
+diff --git a/crates/eww/src/widgets/mod.rs b/crates/eww/src/widgets/mod.rs
+index 34abab0..20aba8d 100644
+--- a/crates/eww/src/widgets/mod.rs
++++ b/crates/eww/src/widgets/mod.rs
+@@ -10,20 +10,20 @@ pub mod widget_definitions;
+ pub mod window;
+ 
+ /// Run a command that was provided as an attribute.
+-/// This command may use placeholders which will be replaced by the values of the arguments given.
+-/// This can either be the placeholder `{}`, which will be replaced by the first argument,
+-/// Or a placeholder like `{0}`, `{1}`, etc, which will refer to the respective argument.
++/// The values are never placed inside the command: `/bin/sh -c <cmd> eww <value0> <value1> ...`,
++/// so the command reads them as the positional parameters `"$1"`, `"$2"`, and so on.
+ fn run_command<T>(timeout: std::time::Duration, cmd: &str, args: &[T])
+ where
+     T: 'static + std::fmt::Display + Send + Sync + Clone,
+ {
+     use wait_timeout::ChildExt;
+-    let cmd = replace_placeholders(cmd, args);
++    let cmd = cmd.to_string();
++    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+     std::thread::Builder::new()
+         .name("command-execution-thread".to_string())
+         .spawn(move || {
+             log::debug!("Running command from widget [timeout: {}ms]: {}", timeout.as_millis(), cmd);
+-            let child = Command::new("/bin/sh").arg("-c").arg(&cmd).spawn();
++            let child = Command::new("/bin/sh").arg("-c").arg(&cmd).arg("eww").args(&args).spawn();
+             match child {
+                 Ok(mut child) => match child.wait_timeout(timeout) {
+                     // child timed out
+@@ -41,6 +41,7 @@ where
+         .expect("Failed to start command-execution-thread");
+ }
+ 
++#[cfg(test)]
+ fn replace_placeholders<T>(cmd: &str, args: &[T]) -> String
+ where
+     T: 'static + std::fmt::Display + Send + Sync + Clone,

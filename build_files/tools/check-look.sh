@@ -195,6 +195,9 @@ if needs jq; then
     bash "$here/test-audio.sh" || fail "test-audio.sh"
 fi
 
+step 17 "the widget program is built by the image from its pinned source, never installed from a package repository"
+needs python3 && check eww-build
+
 if ((skipped)); then
     printf '\nall checks that could run passed; %d skipped (run with --strict to require every tool)\n' "$skipped"
 else

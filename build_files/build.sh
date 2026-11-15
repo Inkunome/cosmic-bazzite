@@ -2,10 +2,11 @@
 
 set -ouex pipefail
 
+# The widget program (eww) comes from no package repository: the Containerfile builds it from its pinned upstream
+# source with the repository's patch (build-eww.sh), and installs it before this script runs.
 COPRS=(
     varlad/zellij
     swayfx/swayfx
-    varlad/eww
     leloubil/wl-clip-persist
 )
 
@@ -15,6 +16,7 @@ for copr in "${COPRS[@]}"; do
     dnf5 -y copr enable "$copr"
 done
 
+# gtk-layer-shell and libdbusmenu-gtk3: libraries the widget program links against (the eww package used to pull them in)
 dnf5 install -y --setopt=install_weak_deps=False \
     alacritty \
     fira-code-fonts \
@@ -23,7 +25,8 @@ dnf5 install -y --setopt=install_weak_deps=False \
     zellij \
     wl-clip-persist \
     swayfx \
-    eww \
+    gtk-layer-shell \
+    libdbusmenu-gtk3 \
     swaybg \
     swayidle \
     swaylock \
