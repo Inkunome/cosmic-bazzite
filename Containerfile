@@ -2,6 +2,21 @@
 FROM scratch AS ctx
 COPY build_files /
 
+# The Rust compiler that the widget program's source pins (its rust-toolchain.toml: 1.76.0): Fedora's compiler is
+# too new for crates its lock file holds. Pinned by digest; only its toolchain folder is used, by the next stage.
+FROM docker.io/library/rust:1.76.0-slim-bookworm@sha256:4d97e2a4297727a5fb59ce5cfebb0bfd06c97311737e473466671c08159d3130 AS rust
+
+# The widget program (eww), built from its pinned upstream source with the repository's patch (build_files/build-eww.sh),
+# on the same base as the image so that it links against the libraries it runs with. This stage is discarded: only its
+# /out folder is copied into the image, none of its build tools.
+FROM ghcr.io/ublue-os/bazzite-gnome:stable AS eww
+## Parallel compile jobs; empty means one per processor. A local build can pass --build-arg EWW_BUILD_JOBS=4.
+ARG EWW_BUILD_JOBS=""
+RUN --mount=type=bind,from=ctx,source=/,target=/ctx \
+    --mount=type=bind,from=rust,source=/usr/local/rustup/toolchains/1.76.0-x86_64-unknown-linux-gnu,target=/opt/rust \
+    --mount=type=tmpfs,dst=/tmp \
+    /ctx/build-eww.sh
+
 # Base Image
 FROM ghcr.io/ublue-os/bazzite-gnome:stable
 
@@ -33,6 +48,9 @@ LABEL org.opencontainers.image.revision="${SHA_HEAD_SHORT}"
 ### MODIFICATIONS
 ## make modifications desired in your image and install packages by modifying the build.sh script
 ## the following RUN directive does all the things required to run "build.sh" as recommended.
+
+## The patched widget program from the `eww` stage: /usr/bin/eww, /usr/bin/eww-wayland and its licence.
+COPY --from=eww /out/ /
 
 RUN --mount=type=bind,from=ctx,source=/,target=/ctx \
     --mount=type=cache,dst=/var/cache \
