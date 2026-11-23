@@ -1,20 +1,35 @@
-#!/usr/bin/python3
-"""Application index, search and pinning for the Ink dashboard.
+#!/usr/bin/python3 -I
+"""Application index, search and pinning for the Ink launcher and dock.
 
-  apps search <query>   print matches as JSON and push them to eww (vars: query, results)
-  apps run <query>      launch the best match for <query>, then close the dashboard
-  apps launch <id>      launch an application by desktop-file id, then close the dashboard
-  apps pinned           print pinned apps as JSON and push them to eww (var: pinned)
-  apps toggle-pin <id>  pin or unpin an application, then refresh `pinned`
-  apps dock             print the dock apps as JSON
-  apps dock-sync        push them to eww (variable dock_apps); the screens script runs it before opening a dock
-  apps dock-toggle <id> add an application to the dock, or remove it from the dock
-  apps nav next|prev    move the selection in the open launcher (sway binds Down, Up, Tab, Shift+Tab to this, and
-                        Left, Right while the search field is empty)
-  apps accept           launch the selected entry (sway binds Return to this)
+  apps search <text>     print matches as JSON and push them to eww (variables query, results, sel)
+  apps run <text>        start the best match for <text>, then close the launcher
+  apps launch <token>    start the application the token designates, then close the launcher
+  apps pinned            print the pinned applications as JSON and push them to eww (variable pinned)
+  apps toggle-pin <token>   pin or unpin an application, then refresh what the launcher lists
+  apps dock              print the dock's applications as JSON
+  apps dock-sync         push them to eww (variable dock_apps); the screens script runs it before opening a dock
+  apps dock-toggle <token>  add an application to the dock, or remove it from the dock
+  apps nav next|prev|right|left   move the selection in the open launcher
+  apps accept            start the selected entry (sway binds Return to this)
+
+Every value this script receives (its arguments, the eww state it reads back, the desktop entries, the list files and
+its own cache) is treated as hostile text. What travels from the widgets to this script to designate an application is
+a token: the application's identifier encoded so that only letters, digits, `%`, `.`, `_` and `-` remain, never
+beginning with `-`, 1024 characters at most. A token is accepted only in that exact canonical form and only when it
+designates an application of the index held at that moment. An application is started by handing its identifier, as
+one argument after `--`, to the system's desktop-entry launcher (gtk-launch), as a process of its own: this script never
+reads an entry's command, never builds a command line and never hands text to a shell or to the window manager.
 """
-import configparser, glob, json, os, shlex, subprocess, sys, time
-from urllib.parse import quote, unquote
+import configparser
+import glob
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unicodedata
 
 HOME = os.path.expanduser("~")
 DIRS = ["/usr/share/applications", "/usr/local/share/applications",
@@ -38,6 +53,73 @@ ALIASES = {"browser": {"org.mozilla.firefox", "firefox"}, "terminal": {"alacritt
            "files": {"thunar", "org.xfce.thunar"}, "settings": {"org.gnome.settings", "gnome-control-center"}}
 ICON_DIR = f"{HOME}/.config/eww/icons"
 
+TOKEN_MAX = 1024              # the longest token (feature 0009 R-7)
+ENTRY_MAX_BYTES = 1 << 20     # a desktop entry larger than this is not read
+CACHE_MAX_BYTES = 64 << 20    # a cache larger than this is rebuilt
+TEXT_MAX = 1024               # characters kept of an entry's name; of each searched field, four times this
+START_WAIT = 20               # seconds to wait for the desktop-entry launcher's answer
+NOT_FOUND = "application not found"
+
+_SAFE = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+_TOKEN_FORM = re.compile(r"[A-Za-z0-9%._][A-Za-z0-9%._-]*", re.ASCII)
+_HEX = "0123456789ABCDEF"
+_BREAKS = {"Cc", "Zl", "Zp"}  # control characters and the two Unicode line and paragraph separators
+
+
+# ── tokens ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def token(ident):
+    """The token of an identifier: its UTF-8 bytes, each kept when it is a letter, a digit, `.`, `_` or `-` (a `-` only
+    after the first byte), and written `%XX` (upper-case hexadecimal) otherwise."""
+    out = []
+    for i, b in enumerate(ident.encode("utf-8")):
+        out.append(chr(b) if b in _SAFE and not (i == 0 and b == 0x2D) else f"%{b:02X}")
+    return "".join(out)
+
+
+def untoken(tok):
+    """The identifier a token designates, or None when the argument is not a token in its canonical form."""
+    if not isinstance(tok, str) or not 0 < len(tok) <= TOKEN_MAX or not _TOKEN_FORM.fullmatch(tok):
+        return None
+    raw, i = bytearray(), 0
+    while i < len(tok):
+        if tok[i] == "%":
+            pair = tok[i + 1:i + 3]
+            if len(pair) != 2 or pair[0] not in _HEX or pair[1] not in _HEX:
+                return None
+            raw.append(int(pair, 16))
+            i += 3
+        else:
+            raw.append(ord(tok[i]))
+            i += 1
+    try:
+        ident = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return ident if token(ident) == tok else None
+
+
+def utf8(text):
+    """True when the text holds no lone surrogate, i.e. came from valid UTF-8."""
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def ident_ok(ident):
+    """An identifier the index may list: valid UTF-8, no control character or line break, a token short enough."""
+    return (isinstance(ident, str) and ident != "" and utf8(ident)
+            and not any(unicodedata.category(c) in _BREAKS for c in ident) and len(token(ident)) <= TOKEN_MAX)
+
+
+def plain(text, limit=TEXT_MAX):
+    """Text for a message: control characters and line breaks shown as U+FFFD, at most `limit` characters."""
+    return "".join("�" if unicodedata.category(c) in _BREAKS else c for c in text[:limit])
+
+
+# ── the index ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def newest_mtime():
     m = 0
@@ -50,13 +132,14 @@ def newest_mtime():
 
 
 def icon_index():
-    """basename -> best file (prefers scalable svg, then the largest png up to 256px)."""
+    """basename -> best file (prefers scalable svg, then the largest png up to 256px). A path that is not valid UTF-8
+    is skipped: it could not travel in the JSON handed to eww."""
     best = {}
     for root in ICON_DIRS:
         for dirpath, _, files in os.walk(root):
             for f in files:
                 stem, ext = os.path.splitext(f)
-                if ext not in (".svg", ".png"):
+                if ext not in (".svg", ".png") or not utf8(dirpath) or not utf8(f):
                     continue
                 size = 9999 if ext == ".svg" else 0
                 for part in dirpath.split(os.sep):
@@ -69,80 +152,175 @@ def icon_index():
     return {k: v[1] for k, v in best.items()}
 
 
+def read_entry(path):
+    """The [Desktop Entry] group of a regular file of at most ENTRY_MAX_BYTES that decodes as UTF-8, or None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > ENTRY_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(ENTRY_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > ENTRY_MAX_BYTES:
+        return None
+    cp = configparser.RawConfigParser(strict=False, interpolation=None)
+    cp.optionxform = str
+    try:
+        cp.read_string(data.decode("utf-8"))
+        return cp["Desktop Entry"]
+    except Exception:
+        return None
+
+
 def build():
+    """Index every application entry of DIRS. Only display and search fields are read; an entry's command is read by
+    the desktop-entry launcher alone, at start."""
     icons = icon_index()
     apps = {}
     for d in DIRS:
-        for path in glob.glob(f"{d}/*.desktop"):
-            cp = configparser.RawConfigParser(strict=False, interpolation=None)
-            cp.optionxform = str
-            try:
-                cp.read(path, encoding="utf-8")
-                e = cp["Desktop Entry"]
-            except Exception:
+        for path in glob.glob(f"{glob.escape(d)}/*.desktop"):
+            ident = os.path.basename(path)[:-len(".desktop")]
+            if not ident_ok(ident):
+                continue
+            e = read_entry(path)
+            if e is None:
                 continue
             if e.get("Type") != "Application" or e.get("NoDisplay", "false").lower() == "true" \
                or e.get("Hidden", "false").lower() == "true":
                 continue
-            ident = os.path.basename(path)[:-8]
+            name = (e.get("Name", "") or ident)[:TEXT_MAX]
             icon = e.get("Icon", "")
             icon_path = icon if os.path.isabs(icon) and os.path.exists(icon) else icons.get(icon, "")
-            apps[ident] = {"id": ident, "name": e.get("Name", ident), "icon": icon_path,
-                           "initial": (e.get("Name", ident)[:1] or "?").upper(),
-                           "keywords": " ".join([e.get("GenericName", ""), e.get("Comment", ""), e.get("Keywords", ""), ident])}
-    out = sorted(apps.values(), key=lambda a: a["name"].lower())
-    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    with open(CACHE, "w") as f:
-        json.dump(out, f)
+            apps[ident] = {"id": ident, "name": name, "icon": icon_path, "initial": (name[:1] or "?").upper(),
+                           "keywords": " ".join([e.get("GenericName", "")[:4 * TEXT_MAX],
+                                                 e.get("Comment", "")[:4 * TEXT_MAX],
+                                                 e.get("Keywords", "")[:4 * TEXT_MAX], ident])}
+    out = sorted(apps.values(), key=lambda a: (a["name"].lower(), a["id"]))
+    try:
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CACHE), prefix=".apps.", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(out, f)
+            os.replace(tmp, CACHE)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+    except OSError:
+        pass
     return out
+
+
+_FIELDS = ("id", "name", "icon", "initial", "keywords")
+
+
+def valid_index(data):
+    """The cache is a file anyone running as the user can write: it is used only when every value has the shape build()
+    gives it."""
+    if not isinstance(data, list):
+        return False
+    seen = set()
+    for a in data:
+        if not isinstance(a, dict) or set(a) != set(_FIELDS) or not all(isinstance(a[k], str) for k in _FIELDS):
+            return False
+        if not ident_ok(a["id"]) or a["id"] in seen or not all(utf8(a[k]) for k in _FIELDS):
+            return False
+        if len(a["name"]) > TEXT_MAX:
+            return False
+        seen.add(a["id"])
+    return True
 
 
 def load():
     try:
-        if os.path.getmtime(CACHE) > newest_mtime():
-            with open(CACHE) as f:
-                return json.load(f)
+        if os.path.getmtime(CACHE) > newest_mtime() and os.path.getsize(CACHE) <= CACHE_MAX_BYTES:
+            with open(CACHE, encoding="utf-8") as f:
+                data = json.load(f)
+            if valid_index(data):
+                return data
     except (OSError, ValueError):
         pass
     return build()
 
 
-def pins():
+def resolve(apps, tok):
+    """The application a token designates, compared exactly, letter case included; None otherwise."""
+    ident = untoken(tok)
+    if ident is None:
+        return None
+    return next((a for a in apps if a["id"] == ident), None)
+
+
+# ── the list files ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+def read_list(path):
+    """The lines of a list file as bytes, without their line feed; None when the file is absent or cannot be read as
+    a regular file (the defaults apply then)."""
     try:
-        with open(PINS) as f:
-            return [l.strip() for l in f if l.strip()]
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
-        return list(DEFAULT_PINS)
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if data.endswith(b"\n"):
+        data = data[:-1]
+    return data.split(b"\n") if data else []
 
 
-def resolve_pinned(apps):
-    by_id = {a["id"].lower(): a for a in apps}
-    out, seen = [], set()
-    for p in pins():
-        a = by_id.get(p.lower())
-        if a and a["id"] not in seen:
-            out.append(a)
-            seen.add(a["id"])
-    return [dict(p, idx=i) for i, p in enumerate(with_q(out[:MAX_PINNED]))]
+def write_list(path, lines):
+    """Write the lines (bytes) back, each followed by a line feed. False when the file cannot be written."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK | os.O_CLOEXEC, 0o644)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
+                f.write(b"".join(line + b"\n" for line in lines))
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return True
+    except OSError:
+        return False
 
 
-def search(apps, q):
-    q = q.strip().lower()
-    if not q:
-        return []
-    pinned = {a["id"] for a in resolve_pinned(apps)}
-    docked = docked_set()
-    scored = []
+def line_text(line):
+    """What a line of a list file says, with its leading and trailing spaces and tabs (and a carriage return) removed;
+    None when the line is not UTF-8 or holds nothing."""
+    try:
+        text = line.decode("utf-8").strip(" \t\r")
+    except UnicodeDecodeError:
+        return None
+    return text or None
+
+
+def lookup(apps):
+    """A function from the text of a line to the application it names, letter case ignored (an exact match first)."""
+    exact, folded = {}, {}
     for a in apps:
-        n, k = a["name"].lower(), a["keywords"].lower()
-        s = 100 if n.startswith(q) else 80 if any(w.startswith(q) for w in n.split()) else 60 if q in n else 30 if q in k else 0
-        if s:
-            scored.append((-s, n, dict(a, pinned=a["id"] in pinned, docked=canon(a["id"]).lower() in docked, q=quote(a["id"], safe=""))))
-    scored.sort(key=lambda t: t[:2])
-    out = [t[2] for t in scored[:MAX_RESULTS]]
-    for i, r in enumerate(out):
-        r["idx"] = i          # position in the list: the launcher highlights the one equal to `sel`
-    return out
+        exact[a["id"]] = a
+        folded.setdefault(a["id"].lower(), a)
+    return lambda text: exact.get(text) or folded.get(text.lower())
 
 
 def canon(ident):
@@ -153,180 +331,335 @@ def canon(ident):
     return ident
 
 
-def dock_ids():
-    try:
-        with open(DOCK) as f:
-            return [l.strip() for l in f if l.strip()]
-    except OSError:
-        return list(BUILTIN)
+def pin_lines(apps):
+    """(the lines of the pinned file, or the default list as lines when it is absent)."""
+    lines = read_list(PINS)
+    if lines is None:
+        find = lookup(apps)
+        lines = [find(p)["id"].encode("utf-8") for p in DEFAULT_PINS if find(p)]
+    return lines
 
 
-def docked_set():
-    return {canon(i).lower() for i in dock_ids()}
+def pinned_apps(apps, lines=None):
+    """The pinned applications, in file order, each once, at most MAX_PINNED: only lines naming an indexed application
+    count."""
+    find = lookup(apps)
+    out, seen = [], set()
+    for line in pin_lines(apps) if lines is None else lines:
+        text = line_text(line)
+        a = find(text) if text else None
+        if a and a["id"] not in seen:
+            out.append(a)
+            seen.add(a["id"])
+    return out[:MAX_PINNED]
+
+
+def dock_lines():
+    lines = read_list(DOCK)
+    return [k.encode() for k in BUILTIN] if lines is None else lines
+
+
+def dock_key(apps, line):
+    """The dock entry a line names: a built-in name (for a built-in name or one of its aliases), the identifier of an
+    indexed application, or None."""
+    text = line_text(line)
+    if not text:
+        return None
+    c = canon(text)
+    if c in BUILTIN:
+        return c
+    a = lookup(apps)(text)
+    return a["id"] if a else None
+
+
+def docked_set(apps):
+    return {k.lower() for k in (dock_key(apps, line) for line in dock_lines()) if k}
 
 
 def dock_items(apps):
-    by_id = {a["id"].lower(): a for a in apps}
+    by_id = {a["id"]: a for a in apps}
     out, seen = [], set()
-    for d in dock_ids():
-        c = canon(d)
-        if c.lower() in seen:
+    for line in dock_lines():
+        k = dock_key(apps, line)
+        if not k or k.lower() in seen:
             continue
-        if c in BUILTIN:
-            out.append({"id": c, "q": c, "name": BUILTIN[c], "icon": f"{ICON_DIR}/{c}.svg", "initial": BUILTIN[c][0], "builtin": True})
-        elif c.lower() in by_id:
-            a = by_id[c.lower()]
-            out.append({"id": a["id"], "q": quote(a["id"], safe=""), "name": a["name"], "icon": a["icon"],
-                        "initial": a["initial"], "builtin": False})
+        seen.add(k.lower())
+        if k in BUILTIN:
+            out.append({"q": k, "name": BUILTIN[k], "icon": f"{ICON_DIR}/{k}.svg", "initial": BUILTIN[k][0],
+                        "builtin": True})
         else:
-            continue
-        seen.add(c.lower())
+            a = by_id[k]
+            out.append({"q": token(a["id"]), "name": a["name"], "icon": a["icon"], "initial": a["initial"],
+                        "builtin": False})
     return out
 
 
-def with_q(apps):
-    """Add `q`, the id percent-encoded, to each app. eww pastes it into a shell command, so it must hold no space,
-    bracket or quote; `launch` and `toggle-pin` decode it."""
-    docked = docked_set()
-    return [dict(a, q=quote(a["id"], safe=""), docked=canon(a["id"]).lower() in docked) for a in apps]
+# ── what is shown ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+def shown(apps, chosen, pinned_flag):
+    """The elements pushed to eww: the token `q` designates the application; the identifier itself is not pushed."""
+    pinned = {a["id"] for a in pinned_apps(apps)}
+    docked = docked_set(apps)
+    out = []
+    for i, a in enumerate(chosen):
+        el = {"q": token(a["id"]), "name": a["name"], "icon": a["icon"], "initial": a["initial"],
+              "docked": canon(a["id"]).lower() in docked, "idx": i}
+        if pinned_flag:
+            el["pinned"] = a["id"] in pinned
+        out.append(el)
+    return out
+
+
+def matches(apps, text):
+    q = text.strip().lower()
+    if not q:
+        return []
+    scored = []
+    for a in apps:
+        n, k = a["name"].lower(), a["keywords"].lower()
+        s = 100 if n.startswith(q) else 80 if any(w.startswith(q) for w in n.split()) else 60 if q in n else 30 if q in k else 0
+        if s:
+            scored.append((-s, n, a["id"], a))
+    scored.sort(key=lambda t: t[:3])
+    return [t[3] for t in scored[:MAX_RESULTS]]
+
+
+def dumps(value):
+    return json.dumps(value, separators=(",", ":"))
+
+
+# ── eww, the window manager and notifications: values only ever as separate arguments ──────────────────────────────
+
+def run_quiet(argv, timeout=5, **kw):
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, timeout=timeout, check=False, **kw)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def eww(**kv):
+    ok = True
+    for k, v in kv.items():
+        r = run_quiet(["eww", "update", f"{k}={v}"])
+        ok = ok and r is not None
+    return ok
 
 
 def eww_get(var):
-    r = subprocess.run(["eww", "get", var], capture_output=True, text=True)
-    return r.stdout.strip()
+    r = run_quiet(["eww", "get", var], capture_output=True)
+    return r.stdout.decode("utf-8", "replace").strip() if r else ""
+
+
+def launcher_open():
+    r = run_quiet(["eww", "active-windows"], capture_output=True)
+    out = r.stdout.decode("utf-8", "replace") if r else ""
+    return any(line.split(":", 1)[0].strip() == "launcher" for line in out.splitlines())
 
 
 def launcher_items():
     """What the open launcher shows: the search results while something is typed, the pinned apps otherwise."""
-    if "launcher" not in subprocess.run(["eww", "active-windows"], capture_output=True, text=True).stdout:
+    if not launcher_open():
         return None
     var = "results" if eww_get("query").strip() else "pinned"
     try:
-        return json.loads(eww_get(var))
+        items = json.loads(eww_get(var))
     except ValueError:
         return []
+    return items if isinstance(items, list) else []
+
+
+def selected():
+    """The selection index, or None when it is not a plain integer."""
+    s = eww_get("sel")
+    return int(s) if re.fullmatch(r"-?[0-9]{1,6}", s, re.ASCII) else None
 
 
 def say(text):
     """Show a short confirmation in the open launcher (variable lmsg), and clear it after a few seconds, unless a newer
-    message replaced it."""
+    message replaced it. The text reaches the clearing shell only as its positional parameter $1."""
+    text = plain(text, 4 * TEXT_MAX)
     eww(lmsg=text)
-    subprocess.Popen(["sh", "-c", 'sleep 2.5; [ "$(eww get lmsg)" = "$1" ] && eww update lmsg=""', "sh", text],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        subprocess.Popen(["sh", "-c", 'sleep 2.5; [ "$(eww get lmsg)" = "$1" ] && eww update lmsg=""', "sh", text],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        pass
 
 
-def app_name(apps, ident):
-    if canon(ident) in BUILTIN:
-        return BUILTIN[canon(ident)]
-    return next((a["name"] for a in apps if a["id"].lower() == ident.lower() or canon(a["id"]) == canon(ident)), ident)
+def markup_escaped(text):
+    # the session's notification daemon (mako) reads the body as markup: a name is shown as its characters
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def refresh_launcher(apps):
-    """Re-push what the open launcher lists, so the pinned / dock marks follow a change."""
-    eww(pinned=json.dumps(resolve_pinned(apps), separators=(",", ":")))
+def notify(title, body=""):
+    argv = ["notify-send", "--app-name=Launcher", "--", title]
+    if body:
+        argv.append(markup_escaped(plain(body)))
+    run_quiet(argv)
+
+
+def refuse(apps, refresh):
+    """A token that is malformed or designates no application: nothing starts and no file changes."""
+    if refresh:
+        refresh_lists(apps)
+    if launcher_open():
+        say(NOT_FOUND)
+    else:
+        notify(NOT_FOUND)
+    return 1
+
+
+def refresh_lists(apps):
+    """Re-push what the launcher and the dock list, so marks follow a change and a stale entry disappears."""
+    eww(pinned=dumps(shown(apps, pinned_apps(apps), False)))
+    eww(dock_apps=dumps(dock_items(apps)))
     q = eww_get("query")
     if q.strip():
-        eww(results=json.dumps(search(apps, q), separators=(",", ":")))
-
-
-def eww(**kv):
-    for k, v in kv.items():
-        subprocess.run(["eww", "update", f"{k}={v}"], check=False)
+        eww(results=dumps(shown(apps, matches(apps, q), True)))
 
 
 def close_dash():
-    subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash"), "close"], check=False)
+    run_quiet([os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash"), "close"], timeout=10)
 
 
-def launch(ident):
-    q = shlex.quote(ident)
-    subprocess.run(["swaymsg", "-q", "exec", f"gtk-launch {q} || gtk4-launch {q}"], check=False)
+def start(app):
+    """Hand the identifier, as one argument after `--`, to the desktop-entry launcher, which reads the entry and starts
+    the application with no shell; tell the person when it reports a failure."""
+    proc = None
+    for prog in ("gtk-launch", "gtk4-launch"):
+        try:
+            proc = subprocess.Popen([prog, "--", app["id"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, start_new_session=True)
+            break
+        except FileNotFoundError:
+            continue
+        except OSError:
+            break
     close_dash()
+    ok = False
+    if proc is not None:
+        try:
+            ok = proc.wait(timeout=START_WAIT) == 0
+        except subprocess.TimeoutExpired:
+            ok = True   # still running: no failure reported
+    if not ok:
+        notify("Could not start", app["name"])
+    return 0 if ok else 1
+
+
+# ── commands ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def cmd_search(apps, text):
+    res = dumps(shown(apps, matches(apps, text), True))
+    if not eww(query=text):
+        eww(query=text[:16384])
+    eww(results=res, sel=0)
+    if launcher_open():
+        # Left and Right choose a pinned app while the search is empty; once you type they belong to the text field
+        run_quiet(["swaymsg", "-q", "mode", "launcher" if text else "launcher-pinned"])
+    if sys.stdout.isatty():
+        print(res)
+    return 0
+
+
+def cmd_toggle_pin(apps, app):
+    lines = pin_lines(apps)
+    find = lookup(apps)
+    names = plain(app["name"])
+    def names_app(line):
+        text = line_text(line)
+        return bool(text) and find(text) is app
+    if any(names_app(line) for line in lines):
+        lines = [line for line in lines if not names_app(line)]
+        msg = f"unpinned {names}"
+    elif len(pinned_apps(apps, lines)) >= MAX_PINNED:
+        say(f"the launcher holds {MAX_PINNED} pinned apps: unpin one first")
+        return 0
+    else:
+        lines = lines + [app["id"].encode("utf-8")]
+        msg = f"pinned {names} to the launcher"
+    if not write_list(PINS, lines):
+        say("the pinned list could not be written")
+        return 1
+    refresh_lists(apps)
+    say(msg)
+    return 0
+
+
+def cmd_dock_toggle(apps, key, name):
+    lines = dock_lines()
+    def names_key(line):
+        return (dock_key(apps, line) or "").lower() == key.lower()
+    if any(names_key(line) for line in lines):
+        lines = [line for line in lines if not names_key(line)]
+        msg = f"removed {plain(name)} from the dock"
+    else:
+        lines = lines + [key.encode("utf-8")]
+        msg = f"added {plain(name)} to the dock"
+    if not write_list(DOCK, lines):
+        say("the dock list could not be written")
+        return 1
+    refresh_lists(apps)
+    say(msg)
+    return 0
 
 
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
-    arg = argv[2] if len(argv) > 2 else ""
-    apps = load()
-    if cmd == "search":
-        res = json.dumps(search(apps, arg), separators=(",", ":"))
-        eww(query=arg, results=res, sel=0)
-        # Left and Right choose a pinned app while the search is empty; once you type they belong to the text field
-        if subprocess.run("eww active-windows | grep -q '^launcher:'", shell=True).returncode == 0:
-            subprocess.run(["swaymsg", "-q", "mode", "launcher" if arg else "launcher-pinned"], check=False)
-        if sys.stdout.isatty():
-            print(res)
-    elif cmd == "run":
-        res = search(apps, arg)
-        if res:
-            launch(res[0]["id"])
-    elif cmd == "launch":
-        launch(unquote(arg))
-    elif cmd == "nav":
-        items = launcher_items()
-        if items:
-            try:
-                sel = int(eww_get("sel"))
-            except ValueError:
-                sel = 0
-            eww(sel=(sel + (1 if arg in ("next", "right") else -1)) % len(items))
-    elif cmd == "accept":
-        items = launcher_items()
-        if items:
-            try:
-                sel = int(eww_get("sel"))
-            except ValueError:
-                sel = 0
-            launch(items[sel if 0 <= sel < len(items) else 0]["id"])
-    elif cmd == "pinned":
-        res = json.dumps(resolve_pinned(apps), separators=(",", ":"))
-        eww(pinned=res)
-        if sys.stdout.isatty():
-            print(res)
-    elif cmd == "toggle-pin":
-        arg = unquote(arg)
-        cur = [p for p in pins()]
-        low = [p.lower() for p in cur]
-        name = app_name(apps, arg)
-        if arg.lower() in low:
-            cur = [p for p in cur if p.lower() != arg.lower()]
-            msg = f"unpinned {name}"
-        elif len(resolve_pinned(apps)) >= MAX_PINNED:
-            say(f"the launcher holds {MAX_PINNED} pinned apps: unpin one first")
-            return 0
+    args = argv[2:]
+    if cmd in ("launch", "toggle-pin", "dock-toggle"):
+        apps = load()
+        tok = args[0] if len(args) == 1 else None
+        if untoken(tok) is None:
+            return refuse(apps, False)
+        if cmd == "dock-toggle" and tok in BUILTIN:
+            return cmd_dock_toggle(apps, tok, BUILTIN[tok])
+        app = resolve(apps, tok)
+        if app is None:
+            return refuse(apps, True)
+        if cmd == "launch":
+            return start(app)
+        if cmd == "toggle-pin":
+            return cmd_toggle_pin(apps, app)
+        return cmd_dock_toggle(apps, canon(app["id"]), app["name"])
+    if cmd in ("search", "run") and len(args) <= 1:
+        apps = load()
+        text = args[0] if args else ""
+        if cmd == "search":
+            return cmd_search(apps, text)
+        best = matches(apps, text)
+        return start(best[0]) if best else 0
+    if cmd in ("nav", "accept", "pinned", "dock", "dock-sync") and len(args) <= 1:
+        apps = load()
+        if cmd == "pinned":
+            res = dumps(shown(apps, pinned_apps(apps), False))
+            eww(pinned=res)
+            if sys.stdout.isatty():
+                print(res)
+        elif cmd == "dock":
+            print(dumps(dock_items(apps)))
+        elif cmd == "dock-sync":
+            eww(dock_apps=dumps(dock_items(apps)))
         else:
-            cur = [a["id"] for a in resolve_pinned(apps)] + [arg]
-            msg = f"pinned {name} to the launcher"
-        os.makedirs(os.path.dirname(PINS), exist_ok=True)
-        with open(PINS, "w") as f:
-            f.write("\n".join(cur) + "\n")
-        refresh_launcher(apps)
-        say(msg)
-    elif cmd == "dock":
-        print(json.dumps(dock_items(apps), separators=(",", ":")))
-    elif cmd == "dock-sync":
-        eww(dock_apps=json.dumps(dock_items(apps), separators=(",", ":")))
-    elif cmd == "dock-toggle":
-        c = canon(unquote(arg))
-        cur = [canon(i) for i in dock_ids()]
-        name = app_name(apps, c)
-        if c.lower() in [i.lower() for i in cur]:
-            cur = [i for i in cur if i.lower() != c.lower()]
-            msg = f"removed {name} from the dock"
-        else:
-            cur.append(c)
-            msg = f"added {name} to the dock"
-        os.makedirs(os.path.dirname(DOCK), exist_ok=True)
-        with open(DOCK, "w") as f:
-            f.write("\n".join(cur) + "\n")
-        eww(dock_apps=json.dumps(dock_items(apps), separators=(",", ":")))
-        # the open launcher shows which apps are pinned or in the dock: refresh what it lists, and confirm
-        refresh_launcher(apps)
-        say(msg)
-    else:
-        sys.stderr.write(__doc__)
-        return 1
-    return 0
+            items = launcher_items()
+            sel = selected()
+            if not items:
+                return 0
+            if cmd == "nav":
+                step = 1 if args and args[0] in ("next", "right") else -1 if args and args[0] in ("prev", "left") else 0
+                eww(sel=((sel or 0) + step) % len(items))
+                return 0
+            # accept: the element shown at the selected place, or nothing
+            if sel is None or not 0 <= sel < len(items) or not isinstance(items[sel], dict):
+                return 0
+            app = resolve(apps, items[sel].get("q"))
+            if app is None:
+                return refuse(apps, True)
+            return start(app)
+        return 0
+    sys.stderr.write(__doc__)
+    return 2
 
 
 if __name__ == "__main__":
