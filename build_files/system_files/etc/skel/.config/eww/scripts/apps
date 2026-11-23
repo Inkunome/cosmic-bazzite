@@ -56,7 +56,9 @@ ICON_DIR = f"{HOME}/.config/eww/icons"
 TOKEN_MAX = 1024              # the longest token (feature 0009 R-7)
 ENTRY_MAX_BYTES = 1 << 20     # a desktop entry larger than this is not read
 CACHE_MAX_BYTES = 64 << 20    # a cache larger than this is rebuilt
-TEXT_MAX = 1024               # characters kept of an entry's name; of each searched field, four times this
+TEXT_MAX = 1024               # characters kept of each searched field and of a message
+NAME_MAX = 256                # characters kept of an entry's name, so that seven results fit in one eww argument
+PATH_MAX = 4096               # a longer icon path is dropped
 START_WAIT = 20               # seconds to wait for the desktop-entry launcher's answer
 NOT_FOUND = "application not found"
 
@@ -197,9 +199,11 @@ def build():
             if e.get("Type") != "Application" or e.get("NoDisplay", "false").lower() == "true" \
                or e.get("Hidden", "false").lower() == "true":
                 continue
-            name = (e.get("Name", "") or ident)[:TEXT_MAX]
+            name = (e.get("Name", "") or ident)[:NAME_MAX]
             icon = e.get("Icon", "")
             icon_path = icon if os.path.isabs(icon) and os.path.exists(icon) else icons.get(icon, "")
+            if len(icon_path) > PATH_MAX:
+                icon_path = ""
             apps[ident] = {"id": ident, "name": name, "icon": icon_path, "initial": (name[:1] or "?").upper(),
                            "keywords": " ".join([e.get("GenericName", "")[:4 * TEXT_MAX],
                                                  e.get("Comment", "")[:4 * TEXT_MAX],
@@ -234,7 +238,7 @@ def valid_index(data):
             return False
         if not ident_ok(a["id"]) or a["id"] in seen or not all(utf8(a[k]) for k in _FIELDS):
             return False
-        if len(a["name"]) > TEXT_MAX:
+        if len(a["name"]) > NAME_MAX or len(a["icon"]) > PATH_MAX:
             return False
         seen.add(a["id"])
     return True

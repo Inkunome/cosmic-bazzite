@@ -26,6 +26,7 @@ import tempfile
 import time
 import unittest
 
+sys.dont_write_bytecode = True     # importing the script must leave no __pycache__ beside it
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "system_files", "etc", "skel", ".config", "eww", "scripts", "apps")
 if len(sys.argv) > 2 and sys.argv[1] == "--script":
@@ -694,7 +695,9 @@ class Entries(Base):
         e.app("org.zqx.Probe", "Zqxbus", exec_line="zrec not-by-the-bus", extra="DBusActivatable=true\n")
         q = e.search_q("zqxbus")
         e.clear_log()
-        r = e.run("launch", q, wrap=["dbus-run-session", f"--config-file={conf}", "--"], timeout=60)
+        # the private bus is kept two seconds after the script ends, so that an activation sent just before is served
+        keep = ["/bin/sh", "-c", '"$@"; s=$?; /usr/bin/sleep 2; exit $s', "keep-bus"]
+        r = e.run("launch", q, wrap=["dbus-run-session", f"--config-file={conf}", "--"] + keep, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-400:])
         started = e.wait_started(prog="zsvc")
         self.assertEqual([c["args"] for c in started], [["activated"]])
@@ -735,6 +738,25 @@ class Index(Base):
         self.assertEqual(e.var("lmsg"), f"pinned {name} to the launcher")
         e.run("pinned")
         self.assertIn(name, [p["name"] for p in e.json_var("pinned")])
+
+    def test_control_characters_and_long_names(self):
+        """R-22 and R-5, the script's part: a name holding control characters is pushed as is and confirmed with them
+        replaced (an argument cannot hold a NUL); seven very long names still fit in the pushed results."""
+        e = self.e
+        name = "Zqxctl \x00\x1b[31m\x07 end"
+        e.app("zqxctl", name)
+        q = e.search_q("zqxctl")
+        self.assertEqual(e.json_var("results")[0]["name"], name)
+        e.set_state({}, launcher_open=True)
+        self.assertEqual(e.run("toggle-pin", q).returncode, 0)
+        self.assertEqual(e.var("lmsg"), "pinned Zqxctl ��[31m� end to the launcher")
+        for i in range(8):
+            e.app(f"zqxlong{i}", f"Zqxlong{i} " + "\U0001F600" * 20000)
+        r = e.run("search", "zqxlong")
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        res = e.json_var("results")
+        self.assertEqual(len(res), 7)
+        self.assertTrue(all(len(x["name"]) == 256 for x in res))
 
 
 class Lists(Base):
