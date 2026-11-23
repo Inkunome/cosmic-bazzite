@@ -1177,7 +1177,9 @@ def cmd_variables(root):
 # scripts are read by R-31; the others are not read).
 SCRIPTS_DIR = EWW + "/scripts"
 SCRIPTS_HOME = "~/.config/eww/scripts/"
-COMMAND_ATTR = re.compile(r":on[a-z][a-z0-9_-]*")
+# every :on... attribute (any spelling: :on-click and :onClick are judged too, though eww knows only :onclick); :on
+# alone is a parameter of the quick settings' tile, not a command
+COMMAND_ATTR = re.compile(r":on[-_]?[a-z][a-z0-9_-]*", re.I)
 IDX = "[]"           # a path step that indexes by a number or a computed value
 MAX_PATH = 16        # steps; a longer path (a widget that calls itself) is refused
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
@@ -1863,6 +1865,10 @@ def py_launcher_problems(src, siblings):
                 probs.append(f"[R-31] {ln(n)}: os.{n.attr} runs a command or a program")
             if n.value.id == "subprocess" and n.attr not in PY_SUBPROCESS_NAMES:
                 probs.append(f"[R-31] {ln(n)}: subprocess.{n.attr}, which the check does not follow")
+            if n.value.id == "subprocess" and n.attr in PY_SPAWN and not (isinstance(parents.get(n), ast.Call)
+                                                                         and parents[n].func is n):
+                probs.append(f"[R-31] {ln(n)}: subprocess.{n.attr} used other than by a call: the check follows only "
+                             "its calls")
             if n.value.id == "sys" and n.attr == "modules":
                 probs.append(f"[R-31] {ln(n)}: sys.modules")
         if isinstance(n, ast.Attribute) and n.attr.startswith("__") and n.attr.endswith("__"):
@@ -2455,6 +2461,7 @@ SHELL_SELF_TESTS = [
     ("a literal widget", True, "yuck", '(defwidget a [] (literal :content query))'),
     ("a glued comment", True, "yuck", '(defwidget a [] (button :class x;y :onclick "x ${query}"\n"y"))'),
     ("a single-quoted command", True, "yuck", "(defwidget a [] (button :onclick 'x' \"y\"))"),
+    ("a command attribute spelled with a hyphen", True, "yuck", '(defwidget a [] (button :on-click "x ${query}" "y"))'),
     ("a window parameter not declared", True, "yuck",
      '(defwidget b [m] (button :onclick "x ${m}" "y")) (defwindow w [m] (b :m m))'),
     ("the token", False, "yuck",
@@ -2611,6 +2618,8 @@ SHELL_SELF_TESTS = [
     ("a function imported from subprocess", True, "python",
      py_case("import subprocess\n", "import subprocess\nfrom subprocess import run\n")),
     ("the module given another name", True, "python", py_case("import subprocess\n", "import subprocess\nsp = subprocess\n")),
+    ("subprocess.Popen given another name", True, "python",
+     py_case("import subprocess\n", "import subprocess\nrun = subprocess.Popen\n")),
     ("getattr on subprocess", True, "python",
      py_case("    run_quiet(argv)\n", "    getattr(subprocess, 'Popen')(title, shell=True)\n")),
     ("eval", True, "python", py_case("    run_quiet(argv)\n", "    eval(title)\n")),

@@ -1,0 +1,408 @@
+#!/usr/bin/env bash
+# The edits below are literal text of eww.yuck and of the eww scripts: nothing in them is to expand here.
+# shellcheck disable=SC2016,SC2088
+# Tests of step 1 of the static checks, `check-look.py shell-commands` (feature 0009 R-28 to R-33, R-36, R-38; plan
+# 0009 T-4): each case changes a copy of the files the check reads (eww.yuck, the eww scripts, and for some cases the
+# check itself or its driver) in a temporary directory, runs the check on the copy and looks at the reason it gives.
+# Nothing of the repository is changed and nothing of the desktop is run.
+#
+#   bash build_files/tools/test-check-look.sh      prints one line per assertion, exits 1 when any fails
+#
+# Needs bash, python3, git and coreutils. The cases are named as in plan 0009's Tests table:
+#   input-placeholder, unsafe-field, exceptions-are-exact, launcher-shell-string, broken-self-test-fails-the-check,
+#   strict-runs-the-command-rules, audio-cases-refused-by-the-general-rule, no-other-input-program
+# and, for the choices of T-4 that no requirement states: value-text, positional, lexical, pending-list.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd "$here/../.." && pwd)
+EWW=build_files/system_files/etc/skel/.config/eww
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+failures=0
+
+ok() { printf '  ok: %s\n' "$1"; }
+no() { printf '  FAIL: %s\n' "$1"; failures=$((failures + 1)); }
+case_() { printf '\ncase %s\n' "$1"; }
+
+# edit FILE OLD NEW [N]: replace the one occurrence of OLD (it must occur exactly once), or with N its N-th occurrence
+# (it must occur at least N times); an edit that cannot be made is a failed assertion
+edit() {
+    python3 -I -c 'import sys
+p, old, new = sys.argv[1:4]
+nth = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+s = open(p).read()
+if (s.count(old) != 1) if not nth else (s.count(old) < nth):
+    sys.exit(f"test-check-look: {old!r} occurs {s.count(old)} times in {p}")
+at = -1
+for _ in range(max(nth, 1)):
+    at = s.index(old, at + 1)
+open(p, "w").write(s[:at] + new + s[at + len(old):])' "$@" || no "the edit above could not be made"
+}
+# the first launcher's search field (eww.yuck line 497), once converted
+SEARCH='~/.config/eww/scripts/apps search \"$1\""'
+
+# the check as it is, and the same check with its pending list emptied (what plan 0009 T-3 leaves)
+mkdir -p "$tmp/tools"
+cp "$here/check-look.py" "$tmp/tools/real.py"
+python3 -I -c 'import re, sys
+s = open(sys.argv[1]).read()
+new, n = re.subn(r"\nPENDING_T3 = \[\n.*?\n\]\n", "\nPENDING_T3 = []\n", s, flags=re.S)
+if n != 1:
+    sys.exit("test-check-look: no PENDING_T3 list to empty")
+open(sys.argv[2], "w").write(new)' "$here/check-look.py" "$tmp/tools/converted.py"
+
+# the repository's files as they are
+fresh() {
+    rm -rf "$tmp/r"
+    mkdir -p "$tmp/r/$EWW"
+    cp "$root/$EWW/eww.yuck" "$tmp/r/$EWW/"
+    cp -r "$root/$EWW/scripts" "$tmp/r/$EWW/"
+}
+Y() { printf '%s' "$tmp/r/$EWW/eww.yuck"; }
+S() { printf '%s' "$tmp/r/$EWW/scripts/$1"; }
+# the nine commands converted to "$1" as plan 0009 T-3 is to do (one plausible form each; this test only needs a form
+# that reads its value as a positional parameter)
+convert() {
+    edit "$(Y)" 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}' 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ \"5%$1\"'
+    edit "$(Y)" 'audio set ${kind} {}' 'audio set ${kind} \"$1\"'
+    python3 -I -c 'import sys
+p = sys.argv[1]
+s = open(p).read()
+for old, new, n in [("brightnessctl -q set {}%", "brightnessctl -q set \\\"$1%\\\"", 2),
+                    ("apps search '"'"'{}'"'"'", "apps search \\\"$1\\\"", 2),
+                    ("apps run '"'"'{}'"'"'", "apps run \\\"$1\\\"", 2),
+                    ("echo '"'"'{0} {1}'"'"'", "echo \\\"$1 $2\\\"", 1)]:
+    if s.count(old) != n:
+        sys.exit(f"test-check-look: {old!r} occurs {s.count(old)} times")
+    s = s.replace(old, new)
+open(p, "w").write(s)' "$(Y)"
+}
+fresh_converted() { fresh; convert; }
+
+# check WHICH [--strict]: run the check copy WHICH (real or converted) on the copy; output in $tmp/out, status in $rc
+check() {
+    local which=$1
+    shift
+    rc=0
+    python3 -I "$tmp/tools/$which.py" --root "$tmp/r" shell-commands "$@" >"$tmp/out" 2>&1 || rc=$?
+}
+# refused WHAT PATTERN: the last check failed and printed PATTERN (an extended regular expression)
+refused() {
+    if ((rc == 1)) && grep -Eq -- "$2" "$tmp/out"; then ok "refused: $1"
+    else no "not refused as expected ($2): $1 (status $rc)"; sed 's/^/      /' "$tmp/out" | head -20; fi
+}
+accepted() {
+    if ((rc == 0)); then ok "accepted: $1"
+    else no "refused: $1"; sed 's/^/      /' "$tmp/out" | head -20; fi
+}
+
+echo "baseline"
+fresh
+check real
+accepted "the repository's files, without --strict (the nine commands of plan 0009 T-3 pending)"
+if grep -c '^  PENDING' "$tmp/out" | grep -qx 13; then ok "13 pending reasons, for nine commands"; else no "pending reasons: $(grep -c '^  PENDING' "$tmp/out")"; fi
+check real --strict
+refused "the repository's files with --strict, while plan 0009 T-3 is pending" '\[R-28\]'
+lines=$({ grep -oE '^  - eww\.yuck:[0-9]+' "$tmp/out" || true; } | grep -oE '[0-9]+$' | sort -n | uniq | tr '\n' ' ' || true)
+if [[ $lines == "78 244 313 497 498 529 530 792 827 " ]]; then ok "with --strict, exactly the nine lines of T-3: $lines"
+else no "with --strict, lines refused: $lines"; fi
+fresh_converted
+check converted --strict
+accepted "the files once the nine commands read \"\$1\", with --strict"
+
+case_ input-placeholder
+for form in "'{}'" '{}' '\"{}\"' '{0}' "'{0}'"; do
+    fresh_converted
+    edit "$(Y)" "$SEARCH" "~/.config/eww/scripts/apps search $form\"" 1
+    check converted
+    refused "the launcher's search field given the placeholder $form" 'eww\.yuck:497: :onchange of \(input\) in widget launcher: \[R-28\]'
+done
+fresh_converted
+edit "$(Y)" 'brightnessctl -q set \"$1%\""))
+      (label :class "pop-title" :halign "start" :text "settings")' 'brightnessctl -q set {}%"))
+      (label :class "pop-title" :halign "start" :text "settings")'
+check converted
+refused "a slider (not an input) given the placeholder" ':onchange of \(scale\) in widget quick: \[R-28\]'
+fresh_converted
+edit "$(Y)" '(app :label "Files" :cmd "thunar")' '(app :label "Files" :cmd "thunar {}")'
+check converted
+refused "the placeholder in a parameter that reaches a command" ':onclick of \(button\) in widget app: \[R-28\]'
+fresh_converted
+edit "$(Y)" ':onclick "~/.config/eww/scripts/dash close" "close"))
+    ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds): its place' ':onclick {"~/.config/eww/scripts/dash close {" + "}"} "close"))
+    ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds): its place'
+check converted
+refused "the placeholder built by concatenation in an expression" ':onclick of \(button\) in widget launcher: \[R-28\]'
+
+case_ unsafe-field
+fresh_converted
+edit "$(Y)" ':onclick "~/.config/eww/scripts/apps launch ${id}"
+          :onrightclick "~/.config/eww/scripts/apps toggle-pin ${id}"
+          :onmiddleclick "~/.config/eww/scripts/apps dock-toggle ${id}"
+    (box :orientation "v"' ':onclick "~/.config/eww/scripts/apps launch ${name}"
+          :onrightclick "~/.config/eww/scripts/apps toggle-pin ${id}"
+          :onmiddleclick "~/.config/eww/scripts/apps dock-toggle ${id}"
+    (box :orientation "v"'
+check converted
+refused "an application's name read directly by a command (app-tile)" 'in widget app-tile: \[R-29\] it reads pinned\[\]\.name'
+fresh_converted
+edit "$(Y)" '(result-row :id {r.q} :name {r.name} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
+        (label' '(result-row :id {r.name} :name {r.name} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
+        (label'
+check converted
+refused "an application's name given to the command through a parameter (result-row's id)" 'in widget result-row: \[R-29\] it reads results\[\]\.name'
+fresh_converted
+edit "$(Y)" '(button :timeout "10s" :class "strip-win" :tooltip {w.name} :onclick "ink-scratch show ${w.id}"' '(button :timeout "10s" :class "strip-win" :tooltip {w.name} :onclick "ink-scratch show ${w.name}"'
+check converted
+refused "a window's name read through a for variable" 'in widget strip: \[R-29\] it reads scratch\[\]\.name'
+fresh_converted
+edit "$(Y)" ':onclick "~/.config/eww/scripts/dash close" "close"))
+    ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds): its place' ':onclick "~/.config/eww/scripts/apps run ${query}" "close"))
+    ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds): its place'
+check converted
+refused "the search text read by a command" 'in widget launcher: \[R-29\] it reads query'
+fresh_converted
+edit "$(Y)" ':onclick "~/.config/eww/scripts/dash close" "close"))
+    ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds): its place' ':onclick "notify-send ${lmsg}" "close"))
+    ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds): its place'
+check converted
+refused "the confirmation message read by a command" 'in widget launcher: \[R-29\] it reads lmsg'
+fresh_converted
+edit "$(Y)" '(defvar dock_apps "[]")' '(defvar dock_apps "[{}]")'
+check converted
+refused "a declared variable with another definition" 'in widget dock-item: \[R-29\] it reads dock_apps\[\]\.q'
+fresh_converted
+edit "$(Y)" '(app :label "Files" :cmd "thunar")' '(app :label "Files" :cmd "thunar ${qs.ssid}")'
+check converted
+refused "a network name given to a command through a parameter" 'in widget app: \[R-29\] it reads qs\.ssid'
+
+case_ exceptions-are-exact
+fresh_converted
+edit "$(Y)" ':onclick "swaymsg workspace ${ws.name}"
+          {ws.name})))' ':onclick "swaymsg  workspace ${ws.name}"
+          {ws.name})))'
+check converted
+refused "an exception's command reworded" 'in widget bar-content: \[R-29\] it reads workspaces\[\]\.name'
+refused "the unused exception" '\[R-30\] the exception of finding 0008 for :onclick in widget bar-content'
+fresh_converted
+edit "$(Y)" '(button :timeout "10s" :class "pill layout" :onclick "ink-layout next"' '(button :timeout "10s" :class "pill layout" :onclick "swaymsg workspace ${layout}"'
+check converted
+refused "a command outside the list reading another variable" 'in widget bar-content: \[R-29\] it reads layout'
+fresh_converted
+edit "$(Y)" '(for w in scratch
+          (button :timeout "10s" :class "strip-win"' '(for ws in workspaces (button :onclick "swaymsg workspace ${ws.name}" "x"))
+        (for w in scratch
+          (button :timeout "10s" :class "strip-win"'
+check converted
+refused "an exception's exact command in another widget" 'in widget strip: \[R-29\] it reads workspaces\[\]\.name'
+fresh_converted
+edit "$(Y)" ':onclick "~/.config/eww/scripts/expose newws ${scr.output}"' ':onclick "~/.config/eww/scripts/expose newws HDMI-A-1"'
+check converted
+refused "an exception whose command is gone" '\[R-30\] the exception of finding 0008 for :onclick in widget expose-view'
+fresh_converted
+cp "$tmp/tools/converted.py" "$tmp/tools/exc.py"
+edit "$tmp/tools/exc.py" '("0008", ("defwidget", "wsdock"),' '("0001", ("defwidget", "wsdock"),'
+check exc
+refused "an exception that names another finding" '\[R-30\] the exception .*wsdock.* is not a workspace or output name of finding 0008'
+cp "$tmp/tools/converted.py" "$tmp/tools/exc.py"
+edit "$tmp/tools/exc.py" '"~/.config/eww/scripts/expose newws ${scr.output}",
+     {"expose[].output"}),' '"~/.config/eww/scripts/expose newws ${scr.output}",
+     {"expose[].output"}),
+    ("0008", ("defwidget", "launcher"), ":onchange", "x ${query}", {"query"}),'
+check exc
+refused "an exception for something else than a workspace or output name" '\[R-30\] the exception .*launcher.* is not a workspace or output name of finding 0008'
+
+case_ launcher-shell-string
+fresh_converted
+edit "$(S apps)" "'sleep 2.5; [ \"\$(eww get lmsg)\" = \"\$1\" ] && eww update lmsg=\"\"', \"sh\", text]" "'eww update lmsg=' + text]"
+check converted
+refused "scripts/apps starts sh -c with a string built at run time" 'scripts/apps: \[R-31\] line [0-9]+: starts a shell with a command string built at run time'
+fresh_converted
+edit "$(S apps)" '["swaymsg", "-q", "mode", "launcher" if text else "launcher-pinned"]' '["swaymsg", "exec", text]'
+check converted
+refused "scripts/apps hands the window manager a value" 'scripts/apps: \[R-31\] line [0-9]+: hands the window manager a value built at run time'
+fresh_converted
+edit "$(S apps)" 'def run_quiet(argv, timeout=5, **kw):' 'def run_quiet(argv, timeout=5, **kw):
+    argv = ["sh", "-c", " ".join(argv)]'
+check converted
+refused "scripts/apps' wrapper turns its argument list into a shell string" 'scripts/apps: \[R-31\] line [0-9]+: run_quiet changes its argument list'
+fresh_converted
+edit "$(S apps)" '    run_quiet(argv)
+' '    run_quiet(argv, shell=True)
+'
+check converted
+refused "scripts/apps passes shell=True" 'scripts/apps: \[R-31\] line [0-9]+: shell= hands the command to a shell'
+fresh_converted
+edit "$(S apps)" 'import subprocess
+' 'import subprocess
+run = subprocess.Popen
+'
+check converted
+refused "scripts/apps gives subprocess.Popen another name" 'scripts/apps: \[R-31\] line [0-9]+: subprocess\.Popen used other than by a call'
+fresh_converted
+edit "$(S dash)" 'case "${1:-toggle}" in' 'eval "$2"
+case "${1:-toggle}" in'
+check converted
+refused "scripts/dash runs eval" 'scripts/dash: \[R-31\] line [0-9]+: eval runs a command string built at run time'
+fresh_converted
+edit "$(S dash)" 'swaymsg -q mode default
+           timeout 3' 'swaymsg -q "mode $2"
+           timeout 3'
+check converted
+refused "scripts/dash hands the window manager a value" 'scripts/dash: \[R-31\] line [0-9]+: hands the window manager a value built at run time'
+fresh_converted
+edit "$(S launch)" '    files)    exec thunar ;;' '    files)    exec bash -c "thunar $2" ;;'
+check converted
+refused "scripts/launch starts bash -c with a string built at run time" 'scripts/launch: \[R-31\] line [0-9]+: starts a shell with a command string built at run time'
+fresh_converted
+edit "$(S launch)" '    files)    exec thunar ;;' '    files)    echo "$2" | sh ;;'
+check converted
+refused "scripts/launch pipes a value into a shell" 'scripts/launch: \[R-31\] line [0-9]+: starts a shell that reads its script'
+fresh_converted
+edit "$(S launch)" '    files)    exec thunar ;;' "    files)    sh -c 'thunar \"\$1\"' sh \"\$2\" ;;"
+check converted
+accepted "scripts/launch starts sh -c with a fixed script that takes the value as \$1"
+
+case_ broken-self-test-fails-the-check
+fresh_converted
+cp "$tmp/tools/converted.py" "$tmp/tools/broken.py"
+edit "$tmp/tools/broken.py" '("a placeholder in an input", True,' '("a placeholder in an input", False,'
+check broken
+refused "a self-test case whose expectation is wrong" "self-test yuck 'a placeholder in an input': the check refused it"
+cp "$tmp/tools/converted.py" "$tmp/tools/broken.py"
+edit "$tmp/tools/broken.py" 'if any("{" in t or "}" in t for t in lits):' 'if False:'
+check broken
+refused "the placeholder rule switched off" "self-test yuck 'a bare placeholder in a slider': the check missed it"
+cp "$tmp/tools/converted.py" "$tmp/tools/broken.py"
+edit "$tmp/tools/broken.py" '        if name in WM_COMMANDS and any(d for _, d, _ in words[j + 1:]):' '        if False:'
+check broken
+refused "the window-manager rule of the shell scripts switched off" "self-test shell 'the window manager told to exec': the check missed it"
+rm -rf "$tmp/r"
+check broken
+refused "the self-test is judged before the repository is read (no repository at all)" "self-test shell"
+if grep -q 'No such file' "$tmp/out"; then no "the check read a file before judging its self-test"; else ok "no file was read"; fi
+
+case_ strict-runs-the-command-rules
+# a whole copy of the driver on a throwaway git repository, with step 1 given a mistake: --strict must stop there
+fresh_converted
+mkdir -p "$tmp/r/build_files/tools"
+cp "$here/check-look.sh" "$tmp/r/build_files/tools/"
+cp "$tmp/tools/converted.py" "$tmp/r/build_files/tools/check-look.py"
+edit "$(Y)" "$SEARCH" "~/.config/eww/scripts/apps search '{}'\"" 1
+git -C "$tmp/r" init -q
+git -C "$tmp/r" add -A
+git -C "$tmp/r" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm t
+drc=0
+BASE_REF=HEAD bash "$tmp/r/build_files/tools/check-look.sh" --strict >"$tmp/out" 2>&1 || drc=$?
+if ((drc == 1)) && grep -q "^\[1\] no widget command" "$tmp/out" && grep -q "FAIL: check 'shell-commands'" "$tmp/out" \
+        && ! grep -q '^\[2\]' "$tmp/out"; then ok "--strict runs step 1 first and stops on its failure"
+else no "--strict and step 1 (status $drc)"; sed 's/^/      /' "$tmp/out" | head -20; fi
+# without python3 on the path: --strict fails at step 1, the plain run says SKIPPED there
+mkdir -p "$tmp/bin"
+for t in bash git dirname mktemp rm env; do ln -sf "$(command -v "$t")" "$tmp/bin/$t"; done
+drc=0
+PATH="$tmp/bin" BASE_REF=HEAD "$tmp/bin/bash" "$tmp/r/build_files/tools/check-look.sh" --strict >"$tmp/out" 2>&1 || drc=$?
+if ((drc == 1)) && grep -q "FAIL: python3 not found (--strict: every check must run)" "$tmp/out" \
+        && ! grep -q '^\[2\]' "$tmp/out"; then ok "--strict without python3 fails at step 1, not skipped"
+else no "--strict without python3 (status $drc)"; sed 's/^/      /' "$tmp/out" | head -20; fi
+PATH="$tmp/bin" BASE_REF=HEAD "$tmp/bin/bash" "$tmp/r/build_files/tools/check-look.sh" >"$tmp/out" 2>&1 || true
+if grep -A1 '^\[1\]' "$tmp/out" | grep -q 'SKIPPED (python3 not found)'; then ok "the plain run without python3 says SKIPPED at step 1"
+else no "the plain run without python3"; sed 's/^/      /' "$tmp/out" | head -20; fi
+# the real check (the pending list as it is) on the repository's files: --strict refuses at step 1
+fresh
+mkdir -p "$tmp/r/build_files/tools"
+cp "$here/check-look.sh" "$here/check-look.py" "$tmp/r/build_files/tools/"
+git -C "$tmp/r" init -q
+git -C "$tmp/r" add -A
+git -C "$tmp/r" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm t
+drc=0
+BASE_REF=HEAD bash "$tmp/r/build_files/tools/check-look.sh" --strict >"$tmp/out" 2>&1 || drc=$?
+if ((drc == 1)) && grep -q "FAIL: check 'shell-commands'" "$tmp/out"; then ok "--strict refuses the commands pending for T-3"
+else no "--strict with pending commands (status $drc)"; sed 's/^/      /' "$tmp/out" | head -20; fi
+if grep -q 'check shell-commands --strict' "$here/check-look.sh"; then ok "the driver passes --strict to step 1"
+else no "the driver does not pass --strict to step 1"; fi
+
+case_ audio-cases-refused-by-the-general-rule
+fresh_converted
+edit "$(Y)" ':onclick "~/.config/eww/scripts/audio default ${kind} ${d.id}"' ":onclick \"~/.config/eww/scripts/audio default \${kind} '\${d.name}'\""
+check converted
+refused "the sound panel's button given the device's name again" 'in widget devices: \[R-29\] it reads adev\.(sinks|sources)\[\]\.name'
+fresh_converted
+edit "$(Y)" ':onclick "~/.config/eww/scripts/audio default ${kind} ${d.id}"' ':onclick "~/.config/eww/scripts/audio default ${kind} ${d.desc}"'
+check converted
+refused "the sound panel's button given the device's description" 'in widget devices: \[R-29\] it reads adev\.(sinks|sources)\[\]\.desc'
+fresh_converted
+edit "$(Y)" '(devices :kind "sink" :items {adev.sinks})' '(devices :kind "sink" :items {adev.sinks})
+      (button :onclick "pactl set-default-sink ${adev.sinks[0].name}" "x")'
+check converted
+refused "a device's name read from the variable itself" 'in widget volpop: \[R-29\] it reads adev\.sinks\[\]\.name'
+rc=0
+python3 -I "$here/check-look.py" --root "$root" device-fields >"$tmp/out" 2>&1 || rc=$?
+if ((rc == 2)); then ok "the separate rule for audio devices is gone (device-fields is an unknown check)"
+else no "device-fields still answers (status $rc)"; fi
+if grep -q 'device-fields' "$here/check-look.sh"; then no "the driver still runs device-fields"; else ok "the driver does not run it"; fi
+n=$(python3 -I -B -c 'import importlib.util, sys
+spec = importlib.util.spec_from_file_location("cl", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+print(sum(1 for c in m.SHELL_SELF_TESTS if c[0].startswith("device: ")))' "$here/check-look.py" 2>/dev/null) || n=0
+if ((n >= 31)); then ok "the $n cases of the earlier rule are self-test cases of the general rule"
+else no "only $n device cases in the self-test"; fi
+
+case_ no-other-input-program
+fresh_converted
+edit "$(S dash)" 'case "${1:-toggle}" in' 'choice=$(fuzzel --dmenu </dev/null)
+case "${1:-toggle}" in'
+check converted
+refused "scripts/dash starts fuzzel" 'scripts/dash: \[R-38\] line [0-9]+: starts the input program fuzzel'
+fresh_converted
+edit "$(S apps)" '    argv = ["notify-send", "--app-name=Launcher", "--", title]' '    argv = ["wofi", "--dmenu"]'
+check converted
+refused "scripts/apps starts wofi" 'scripts/apps: \[R-38\] line [0-9]+: starts the input program wofi'
+fresh_converted
+edit "$(Y)" ':onclick "~/.config/eww/scripts/dash close" "close"))
+    ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds): its place' ':onclick "rofi -dmenu" "close"))
+    ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds): its place'
+check converted
+refused "the launcher widget starts rofi" 'in widget launcher: \[R-38\] the launcher starts the input program rofi'
+
+case_ value-text
+fresh_converted
+edit "$(Y)" "$SEARCH" '~/.config/eww/scripts/apps search \"$1\"; eval \"$1\""' 1
+check converted
+refused "the search field's command with a second command" 'eww\.yuck:497: :onchange of \(input\).*\[value-text\]'
+fresh_converted
+edit "$(Y)" "$SEARCH" 'xdg-open \"$1\""' 1
+check converted
+refused "the search field's text given to a program that is not a script" 'eww\.yuck:497: :onchange of \(input\).*\[value-text\]'
+
+case_ positional
+fresh_converted
+edit "$(Y)" 'brightnessctl -q set \"$1%\""))
+      (label :class "pop-title" :halign "start" :text "settings")' 'brightnessctl -q set $1%"))
+      (label :class "pop-title" :halign "start" :text "settings")'
+check converted
+refused "a slider's value read outside double quotes" 'in widget quick: \[positional\] \$1 is read outside double quotes'
+
+case_ lexical
+fresh_converted
+edit "$(Y)" '(button :timeout "10s" :class "pill layout" :onclick "ink-layout next"' '(button :timeout "10s" :class pill;x :onclick "ink-layout next"'
+check converted
+refused "a ';' glued to a word" '\[lexical\] a .;. glued to pill'
+
+case_ pending-list
+fresh_converted
+check real
+refused "a pending entry that no longer matches a command" 'PENDING_T3 lists :onscroll in widget bar-content'
+fresh
+edit "$(Y)" '(slider-row :name "speakers" :kind "sink"' '(slider-row :name "speakers" :kind {query}'
+check real
+refused "a pending command whose text is unchanged but whose reads are not: refused even without --strict" 'in widget slider-row: \[R-29\] it reads query'
+
+echo
+if ((failures)); then
+    echo "$failures assertion(s) failed"
+    exit 1
+fi
+echo "all assertions passed"
