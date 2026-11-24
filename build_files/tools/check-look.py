@@ -8,7 +8,8 @@ reasons on failure.
   check-look.py --root DIR tokens             _tokens.scss holds exactly the spec's table
   check-look.py --root DIR yuck --base REF    eww.yuck: balanced, widgets defined and used, windows kept, icons resolved
   check-look.py --root DIR svg                every icon on its grid, whole coordinates, token colours only
-  check-look.py --root DIR sway --base REF    bindings identical to REF, no blur, square corners, no layer effects
+  check-look.py --root DIR sway --base REF    bindings identical to REF apart from the removals listed in
+                                              BINDING_REMOVALS, no blur, square corners, no layer effects
   check-look.py --root DIR palette            no old palette value left under etc/skel/.config
   check-look.py --root DIR copied             colours copied into sway, mako, fuzzel, swaylock, the terminal, zellij
   check-look.py --root DIR keys               every key of swaylock, mako, fuzzel and the sway look section is known
@@ -624,10 +625,20 @@ def binding_lines(text):
     return [l for l in text.splitlines() if re.match(r"\s*(bindsym|bindcode|mode)\b", l)]
 
 
+# bindings removed on purpose (not a change of the look), each line as written in the sway configuration, leading
+# spaces aside. Feature 0009 R-6 (plan 0009 T-6): Return and keypad Enter in the launcher's two modes are left to the
+# search field, whose own command hands its text to `apps run`; this binding read the results of whichever search
+# finished last. A line listed here is dropped from the base's lines only; anything else still has to be identical.
+BINDING_REMOVALS = {
+    "bindsym Return exec ~/.config/eww/scripts/apps accept",
+    "bindsym KP_Enter exec ~/.config/eww/scripts/apps accept",
+}
+
+
 def cmd_sway(root, base):
     cur = read(root, SWAY)
     old = git_show(root, base, SWAY)
-    a, b = binding_lines(old), binding_lines(cur)
+    a, b = [l for l in binding_lines(old) if l.strip() not in BINDING_REMOVALS], binding_lines(cur)
     if a != b:
         for l in sorted(set(a) - set(b)):
             err(f"sway: binding gone or changed: {l.strip()}")
@@ -1273,6 +1284,15 @@ PY_BANNED_KEYWORDS = {"executable", "env", "preexec_fn"}
 SH_CODE_PROGRAMS = {"awk", "gawk", "mawk", "nawk", "sed", "perl", "python", "python3", "ruby", "node", "php", "lua",
                     "tclsh", "expect"}
 PY_BANNED_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint"}
+# The one foreign library a launcher script may call, and only in one function (feature 0009 R-10): GLib's lookup of a
+# desktop entry by its identifier, the question gtk-launch asks, to know which file it will start. ctypes stays banned
+# everywhere else; here it may load only this library by this name, take only these symbols (none of them runs a
+# command) and these two types, and the symbols only be called or given their restype and argtypes.
+PY_FFI_FUNCTION = "glib_entry_file"
+PY_FFI_LIBRARY = "libgio-2.0.so.0"
+PY_FFI_SYMBOLS = {"g_desktop_app_info_new", "g_desktop_app_info_get_filename", "g_object_unref"}
+PY_FFI_TYPES = {"c_void_p", "c_char_p"}
+PY_FFI_SETTABLE = {"restype", "argtypes"}
 # shell words that start the program named after them
 SH_WRAPPERS = {"exec", "command", "builtin", "env", "sudo", "doas", "pkexec", "run0", "nohup", "setsid", "timeout",
                "nice", "ionice", "stdbuf", "flock", "chrt", "taskset", "xargs", "systemd-run", "flatpak-spawn",
@@ -1822,6 +1842,95 @@ def declaration_problems():
 
 
 # ── the launcher's scripts (R-31, R-38) ──
+def ffi_problems(tree, parents, func_of, ffi_import):
+    """The narrow use of ctypes PY_FFI_* allow, or why a use is outside it. Every use is refused unless it has exactly
+    the allowed form: one `import ctypes` in the function PY_FFI_FUNCTION; one handle `H = ctypes.CDLL(PY_FFI_LIBRARY)`
+    there; H used only as `H.<symbol>` for a symbol of PY_FFI_SYMBOLS; a symbol only called, or bound to a name of that
+    function that is only called or given a type in PY_FFI_SETTABLE; ctypes used only for CDLL and PY_FFI_TYPES, a type
+    only as a plain value."""
+    probs = []
+
+    def ln(n):
+        return f"line {getattr(n, 'lineno', '?')}"
+
+    imports = [n for n in ast.walk(tree) if isinstance(n, ast.Import) and any(a.name == "ctypes" for a in n.names)]
+    if not imports:
+        return probs
+    if len(imports) != 1 or not ffi_import(imports[0]):
+        return probs   # refused by the import rule itself
+    f = parents[imports[0]]
+    names_in = [n for n in ast.walk(tree) if isinstance(n, ast.Name)]
+    handle = None
+    for n in names_in:
+        if n.id != "ctypes":
+            continue
+        a = parents.get(n)
+        if func_of(n) is not f or not (isinstance(a, ast.Attribute) and a.value is n and isinstance(n.ctx, ast.Load)):
+            probs.append(f"[R-31] {ln(n)}: ctypes used other than by one of its attributes in {PY_FFI_FUNCTION}")
+            continue
+        if a.attr in PY_FFI_TYPES:
+            if not isinstance(parents.get(a), (ast.List, ast.Tuple, ast.Assign)) or isinstance(a.ctx, ast.Store):
+                probs.append(f"[R-31] {ln(n)}: ctypes.{a.attr} used other than as a plain value")
+            continue
+        if a.attr != "CDLL":
+            probs.append(f"[R-31] {ln(n)}: ctypes.{a.attr}, which the check does not allow")
+            continue
+        c = parents.get(a)
+        asg = parents.get(c)
+        if not (isinstance(c, ast.Call) and c.func is a and len(c.args) == 1 and not c.keywords
+                and isinstance(c.args[0], ast.Constant) and c.args[0].value == PY_FFI_LIBRARY
+                and isinstance(asg, ast.Assign) and asg.value is c and len(asg.targets) == 1
+                and isinstance(asg.targets[0], ast.Name)):
+            probs.append(f"[R-31] {ln(n)}: ctypes.CDLL other than `H = ctypes.CDLL(\"{PY_FFI_LIBRARY}\")`")
+            continue
+        if handle is not None:
+            probs.append(f"[R-31] {ln(n)}: a second library handle")
+            continue
+        handle = asg.targets[0].id
+    if handle is None:
+        return probs
+    aliases = set()
+    for n in names_in:
+        if n.id != handle:
+            continue
+        a = parents.get(n)
+        if isinstance(n.ctx, ast.Store) and isinstance(a, ast.Assign) and isinstance(a.value, ast.Call) \
+                and isinstance(a.value.func, ast.Attribute) and a.value.func.attr == "CDLL":
+            continue    # its one binding, judged above
+        if func_of(n) is not f or not (isinstance(a, ast.Attribute) and a.value is n and isinstance(n.ctx, ast.Load)):
+            probs.append(f"[R-31] {ln(n)}: the library handle {handle} used other than by one of its symbols")
+            continue
+        if a.attr not in PY_FFI_SYMBOLS:
+            probs.append(f"[R-31] {ln(n)}: {handle}.{a.attr}, a symbol the check does not allow")
+            continue
+        u = parents.get(a)
+        if isinstance(u, ast.Call) and u.func is a:
+            continue
+        if isinstance(u, ast.Assign) and u.value is a and len(u.targets) == 1 and isinstance(u.targets[0], ast.Name):
+            aliases.add(u.targets[0].id)
+            continue
+        probs.append(f"[R-31] {ln(n)}: {handle}.{a.attr} used other than by a call or one name")
+    for n in names_in:
+        if n.id not in aliases:
+            continue
+        a = parents.get(n)
+        if func_of(n) is not f:
+            probs.append(f"[R-31] {ln(n)}: the symbol {n.id} used outside {PY_FFI_FUNCTION}")
+        elif isinstance(n.ctx, ast.Store):
+            if not (isinstance(a, ast.Assign) and isinstance(a.value, ast.Attribute)
+                    and isinstance(a.value.value, ast.Name) and a.value.value.id == handle):
+                probs.append(f"[R-31] {ln(n)}: the symbol {n.id} bound to something else")
+        elif isinstance(a, ast.Call) and a.func is n:
+            continue
+        elif isinstance(a, ast.Attribute) and a.value is n and a.attr in PY_FFI_SETTABLE \
+                and isinstance(a.ctx, ast.Store):
+            continue
+        else:
+            probs.append(f"[R-31] {ln(n)}: the symbol {n.id} used other than by a call or by setting "
+                         f"{sorted(PY_FFI_SETTABLE)}")
+    return probs
+
+
 def py_launcher_problems(src, siblings):
     """Why a Python script of the launcher could hand a value built at run time to a shell or to the window manager,
     or start an input program. `siblings` are the launcher's scripts it may start by their path."""
@@ -1842,11 +1951,18 @@ def py_launcher_problems(src, siblings):
                 return n
         return None
 
+    def ffi_import(n):
+        """`import ctypes` alone, directly in the one function allowed to ask GLib."""
+        f = func_of(n)
+        return len(n.names) == 1 and n.names[0].name == "ctypes" and n.names[0].asname is None \
+            and isinstance(f, ast.FunctionDef) and f.name == PY_FFI_FUNCTION and parents.get(n) is f
+
+    probs.extend(ffi_problems(tree, parents, func_of, ffi_import))
     funcs = {}
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
             for a in n.names:
-                if a.name.split(".")[0] in PY_BANNED_MODULES:
+                if a.name.split(".")[0] in PY_BANNED_MODULES and not ffi_import(n):
                     probs.append(f"[R-31] {ln(n)}: imports {a.name}, which can run commands")
                 if a.name in ("os", "subprocess", "sys") and a.asname:
                     probs.append(f"[R-31] {ln(n)}: imports {a.name} under another name")
@@ -2381,6 +2497,19 @@ def start(app, text):
     run_quiet([os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash"), "close"], timeout=10)
     run_quiet(["swaymsg", "-q", "mode", "launcher" if text else "launcher-pinned"])
     run_quiet(["eww", "update", f"query={text}"], capture_output=True)
+
+
+def glib_entry_file(ident):
+    import ctypes
+    gio = ctypes.CDLL("libgio-2.0.so.0")
+    new = gio.g_desktop_app_info_new
+    new.restype, new.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+    get = gio.g_desktop_app_info_get_filename
+    get.restype, get.argtypes = ctypes.c_char_p, [ctypes.c_void_p]
+    info = new(ident.encode())
+    path = get(info)
+    gio.g_object_unref(info)
+    return path
 '''
 SELF_TEST_SH = """#!/bin/bash
 here=$(dirname "$(readlink -f "$0")")
@@ -2633,6 +2762,30 @@ SHELL_SELF_TESTS = [
      py_case("    run_quiet(argv)\n", "    self.run_quiet(['sh', '-c', title])\n")),
     ("a chain of special attributes", True, "python",
      py_case("    run_quiet(argv)\n", "    ().__class__.__base__.__subclasses__()\n")),
+    # the one use of ctypes allowed (GLib's lookup of a desktop entry, R-10), and every way out of it
+    ("ctypes imported at the top of the script", True, "python", py_case("import os\n", "import os\nimport ctypes\n")),
+    ("ctypes imported in another function", True, "python",
+     py_case("def notify(title, body=\"\"):\n", "def notify(title, body=\"\"):\n    import ctypes\n")),
+    ("ctypes under another name", True, "python", py_case("    import ctypes\n", "    import ctypes as c\n")),
+    ("from ctypes import", True, "python", py_case("    import ctypes\n", "    from ctypes import CDLL\n")),
+    ("another library", True, "python", py_case('ctypes.CDLL("libgio-2.0.so.0")', 'ctypes.CDLL("libc.so.6")')),
+    ("a library named at run time", True, "python", py_case('ctypes.CDLL("libgio-2.0.so.0")', "ctypes.CDLL(ident)")),
+    ("a library loaded another way", True, "python",
+     py_case('ctypes.CDLL("libgio-2.0.so.0")', 'ctypes.cdll.LoadLibrary("libgio-2.0.so.0")')),
+    ("a symbol that spawns", True, "python",
+     py_case("    gio.g_object_unref(info)\n", "    gio.g_object_unref(info)\n    gio.g_spawn_command_line_async(path)\n")),
+    ("a symbol reached by name", True, "python",
+     py_case("    gio.g_object_unref(info)\n", "    gio['system'](path)\n")),
+    ("the library handle given away", True, "python",
+     py_case("    gio.g_object_unref(info)\n", "    lib = gio\n    lib.system(path)\n")),
+    ("another ctypes attribute", True, "python",
+     py_case("    gio.g_object_unref(info)\n", "    ctypes.cast(info, ctypes.c_char_p)\n")),
+    ("a type used for more than a value", True, "python",
+     py_case("    gio.g_object_unref(info)\n", "    ctypes.c_char_p.from_address(info)\n")),
+    ("a symbol made into another function", True, "python",
+     py_case("    gio.g_object_unref(info)\n", "    new.from_address(info)(path)\n")),
+    ("a symbol rebound", True, "python",
+     py_case("    gio.g_object_unref(info)\n", "    new = run_quiet\n    new(['sh', '-c', path])\n")),
     ("env= at a spawn", True, "python",
      py_case('subprocess.Popen([prog, "--", app])', 'subprocess.Popen([prog, "--", app], env={"LD_PRELOAD": app})')),
     ("a shell script of the launcher as written", False, "shell", SELF_TEST_SH),
