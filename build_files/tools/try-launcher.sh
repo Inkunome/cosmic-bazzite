@@ -128,6 +128,16 @@ paste() {
 }
 launcher_open() { eww active-windows 2>/dev/null | grep -q '^launcher:'; }
 launcher_closed() { ! launcher_open; }
+# still_open: the launcher is listed, read again for a few seconds so that one slow answer of eww is not taken for a
+# closed launcher (a launcher that closed does not reopen by itself); when it is not, say what eww and sway answered
+still_open() {
+    until_ 10 launcher_open && return 0
+    local out rc
+    out=$(timeout 10 eww active-windows 2>&1); rc=$?
+    echo "note: the launcher is not listed: eww active-windows exit $rc [${out//$'\n'/|}], sway mode" \
+        "$(swaymsg -t get_binding_state 2>/dev/null | tr -d '\n ')" >&2
+    return 1
+}
 mode_is() { swaymsg -t get_binding_state 2>/dev/null | grep -q "\"name\": \"$1\""; }
 # the launcher is ready for keys once the window manager is in its mode: dash enters it after the window is listed
 launcher_ready() { launcher_open && mode_is launcher-pinned; }
@@ -179,7 +189,7 @@ why=()
 open_launcher || why+=("the launcher did not open")
 keys "'"
 until_ "$W" query_is "'" || why+=("the script did not receive the text \"'\" (query: $(eww get query 2>/dev/null | head -c 80))")
-launcher_open || why+=("the launcher closed")
+still_open || why+=("the launcher closed")
 [[ $(eww get results 2>/dev/null) == \[* ]] || why+=("no result list was pushed")
 markers && why+=("a marker file appeared")
 close_launcher
@@ -206,7 +216,7 @@ for p in "${payloads[@]}"; do
         why+=("the script did not receive the pasted text exactly: $(printf '%q' "$p" | head -c 60)")
     fi
     results_empty || why+=("results shown for $(printf '%q' "$p" | head -c 60)")
-    launcher_open || why+=("the launcher closed after $(printf '%q' "$p" | head -c 60)")
+    still_open || why+=("the launcher closed after $(printf '%q' "$p" | head -c 60)")
     close_launcher
 done
 # each payload's search has run once its text was pushed: a shell that ran a payload would have made its marker then
@@ -226,7 +236,7 @@ settled() { local a; a=$(qlen); sleep 2; (( a > 1000 && a == $(qlen) )) && n1=$a
 until_ "$W" grew || why+=("the script never received the pasted text (query length $(qlen))")
 until_ "$W" settled || why+=("the pasted text never settled (query length $(qlen))")
 results_empty || why+=("results shown for the long text")
-launcher_open || why+=("the launcher closed after the paste")
+still_open || why+=("the launcher closed after the paste")
 keys -k BackSpace
 shrank() { (($(qlen) == n1 - 1)); }
 until_ "$W" shrank || why+=("BackSpace after the paste did not reach the script (length $n1, then $(qlen))")
