@@ -27,6 +27,9 @@
 (defvar vol_sink_v 0)
 (defvar vol_source_v 0)
 (defvar query "")
+;; changed by every search together with query, results and sel (scripts/apps): Enter reads it before and after the
+;; launcher's state, so that what it reads belongs to one search; nothing draws it
+(defvar qgen "")
 (defvar sel 0)
 (defvar results "[]")
 (defvar pinned "[]")

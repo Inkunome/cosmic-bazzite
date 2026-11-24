@@ -640,8 +640,9 @@ class Search(Base):
 
 
     def test_enter_never_uses_an_earlier_search(self):
-        """R-6: when the search for an earlier text finishes after the search for the text now in the field, Enter
-        starts the best match for the field's text, or nothing; never a result of the earlier search."""
+        """R-6: when the search for an earlier text finishes after the search for the text now in the field, one Enter
+        starts the best match for the field's text, or nothing when nothing matches; never an entry of the earlier
+        list."""
         e = self.e
         e.app("zqxrace", "Zqxrace App")
         e.app("zqxracer", "Zqxracer Two")
@@ -672,22 +673,19 @@ class Search(Base):
         # the launcher now shows what the field's text finds
         self.assertEqual(e.var("query"), "zqxracez")
         self.assertEqual(e.json_var("results"), [])
-        # the earlier text's list is still shown and the field holds a text whose best match is another entry: the
-        # entry shown first is not started; the list for the field's text is shown, and Enter then starts its best match
+        # the earlier text's list is still shown and the field holds a text whose best match is another entry: that
+        # best match starts at once, whatever place of the earlier list was selected, and its list is shown
         stale = json.dumps(shown_like(e, "zqxrac"))
         for sel in ("0", "1"):
             with self.subTest(sel=sel):
                 e.set_state({"query": "zqxrac", "results": stale, "sel": sel}, launcher_open=True)
                 e.clear_log()
                 e.enter("zqxracer")
-                self.assertEqual(e.calls("gtk-launch"), [])
+                self.started_args("zqxracer")
+                self.assertEqual(e.var("query"), "zqxracer")
                 self.assertEqual([r["name"] for r in e.json_var("results")], ["Zqxracer Two"])
-        e.clear_log()
-        e.enter("zqxracer")
-        self.started_args("zqxracer")
-        # the earlier text's list, where the entry shown at the selected place is also the one at that place for the
-        # field's text: it starts
-        e.set_state({"query": "zqxrac", "results": stale, "sel": "0"}, launcher_open=True)
+        # the earlier text "zqxrac" shows Zqxrace App first; the field holds "zqxrace", whose best match is the same
+        e.set_state({"query": "zqxrac", "results": stale, "sel": "1"}, launcher_open=True)
         e.clear_log()
         e.enter("zqxrace")
         self.started_args("zqxrace")
@@ -698,6 +696,65 @@ class Search(Base):
         e.clear_log()
         e.enter("")
         self.started_args("zqxrace")
+        e.nothing_started(self)
+
+
+    def test_enter_before_the_last_search_pushed_anything(self):
+        """R-6: Enter pressed before the search for the field's text has pushed anything (the launcher still shows
+        what it showed when it opened, or an earlier text's list) starts the best match for the field's text on that
+        one press."""
+        e = self.e
+        e.app("zqxquick", "Zqxquick App")
+        e.app("zqxother", "Zqxother")
+        e.write(e.pins, b"zqxother\n")
+        e.run("pinned")
+        # the launcher just opened: an empty search text, the pinned apps shown, the first one selected
+        e.set_state({"query": "", "results": "[]", "sel": "0", "pinned": e.var("pinned")}, launcher_open=True)
+        e.clear_log()
+        e.enter("zqxquick")
+        self.started_args("zqxquick")
+        self.assertEqual(e.var("query"), "zqxquick")
+        # an earlier, shorter text's list shown, with another entry first
+        e.run("search", "zqx")
+        self.assertEqual([r["name"] for r in e.json_var("results")][:1], ["Zqxother"])
+        e.clear_log()
+        e.enter("zqxq")
+        self.started_args("zqxquick")
+        # a text that matches nothing: nothing starts, whatever was shown
+        e.run("search", "zqx")
+        e.clear_log()
+        e.enter("zqxnothing")
+        self.assertEqual(e.calls("gtk-launch"), [])
+        self.assertEqual(e.json_var("results"), [])
+        # an empty field while an earlier text's results are shown: nothing starts, the pinned apps are shown again
+        e.run("search", "zqx")
+        e.clear_log()
+        e.enter("")
+        self.assertEqual(e.calls("gtk-launch"), [])
+        self.assertEqual(e.var("query"), "")
+        e.nothing_started(self)
+
+    def test_enter_starts_the_entry_the_selection_was_moved_to(self):
+        """R-6 with R-10: on the list for the field's own text, Enter starts the entry the person moved the selection
+        to."""
+        e = self.e
+        e.app("zqxsel1", "Zqxsel one")
+        e.app("zqxsel2", "Zqxsel two")
+        e.app("zqxsel3", "Zqxsel three")
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxsel")
+        self.assertEqual([r["name"] for r in e.json_var("results")], ["Zqxsel one", "Zqxsel three", "Zqxsel two"])
+        e.run("nav", "next")
+        e.run("nav", "next")
+        self.assertEqual(e.var("sel"), "2")
+        e.clear_log()
+        e.enter("zqxsel")
+        self.started_args("zqxsel2")
+        # and with nothing moved, the best match
+        e.run("search", "zqxsel")
+        e.clear_log()
+        e.enter("zqxsel")
+        self.started_args("zqxsel1")
         e.nothing_started(self)
 
 

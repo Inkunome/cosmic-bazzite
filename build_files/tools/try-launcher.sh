@@ -101,25 +101,40 @@ echo "terminal chooser: $(command -v xdg-terminal-exec), configuration $XDG_ETC 
 # the widget program, from the session's configuration
 XDG_CONFIG_DIRS="$XDG_ETC:${XDG_CONFIG_DIRS:-/etc/xdg}" eww daemon >/dev/null 2>&1
 started_daemon=1
-for _ in $(seq 1 50); do eww ping >/dev/null 2>&1 && break; sleep 0.1; done
-eww ping >/dev/null 2>&1 || cannot "the eww daemon did not answer"
+# Waiting. Nothing here stands for "the launcher has caught up" by a fixed pause: every step waits for the condition
+# it needs, up to W seconds, so that a loaded machine only makes the run slower; the bound costs time only on a failure.
+W=${TRY_LAUNCHER_WAIT:-45}
+# until SECONDS COMMAND...: true as soon as the command succeeds, false once SECONDS have passed (measured by the clock,
+# so a slow command does not stretch the bound)
+until_() { local end=$((SECONDS + $1)); shift; while :; do "$@" && return 0; ((SECONDS >= end)) && return 1; sleep 0.1; done; }
+pinged() { eww ping >/dev/null 2>&1; }
+until_ "$W" pinged || cannot "the eww daemon did not answer"
 
 # typing in a compositor: the first key of a wtype run can be lost, and so can a last key that prints nothing, hence
 # the leading Shift and the trailing End (End only moves the cursor)
-keys() { wtype -d 20 -k Shift_L -s 100 "$@" -s 150 -k End; sleep 0.2; }
-paste() { printf '%s' "$1" | wl-copy; keys -M ctrl v -m ctrl; }
-# until SECONDS COMMAND...: true as soon as the command succeeds, false after SECONDS
-until_() { local n=$(($1 * 10)); shift; for _ in $(seq 1 "$n"); do "$@" && return 0; sleep 0.1; done; return 1; }
+keys() { wtype -d 20 -k Shift_L -s 100 "$@" -s 150 -k End; }
+# paste TEXT: put the text on the clipboard, wait until the clipboard serves it (wl-copy hands it over in the
+# background), then Ctrl+V
+clip_sum() { printf '%s' "$1" | sha256sum; }
+clip_is() { [[ $(timeout 5 wl-paste -n 2>/dev/null | sha256sum) == "$1" ]]; }
+paste() {
+    printf '%s' "$1" | wl-copy
+    until_ "$W" clip_is "$(clip_sum "$1")" || echo "note: the clipboard did not serve the text within ${W} s" >&2
+    keys -M ctrl v -m ctrl
+}
 launcher_open() { eww active-windows 2>/dev/null | grep -q '^launcher:'; }
 launcher_closed() { ! launcher_open; }
+mode_is() { swaymsg -t get_binding_state 2>/dev/null | grep -q "\"name\": \"$1\""; }
+# the launcher is ready for keys once the window manager is in its mode: dash enters it after the window is listed
+launcher_ready() { launcher_open && mode_is launcher-pinned; }
 open_launcher() {
     "$CFG/scripts/dash" open launcher >/dev/null 2>&1 || true
-    until_ 5 launcher_open && sleep 0.5
+    until_ "$W" launcher_ready
 }
 close_launcher() {
     launcher_open || return 0
     keys -k Escape
-    until_ 5 launcher_closed || "$CFG/scripts/dash" close >/dev/null 2>&1 || true
+    until_ "$W" launcher_closed || "$CFG/scripts/dash" close >/dev/null 2>&1 || true
     swaymsg -q mode default >/dev/null 2>&1 || true
 }
 # the text the launcher's script last pushed as the search text, exactly (eww get adds one newline)
@@ -151,8 +166,7 @@ markers() { compgen -G "$dir/marker-*" >/dev/null; }
 why=()
 open_launcher || why+=("the launcher did not open")
 keys "'"
-until_ 5 query_is "'" || why+=("the script did not receive the text \"'\" (query: $(eww get query 2>/dev/null | head -c 80))")
-sleep 0.5
+until_ "$W" query_is "'" || why+=("the script did not receive the text \"'\" (query: $(eww get query 2>/dev/null | head -c 80))")
 launcher_open || why+=("the launcher closed")
 [[ $(eww get results 2>/dev/null) == \[* ]] || why+=("no result list was pushed")
 markers && why+=("a marker file appeared")
@@ -176,15 +190,14 @@ payloads=(
 for p in "${payloads[@]}"; do
     open_launcher || { why+=("the launcher did not open"); continue; }
     paste "$p"
-    if ! until_ 5 query_is "$p"; then
+    if ! until_ "$W" query_is "$p"; then
         why+=("the script did not receive the pasted text exactly: $(printf '%q' "$p" | head -c 60)")
     fi
-    sleep 0.5
     results_empty || why+=("results shown for $(printf '%q' "$p" | head -c 60)")
     launcher_open || why+=("the launcher closed after $(printf '%q' "$p" | head -c 60)")
     close_launcher
 done
-sleep 1
+# each payload's search has run once its text was pushed: a shell that ran a payload would have made its marker then
 for m in "$dir"/marker-*; do [[ -e $m ]] && why+=("a shell ran a payload's command (${m##*/} created)"); done
 result "2 (${#payloads[@]} texts that leave quotes or hold {}, {0}, \${...}: no marker, no application found)" "${why[@]}"
 
@@ -195,16 +208,18 @@ open_launcher || why+=("the launcher did not open")
 paste "$long"
 qlen() { eww get query 2>/dev/null | python3 -I -c 'import sys; print(len(sys.stdin.read().rstrip("\n")))'; }
 grew() { (($(qlen) > 1000)); }
-until_ 10 grew || why+=("the script never received the pasted text (query length $(qlen))")
-sleep 1
-n1=$(qlen)
+# the last search of the paste has pushed: the length stays the same for two seconds
+n1=0
+settled() { local a; a=$(qlen); sleep 2; (( a > 1000 && a == $(qlen) )) && n1=$a; }
+until_ "$W" grew || why+=("the script never received the pasted text (query length $(qlen))")
+until_ "$W" settled || why+=("the pasted text never settled (query length $(qlen))")
 results_empty || why+=("results shown for the long text")
 launcher_open || why+=("the launcher closed after the paste")
 keys -k BackSpace
 shrank() { (($(qlen) == n1 - 1)); }
-until_ 10 shrank || why+=("BackSpace after the paste did not reach the script (length $n1, then $(qlen))")
+until_ "$W" shrank || why+=("BackSpace after the paste did not reach the script (length $n1, then $(qlen))")
 keys -k Escape
-until_ 5 launcher_closed || why+=("Escape did not close the launcher")
+until_ "$W" launcher_closed || why+=("Escape did not close the launcher")
 swaymsg -q mode default >/dev/null 2>&1 || true
 markers && why+=("a marker file appeared")
 result "3 (100,000 characters pasted: results, keys still taken, Escape closes; the field kept $n1 characters)" "${why[@]}"
@@ -237,8 +252,8 @@ search() {
     local text=$1; shift
     open_launcher || { why+=("the launcher did not open for $text"); return 1; }
     paste "$text"
-    until_ 5 query_is "$text" || { why+=("the script did not receive $text"); return 1; }
-    sleep 0.7
+    until_ "$W" query_is "$text" || { why+=("the script did not receive $text"); return 1; }
+    # the search pushes its text and its results in one update: they are read once the text is there
     local got want
     got=$(names_of results)
     want=$(printf '%s\n' "$@")
@@ -252,7 +267,7 @@ start() {
     search "$1" "$2" || { close_launcher; return 1; }
     if [[ $3 == qxc && -n $shot ]] && command -v grim >/dev/null; then grim "$shot" && echo "note item 4: screenshot $shot"; fi
     keys -k Return
-    until_ 8 test -e "$dir/rec/$3"
+    until_ "$W" test -e "$dir/rec/$3"
     local r=$?
     close_launcher
     return $r
@@ -263,13 +278,14 @@ expect_args() {   # expect_args LABEL ARG...: the recorder started for LABEL rec
     want=$(printf '%s\n' "${@:2}")
     [[ $got == "$want" ]] || why+=("$1 received [${got//$'\n'/|}], not [${want//$'\n'/|}]")
 }
-expect_not_started() {   # expect_not_started LABEL NAME
-    sleep 2
-    [[ -e $dir/rec/$1 ]] && why+=("$1 ($2) was started")
+expect_not_started() {   # expect_not_started LABEL NAME: the person is told, and only then is it judged not started
     if command -v makoctl >/dev/null; then
-        until_ 5 notified "$2" || why+=("no notification for $2 (makoctl history)")
+        until_ "$W" notified "$2" || why+=("no notification for $2 (makoctl history)")
         notified "Could not start" || why+=("no \"Could not start\" notification")
+    else
+        sleep 5
     fi
+    [[ -e $dir/rec/$1 ]] && why+=("$1 ($2) was started")
 }
 
 start "qxa quote" "Qxa Quote File" qxa || true
@@ -297,11 +313,11 @@ start "qxj player's" "Qxj Player's Game" qxj || true
 expect_args qxj qxj
 # the usual applications: the session's terminal entry, when it is installed
 if [[ -f /usr/share/applications/Alacritty.desktop ]]; then
-    search "alacritty" "Alacritty" && { keys -k Return; }
-    sleep 1; close_launcher
     has_term() { swaymsg -t get_tree 2>/dev/null | grep -q '"app_id": "Alacritty"'; }
-    if until_ 8 has_term; then swaymsg -q '[app_id="Alacritty"] kill' >/dev/null 2>&1 || true
+    search "alacritty" "Alacritty" && { keys -k Return; }
+    if until_ "$W" has_term; then swaymsg -q '[app_id="Alacritty"] kill' >/dev/null 2>&1 || true
     else why+=("the terminal (Alacritty) did not start"); fi
+    close_launcher
 else
     echo "note item 4: no Alacritty entry here: the usual terminal not tried"
 fi
@@ -321,7 +337,7 @@ open_launcher || why+=("the launcher did not open")
 [[ $(names_of pinned) == "Qxj Player's Game" ]] || why+=("pinned shows [$(names_of pinned | tr '\n' '|')], not [Qxj Player's Game]")
 rm -f "$dir/rec/qxj"
 keys -k Return
-until_ 8 test -e "$dir/rec/qxj" || why+=("Return on the pinned application started nothing")
+until_ "$W" test -e "$dir/rec/qxj" || why+=("Return on the pinned application started nothing")
 close_launcher
 "$CFG/scripts/apps" dock-sync >/dev/null 2>&1 || why+=("apps dock-sync failed")
 [[ $(names_of dock_apps | sort | tr '\n' '|') == "Qxj Player's Game|Terminal|" ]] \
