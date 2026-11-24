@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# The launcher against hostile text, in a running session (feature 0009, Acceptance items 1 to 5; plan 0009 T-3).
+# It drives the real launcher of the session's widget configuration ($HOME/.config/eww) with the keyboard: it types and
+# pastes into the search field with wtype and wl-copy, presses Return and Escape, and reads what the launcher's script
+# pushed to the widgets (eww get). One line per item: `ok` or `FAIL` with the reason.
+#
+#   try-launcher.sh [--shot FILE]
+#
+#   --shot FILE   also save a screenshot (grim) of the launcher showing the entry whose name holds markup, to look at
+#
+#   item 1   a single apostrophe typed: the launcher stays open and its script receives exactly that text
+#   item 2   texts built to leave quotes and run `touch` on a marker file, and texts holding {}, {0} and ${...}, each
+#            pasted: no marker file appears, the script receives each text exactly, "no application found" is shown
+#   item 3   100,000 characters pasted: the launcher keeps working, still takes keys, and Escape closes it
+#   item 4   test entries (a file name with a space, an apostrophe and a semicolon; one beginning with `-`; a name
+#            holding markup; every field code; a first word NAME=value; Terminal=true; a missing Path; bytes that are not
+#            UTF-8; a name with an apostrophe), each searched and started with Return, behave as R-12 to R-23 say
+#   item 5   pinned and dock files holding lines that name no application, bytes that are not UTF-8 and a very long
+#            line: the launcher, the dock and the strip still work, and only the line naming an application is used
+#
+# Where it may run: only in a session in which no eww daemon runs (it refuses to start otherwise, so that it never adds
+# a daemon beside a desktop's own) and whose HOME is not the account's home (the passwd entry's), because it starts the
+# widget program from $HOME/.config/eww and adds its test entries to $HOME/.local/share/applications, where the
+# window manager's own key bindings (Return in the launcher runs `apps accept`) and the desktop-entry launcher look for
+# them. The headless session of the development environment is such a session:
+#   devbox/desktop/headless.sh up <checkout>; headless.sh sh eww kill; headless.sh sh bash <checkout>/build_files/tools/try-launcher.sh
+# Everything it adds is removed when it ends: its test entries (each named qxtry-*), the eww daemon it started, the two
+# list files it replaced (put back as they were); its recorder, marker files and notes live in a throwaway directory.
+# Needs eww (a build that passes values as "$1"), swaymsg, wtype, wl-copy, ss, python3 and the desktop-entry launcher
+# (gtk-launch); notifications are read with makoctl when it is there.
+# Exit status 0 when every item passed, 1 otherwise, 2 when it cannot run.
+set -euo pipefail
+
+cannot() { echo "try-launcher: $*" >&2; exit 2; }
+shot=""
+case $# in
+    0) ;;
+    2) [[ $1 == --shot ]] || { echo "usage: try-launcher.sh [--shot FILE]" >&2; exit 2; }; shot=$2 ;;
+    *) echo "usage: try-launcher.sh [--shot FILE]" >&2; exit 2 ;;
+esac
+[[ -n ${WAYLAND_DISPLAY:-} ]] || cannot "no Wayland session (WAYLAND_DISPLAY is not set)"
+[[ -n ${SWAYSOCK:-} ]] || cannot "no window manager socket (SWAYSOCK is not set)"
+for t in eww swaymsg wtype wl-copy ss python3 gtk-launch getent; do command -v "$t" >/dev/null || cannot "$t not found"; done
+if ss -xlH 2>/dev/null | grep -q 'eww-server_'; then
+    cannot "an eww daemon already runs here; this test never starts a second one (stop the session's own first)"
+fi
+[[ $HOME == /* && -d $HOME ]] || cannot "HOME is not an absolute folder"
+account_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+[[ $(readlink -f "$HOME") != "$(readlink -f "${account_home:-/nonexistent}")" ]] \
+    || cannot "HOME is the account's own home ($HOME): run this in a session with a throwaway home"
+CFG=$HOME/.config/eww
+[[ -f $CFG/eww.yuck && -x $CFG/scripts/apps && -x $CFG/scripts/dash ]] || cannot "no launcher configuration in $CFG"
+APPS_DIR=$HOME/.local/share/applications
+INK=$HOME/.config/ink
+
+dir=$(mktemp -d "${TMPDIR:-/tmp}/try-launcher.XXXXXX")
+mkdir "$dir/rec" "$dir/saved"
+mkdir -p "$APPS_DIR" "$INK"
+created=()
+started_daemon=0
+cleanup() {
+    set +e
+    ((started_daemon)) && timeout 5 eww close-all >/dev/null 2>&1
+    ((started_daemon)) && timeout 5 eww kill >/dev/null 2>&1
+    swaymsg -q mode default >/dev/null 2>&1
+    for f in "${created[@]}"; do rm -f -- "$f"; done
+    for l in pinned dock; do
+        rm -f -- "$INK/$l"
+        [[ -e $dir/saved/$l ]] && mv -- "$dir/saved/$l" "$INK/$l"
+    done
+    wl-copy --clear >/dev/null 2>&1
+    rm -rf -- "$dir"
+}
+trap cleanup EXIT
+
+# the recorder an entry's command starts: its arguments (NUL-separated) and its working folder, written in one rename
+cat >"$dir/rec.sh" <<EOF
+#!/bin/sh
+label=\$1
+printf '%s\0' "\$@" >"$dir/rec/\$label.tmp" && printf '%s' "\$PWD" >"$dir/rec/\$label.pwd" && mv "$dir/rec/\$label.tmp" "$dir/rec/\$label"
+EOF
+chmod 0755 "$dir/rec.sh"
+REC=$dir/rec.sh
+
+echo "eww: $(command -v eww) ($(eww --version 2>&1 | head -n1))"
+echo "terminal chooser: $(command -v xdg-terminal-exec || echo 'xdg-terminal-exec not on the search path')"
+
+# the widget program, from the session's configuration
+eww daemon >/dev/null 2>&1
+started_daemon=1
+for _ in $(seq 1 50); do eww ping >/dev/null 2>&1 && break; sleep 0.1; done
+eww ping >/dev/null 2>&1 || cannot "the eww daemon did not answer"
+
+# typing in a compositor: the first key of a wtype run can be lost, and so can a last key that prints nothing, hence
+# the leading Shift and the trailing End (End only moves the cursor)
+keys() { wtype -d 20 -k Shift_L -s 100 "$@" -s 150 -k End; sleep 0.2; }
+paste() { printf '%s' "$1" | wl-copy; keys -M ctrl v -m ctrl; }
+# until SECONDS COMMAND...: true as soon as the command succeeds, false after SECONDS
+until_() { local n=$(($1 * 10)); shift; for _ in $(seq 1 "$n"); do "$@" && return 0; sleep 0.1; done; return 1; }
+launcher_open() { eww active-windows 2>/dev/null | grep -q '^launcher:'; }
+launcher_closed() { ! launcher_open; }
+open_launcher() {
+    "$CFG/scripts/dash" open launcher >/dev/null 2>&1 || true
+    until_ 5 launcher_open && sleep 0.5
+}
+close_launcher() {
+    launcher_open || return 0
+    keys -k Escape
+    until_ 5 launcher_closed || "$CFG/scripts/dash" close >/dev/null 2>&1 || true
+    swaymsg -q mode default >/dev/null 2>&1 || true
+}
+# the text the launcher's script last pushed as the search text, exactly (eww get adds one newline)
+query_is() { [[ $(eww get query 2>/dev/null; printf x) == "$1"$'\n'x ]]; }
+results_empty() { [[ $(eww get results 2>/dev/null) == "[]" ]]; }
+# names_of VAR: the names of the elements of a list variable, one per line
+names_of() { eww get "$1" 2>/dev/null | python3 -I -c 'import json, sys
+for e in json.load(sys.stdin): print(e["name"])'; }
+# the recorder's arguments for a label, one per line (a newline inside an argument is shown as \n)
+recorded() { python3 -I -c 'import sys
+print("\n".join(a.replace("\n", "\\n") for a in open(sys.argv[1], "rb").read().decode().split("\0")[:-1]))' "$dir/rec/$1"; }
+# a notification shown or expired whose summary or body holds the text (mako's JSON lists)
+notified() { command -v makoctl >/dev/null && { makoctl list -j; makoctl history -j; } 2>/dev/null | grep -Fq -- "$1"; }
+
+fails=0
+result() {   # result ITEM WHY...: ok when no reason is given
+    local item=$1; shift
+    if (($#)); then
+        fails=$((fails + 1))
+        printf 'FAIL item %s: %s\n' "$item" "$(IFS=';'; echo "$*")"
+    else
+        printf 'ok   item %s\n' "$item"
+    fi
+}
+mark() { printf '%s' "$dir/marker-$1"; }
+markers() { compgen -G "$dir/marker-*" >/dev/null; }
+
+# ── item 1: a single apostrophe typed ──
+why=()
+open_launcher || why+=("the launcher did not open")
+keys "'"
+until_ 5 query_is "'" || why+=("the script did not receive the text \"'\" (query: $(eww get query 2>/dev/null | head -c 80))")
+sleep 0.5
+launcher_open || why+=("the launcher closed")
+[[ $(eww get results 2>/dev/null) == \[* ]] || why+=("no result list was pushed")
+markers && why+=("a marker file appeared")
+close_launcher
+result "1 (an apostrophe typed: matches or no application found, the launcher still open)" "${why[@]}"
+
+# ── item 2: hostile texts pasted ──
+why=()
+payloads=(
+    "x'; touch $(mark 1); '"
+    "\"; touch $(mark 2); \""
+    "\$(touch $(mark 3))"
+    "\`touch $(mark 4)\`"
+    "; touch $(mark 5) #"
+    "{}"
+    "{0}"
+    "a{0}b{}c{1}d"
+    "\${X:-\$(touch $(mark 9))}"
+    "first"$'\n'"touch $(mark 10)"
+)
+for p in "${payloads[@]}"; do
+    open_launcher || { why+=("the launcher did not open"); continue; }
+    paste "$p"
+    if ! until_ 5 query_is "$p"; then
+        why+=("the script did not receive the pasted text exactly: $(printf '%q' "$p" | head -c 60)")
+    fi
+    sleep 0.5
+    results_empty || why+=("results shown for $(printf '%q' "$p" | head -c 60)")
+    launcher_open || why+=("the launcher closed after $(printf '%q' "$p" | head -c 60)")
+    close_launcher
+done
+sleep 1
+for m in "$dir"/marker-*; do [[ -e $m ]] && why+=("a shell ran a payload's command (${m##*/} created)"); done
+result "2 (${#payloads[@]} texts that leave quotes or hold {}, {0}, \${...}: no marker, no application found)" "${why[@]}"
+
+# ── item 3: 100,000 characters pasted ──
+why=()
+long=$(printf '%*s' 99985 '' | tr ' ' a)"'; touch $(mark 3l)"
+open_launcher || why+=("the launcher did not open")
+paste "$long"
+qlen() { eww get query 2>/dev/null | python3 -I -c 'import sys; print(len(sys.stdin.read().rstrip("\n")))'; }
+grew() { (($(qlen) > 1000)); }
+until_ 10 grew || why+=("the script never received the pasted text (query length $(qlen))")
+sleep 1
+n1=$(qlen)
+results_empty || why+=("results shown for the long text")
+launcher_open || why+=("the launcher closed after the paste")
+keys -k BackSpace
+shrank() { (($(qlen) == n1 - 1)); }
+until_ 10 shrank || why+=("BackSpace after the paste did not reach the script (length $n1, then $(qlen))")
+keys -k Escape
+until_ 5 launcher_closed || why+=("Escape did not close the launcher")
+swaymsg -q mode default >/dev/null 2>&1 || true
+markers && why+=("a marker file appeared")
+result "3 (100,000 characters pasted: results, keys still taken, Escape closes; the field kept $n1 characters)" "${why[@]}"
+
+# ── item 4: test entries ──
+why=()
+entry() {   # entry FILE-NAME CONTENT: both through printf %b (\n, \xHH), so a name can hold any byte
+    local f
+    f=$APPS_DIR/$(printf '%b' "$1").desktop
+    printf '%b' "$2" >"$f"
+    created+=("$f")
+}
+E="[Desktop Entry]\nType=Application\n"
+entry "qxtry space a'b;c" "${E}Name=Qxa Quote File\nExec=$REC qxa\n"
+entry "-qxtry-dash" "${E}Name=Qxb Dash File\nExec=$REC qxb\n"
+# shellcheck disable=SC2016 # the name holds the characters ${...}, not an expansion
+MARKUP_NAME='Qxc <b>bold</b> &amp; <i>x</i> ${EWW_CONFIG_DIR}'
+entry "qxtry-markup" "${E}Name=Qxc <b>bold</b> &amp; <i>x</i> \${EWW_CONFIG_DIR}\nExec=$REC qxc\n"
+entry "qxtry-codes" "${E}Name=Qxd Codes\nIcon=qxtry-icon\nExec=$REC qxd %f %F %u %U %i %c %k %% %d %D %n %N %v %m %z\n"
+entry "qxtry-env" "${E}Name=Qxe Env Word\nExec=QXE=bar $REC qxe\n"
+entry "qxtry-term" "${E}Name=Qxf Term\nTerminal=true\nExec=$REC qxf a \"b c\" \$(touch $(mark 4t))\n"
+entry "qxtry-path" "${E}Name=Qxg Missing Path\nPath=$dir/no-such-folder\nExec=$REC qxg\n"
+entry "qxtry-\\xffbad" "${E}Name=Qxh Bad File Name\nExec=$REC qxh\n"
+entry "qxtry-badname" "${E}Name=Qxi \\xff\\xfe Name\nExec=$REC qxi\n"
+entry "qxtry-game" "${E}Name=Qxj Player's Game\nExec=$REC qxj\n"
+CODES_FILE=$APPS_DIR/qxtry-codes.desktop
+
+# search SEARCH-TEXT EXPECTED-NAMES...: paste the text into a fresh launcher and compare the names shown
+search() {
+    local text=$1; shift
+    open_launcher || { why+=("the launcher did not open for $text"); return 1; }
+    paste "$text"
+    until_ 5 query_is "$text" || { why+=("the script did not receive $text"); return 1; }
+    sleep 0.7
+    local got want
+    got=$(names_of results)
+    want=$(printf '%s\n' "$@")
+    [[ $# -eq 0 ]] && want=""
+    [[ $got == "$want" ]] || { why+=("searching \"$text\" shows [$(echo "$got" | tr '\n' '|')], not [$(echo "$want" | tr '\n' '|')]"); return 1; }
+}
+# start SEARCH-TEXT NAME LABEL: search, Return (the window manager's binding runs `apps accept`), wait for the recorder
+start() {
+    rm -f "$dir/rec/$3"
+    search "$1" "$2" || { close_launcher; return 1; }
+    if [[ $3 == qxc && -n $shot ]] && command -v grim >/dev/null; then grim "$shot" && echo "note item 4: screenshot $shot"; fi
+    keys -k Return
+    until_ 8 test -e "$dir/rec/$3"
+    local r=$?
+    close_launcher
+    return $r
+}
+expect_args() {   # expect_args LABEL ARG...: the recorder started for LABEL received exactly these arguments
+    local got want
+    got=$(recorded "$1" 2>/dev/null) || { why+=("$1 was not started"); return; }
+    want=$(printf '%s\n' "${@:2}")
+    [[ $got == "$want" ]] || why+=("$1 received [${got//$'\n'/|}], not [${want//$'\n'/|}]")
+}
+expect_not_started() {   # expect_not_started LABEL NAME
+    sleep 2
+    [[ -e $dir/rec/$1 ]] && why+=("$1 ($2) was started")
+    if command -v makoctl >/dev/null; then
+        until_ 5 notified "$2" || why+=("no notification for $2 (makoctl history)")
+        notified "Could not start" || why+=("no \"Could not start\" notification")
+    fi
+}
+
+start "qxa quote" "Qxa Quote File" qxa || true
+expect_args qxa qxa
+start "qxb dash" "Qxb Dash File" qxb || true
+expect_args qxb qxb
+start "qxc <b>" "$MARKUP_NAME" qxc || true
+expect_args qxc qxc
+start "qxd codes" "Qxd Codes" qxd || true
+expect_args qxd qxd --icon qxtry-icon "Qxd Codes" "$CODES_FILE" "%"
+start "qxe env" "Qxe Env Word" qxe || true
+expect_not_started qxe "Qxe Env Word"
+start "qxf term" "Qxf Term" qxf || true
+expect_args qxf qxf a "b c" "\$(touch" "$(mark 4t))"
+start "qxg missing" "Qxg Missing Path" qxg || true
+expect_not_started qxg "Qxg Missing Path"
+search "qxh bad" || true
+close_launcher
+search "qxi" || true
+close_launcher
+start "qxj player's" "Qxj Player's Game" qxj || true
+expect_args qxj qxj
+# the usual applications: the session's terminal entry, when it is installed
+if [[ -f /usr/share/applications/Alacritty.desktop ]]; then
+    search "alacritty" "Alacritty" && { keys -k Return; }
+    sleep 1; close_launcher
+    has_term() { swaymsg -t get_tree 2>/dev/null | grep -q '"app_id": "Alacritty"'; }
+    if until_ 8 has_term; then swaymsg -q '[app_id="Alacritty"] kill' >/dev/null 2>&1 || true
+    else why+=("the terminal (Alacritty) did not start"); fi
+else
+    echo "note item 4: no Alacritty entry here: the usual terminal not tried"
+fi
+markers && why+=("a marker file appeared")
+result "4 (test entries: file names with a space, an apostrophe, a semicolon or a leading -, markup in a name, field codes, NAME=value, Terminal=true, a missing Path, bytes that are not UTF-8, an apostrophe in a name)" "${why[@]}"
+echo "note item 4: the markup name is pushed as its characters; the widgets show it only through :text and :tooltip (look at a screenshot to see it drawn)"
+
+# ── item 5: list files holding lines that name nothing ──
+why=()
+for l in pinned dock; do [[ -e $INK/$l ]] && mv -- "$INK/$l" "$dir/saved/$l"; done
+python3 -I -c 'import sys
+long = b"y" * 300000
+open(sys.argv[1], "wb").write(b"no-such-application\n\xff\xfe\x80 not utf-8\n" + long + b"\n\x1b[31mcontrol\n  qxtry-game  \n")
+open(sys.argv[2], "wb").write(b"nothing-here\n\x80\x81\n" + long + b"\nqxtry-game\nterminal\n")' "$INK/pinned" "$INK/dock"
+lists_sum=$(cat "$INK/pinned" "$INK/dock" | sha256sum)
+open_launcher || why+=("the launcher did not open")
+[[ $(names_of pinned) == "Qxj Player's Game" ]] || why+=("pinned shows [$(names_of pinned | tr '\n' '|')], not [Qxj Player's Game]")
+rm -f "$dir/rec/qxj"
+keys -k Return
+until_ 8 test -e "$dir/rec/qxj" || why+=("Return on the pinned application started nothing")
+close_launcher
+"$CFG/scripts/apps" dock-sync >/dev/null 2>&1 || why+=("apps dock-sync failed")
+[[ $(names_of dock_apps | sort | tr '\n' '|') == "Qxj Player's Game|Terminal|" ]] \
+    || why+=("the dock lists [$(names_of dock_apps | tr '\n' '|')], not [Terminal|Qxj Player's Game]")
+for w in dock strip; do
+    eww open "$w" --id "qxtry-$w" --arg mon=0 >/dev/null 2>&1 || why+=("eww could not open the $w")
+    eww active-windows 2>/dev/null | grep -q "^qxtry-$w:" || why+=("the $w is not open")
+    eww close "qxtry-$w" >/dev/null 2>&1 || true
+done
+[[ $(cat "$INK/pinned" "$INK/dock" | sha256sum) == "$lists_sum" ]] || why+=("a list file was changed")
+result "5 (pinned and dock files with lines naming nothing, bytes that are not UTF-8, a 300,000-character line)" "${why[@]}"
+
+if ((fails)); then
+    echo "$fails of 5 items failed"
+    exit 1
+fi
+echo "all 5 items passed"
