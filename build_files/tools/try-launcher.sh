@@ -109,6 +109,10 @@ W=${TRY_LAUNCHER_WAIT:-45}
 until_() { local end=$((SECONDS + $1)); shift; while :; do "$@" && return 0; ((SECONDS >= end)) && return 1; sleep 0.1; done; }
 pinged() { eww ping >/dev/null 2>&1; }
 until_ "$W" pinged || cannot "the eww daemon did not answer"
+# the daemon this script started: a run is only meaningful if it stays the one daemon (a second one makes the session's
+# ewwguard run panic, which closes the launcher and resets the window manager's mode)
+daemons() { ss -xlpH 2>/dev/null | grep 'eww-server_' | grep -o 'pid=[0-9]*' | sort -u | tr '\n' ' '; }
+DAEMON=$(daemons)
 
 # typing in a compositor: the first key of a wtype run can be lost, and so can a last key that prints nothing, hence
 # the leading Shift and the trailing End (End only moves the cursor)
@@ -129,7 +133,10 @@ mode_is() { swaymsg -t get_binding_state 2>/dev/null | grep -q "\"name\": \"$1\"
 launcher_ready() { launcher_open && mode_is launcher-pinned; }
 open_launcher() {
     "$CFG/scripts/dash" open launcher >/dev/null 2>&1 || true
-    until_ "$W" launcher_ready
+    until_ "$W" launcher_ready && return 0
+    echo "note: after dash open launcher: window listed: $(launcher_open && echo yes || echo no); sway mode:" \
+        "$(swaymsg -t get_binding_state 2>/dev/null | tr -d '\n ')" >&2
+    return 1
 }
 close_launcher() {
     launcher_open || return 0
@@ -152,6 +159,11 @@ notified() { command -v makoctl >/dev/null && { makoctl list -j; makoctl history
 fails=0
 result() {   # result ITEM WHY...: ok when no reason is given
     local item=$1; shift
+    local now; now=$(daemons)
+    if [[ $now != "$DAEMON" ]]; then
+        echo "note: during item ${item%% *} the eww daemon changed from [$DAEMON] to [$now]: something outside the launcher started or killed one"
+        DAEMON=$now
+    fi
     if (($#)); then
         fails=$((fails + 1))
         printf 'FAIL item %s: %s\n' "$item" "$(IFS=';'; echo "$*")"
