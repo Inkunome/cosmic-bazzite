@@ -42,15 +42,22 @@ open(p, "w").write(s[:at] + new + s[at + len(old):])' "$@" || no "the edit above
 # the first launcher's search field (eww.yuck line 497), once converted
 SEARCH='~/.config/eww/scripts/apps search \"$1\""'
 
-# the check as it is, and the same check with its pending list emptied (what plan 0009 T-3 leaves)
+# the check as it is; since plan 0009 T-3 its pending list is empty, so "converted" (the name the cases below use for the
+# check with an empty pending list) is the same check; "pending" is the check given two pending entries again, so that
+# the mechanism of the list stays tested (case pending-list)
 mkdir -p "$tmp/tools"
 cp "$here/check-look.py" "$tmp/tools/real.py"
-python3 -I -c 'import re, sys
+python3 -I -c 'import sys
 s = open(sys.argv[1]).read()
-new, n = re.subn(r"\nPENDING_T3 = \[\n.*?\n\]\n", "\nPENDING_T3 = []\n", s, flags=re.S)
-if n != 1:
-    sys.exit("test-check-look: no PENDING_T3 list to empty")
-open(sys.argv[2], "w").write(new)' "$here/check-look.py" "$tmp/tools/converted.py"
+if s.count("\nPENDING_T3 = []\n") != 1:
+    sys.exit("test-check-look: the PENDING_T3 list of check-look.py is not empty (plan 0009 T-3 emptied it)")
+open(sys.argv[2], "w").write(s)
+entries = ("\nPENDING_T3 = [\n"
+           "    ((\"defwidget\", \"bar-content\"), \":onscroll\", \"wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}\"),\n"
+           "    ((\"defwidget\", \"slider-row\"), \":onchange\", \"~/.config/eww/scripts/audio set ${kind} {}\"),\n"
+           "]\n")
+open(sys.argv[3], "w").write(s.replace("\nPENDING_T3 = []\n", entries))' \
+    "$here/check-look.py" "$tmp/tools/converted.py" "$tmp/tools/pending.py" || { echo "  FAIL: the check copies"; exit 1; }
 
 # the repository's files as they are
 fresh() {
@@ -61,26 +68,15 @@ fresh() {
 }
 Y() { printf '%s' "$tmp/r/$EWW/eww.yuck"; }
 S() { printf '%s' "$tmp/r/$EWW/scripts/$1"; }
-# the nine commands converted to "$1" as plan 0009 T-3 is to do (one plausible form each; this test only needs a form
-# that reads its value as a positional parameter)
-convert() {
-    edit "$(Y)" 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}' 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ \"5%$1\"'
-    edit "$(Y)" 'audio set ${kind} {}' 'audio set ${kind} \"$1\"'
-    python3 -I -c 'import sys
-p = sys.argv[1]
-s = open(p).read()
-for old, new, n in [("brightnessctl -q set {}%", "brightnessctl -q set \\\"$1%\\\"", 2),
-                    ("apps search '"'"'{}'"'"'", "apps search \\\"$1\\\"", 2),
-                    ("apps run '"'"'{}'"'"'", "apps run \\\"$1\\\"", 2),
-                    ("echo '"'"'{0} {1}'"'"'", "echo \\\"$1 $2\\\"", 1)]:
-    if s.count(old) != n:
-        sys.exit(f"test-check-look: {old!r} occurs {s.count(old)} times")
-    s = s.replace(old, new)
-open(p, "w").write(s)' "$(Y)"
+# the nine commands as they were before plan 0009 T-3 converted them to "$1" (used by the case pending-list)
+unconvert() {
+    edit "$(Y)" 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ \"5%$1\"' 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}'
+    edit "$(Y)" 'audio set ${kind} \"$1\"' 'audio set ${kind} {}'
 }
-fresh_converted() { fresh; convert; }
+# the repository's files hold the nine commands converted since plan 0009 T-3
+fresh_converted() { fresh; }
 
-# check WHICH [--strict]: run the check copy WHICH (real or converted) on the copy; output in $tmp/out, status in $rc
+# check WHICH [--strict]: run the check copy WHICH (real, converted or pending) on the copy; output in $tmp/out, status in $rc
 check() {
     local which=$1
     shift
@@ -100,16 +96,12 @@ accepted() {
 echo "baseline"
 fresh
 check real
-accepted "the repository's files, without --strict (the nine commands of plan 0009 T-3 pending)"
-if grep -c '^  PENDING' "$tmp/out" | grep -qx 13; then ok "13 pending reasons, for nine commands"; else no "pending reasons: $(grep -c '^  PENDING' "$tmp/out")"; fi
+accepted "the repository's files, without --strict"
+if grep -q '^  PENDING' "$tmp/out"; then no "pending reasons printed: $(grep -c '^  PENDING' "$tmp/out")"; else ok "no pending reason (the list of plan 0009 T-3 is empty)"; fi
 check real --strict
-refused "the repository's files with --strict, while plan 0009 T-3 is pending" '\[R-28\]'
-lines=$({ grep -oE '^  - eww\.yuck:[0-9]+' "$tmp/out" || true; } | grep -oE '[0-9]+$' | sort -n | uniq | tr '\n' ' ' || true)
-if [[ $lines == "78 244 313 497 498 529 530 792 827 " ]]; then ok "with --strict, exactly the nine lines of T-3: $lines"
-else no "with --strict, lines refused: $lines"; fi
-fresh_converted
-check converted --strict
-accepted "the files once the nine commands read \"\$1\", with --strict"
+accepted "the repository's files with --strict (the nine commands read \"\$1\")"
+if grep -nE '[{][0-9]?[}]' "$(Y)"; then no "a placeholder ({}, {0}, {1}...) is left in eww.yuck"
+else ok "no placeholder ({}, {0}, {1}...) anywhere in eww.yuck"; fi
 
 case_ input-placeholder
 for form in "'{}'" '{}' '\"{}\"' '{0}' "'{0}'"; do
@@ -309,7 +301,8 @@ else no "--strict without python3 (status $drc)"; sed 's/^/      /' "$tmp/out" |
 PATH="$tmp/bin" BASE_REF=HEAD "$tmp/bin/bash" "$tmp/r/build_files/tools/check-look.sh" >"$tmp/out" 2>&1 || true
 if grep -A1 '^\[1\]' "$tmp/out" | grep -q 'SKIPPED (python3 not found)'; then ok "the plain run without python3 says SKIPPED at step 1"
 else no "the plain run without python3"; sed 's/^/      /' "$tmp/out" | head -20; fi
-# the real check (the pending list as it is) on the repository's files: --strict refuses at step 1
+# the real check on the repository's files: step 1 passes with --strict (the copy holds only the eww files, so later
+# steps may fail; only step 1 is judged here)
 fresh
 mkdir -p "$tmp/r/build_files/tools"
 cp "$here/check-look.sh" "$here/check-look.py" "$tmp/r/build_files/tools/"
@@ -318,8 +311,9 @@ git -C "$tmp/r" add -A
 git -C "$tmp/r" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm t
 drc=0
 BASE_REF=HEAD bash "$tmp/r/build_files/tools/check-look.sh" --strict >"$tmp/out" 2>&1 || drc=$?
-if ((drc == 1)) && grep -q "FAIL: check 'shell-commands'" "$tmp/out"; then ok "--strict refuses the commands pending for T-3"
-else no "--strict with pending commands (status $drc)"; sed 's/^/      /' "$tmp/out" | head -20; fi
+if ! grep -q "FAIL: check 'shell-commands'" "$tmp/out" && grep -q '^\[2\]' "$tmp/out"; then
+    ok "--strict passes step 1 on the repository's files"
+else no "--strict step 1 on the repository's files (status $drc)"; sed 's/^/      /' "$tmp/out" | head -20; fi
 if grep -q 'check shell-commands --strict' "$here/check-look.sh"; then ok "the driver passes --strict to step 1"
 else no "the driver does not pass --strict to step 1"; fi
 
@@ -393,11 +387,19 @@ refused "a ';' glued to a word" '\[lexical\] a .;. glued to pill'
 
 case_ pending-list
 fresh_converted
-check real
+check pending
 refused "a pending entry that no longer matches a command" 'PENDING_T3 lists :onscroll in widget bar-content'
 fresh
+unconvert
+check pending
+accepted "two pending commands, without --strict"
+if grep -c '^  PENDING' "$tmp/out" | grep -qx 2; then ok "2 pending reasons, for two commands"; else no "pending reasons: $(grep -c '^  PENDING' "$tmp/out")"; fi
+check pending --strict
+refused "the same with --strict" 'in widget bar-content: \[R-28\]'
+fresh
+unconvert
 edit "$(Y)" '(slider-row :name "speakers" :kind "sink"' '(slider-row :name "speakers" :kind {query}'
-check real
+check pending
 refused "a pending command whose text is unchanged but whose reads are not: refused even without --strict" 'in widget slider-row: \[R-29\] it reads query'
 
 echo

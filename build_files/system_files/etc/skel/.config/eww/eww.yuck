@@ -75,7 +75,7 @@
           (image :path "${EWW_CONFIG_DIR}/icons/${bat.icon}.svg" :image-width 24 :image-height 24)))
       (eventbox :timeout "10s" :onhover "~/.config/eww/scripts/popopen volpop vol ${mon} '~/.config/eww/scripts/audio sync'"
                 :onhoverlost "eww update vol_pill=false && ~/.config/eww/scripts/popclose volpop vol"
-                :onscroll "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}"
+                :onscroll "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ \"5%$1\""
                 :onclick "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
         (box :class "pill vol ${sink.muted ? 'muted' : ''}" :tooltip {sink.muted ? "muted" : "volume ${sink.vol}%"}
           (image :path {"${EWW_CONFIG_DIR}/icons/" + (sink.muted ? "vol-muted" : sink.vol < 34 ? "vol-low" : "vol-high") + ".svg"}
@@ -241,7 +241,7 @@
         (label :class "pct" :halign "end" :text "${round(val, 0)}%"))
       (box :class "slider-line" :space-evenly false
         (scale :timeout "10s" :class "slider" :hexpand true :valign "center" :min 0 :max 101 :value val
-               :onchange "~/.config/eww/scripts/audio set ${kind} {}")))))
+               :onchange "~/.config/eww/scripts/audio set ${kind} \"$1\"")))))
 
 ;; pick the default device: the current one is marked. The button passes the device's numeric id, never its name or
 ;; description: those are chosen by whichever program created the device, and eww runs the command with /bin/sh -c
@@ -310,7 +310,7 @@
           (label :class "dim" :halign "start" :hexpand true :text "brightness")
           (label :class "pct" :halign "end" :text "${qs.bright}%"))
         (scale :timeout "10s" :class "slider" :min 1 :max 101 :value {qs.bright >= 0 ? qs.bright : 50}
-               :onchange "brightnessctl -q set {}%"))
+               :onchange "brightnessctl -q set \"$1%\""))
       (label :class "pop-title" :halign "start" :text "settings")
       (box :orientation "v" :space-evenly false :spacing 4
         (box :spacing 4
@@ -494,8 +494,8 @@
     ;; search field first: it takes the keyboard focus when the launcher opens
     (box :space-evenly false :spacing 10
       (input :class "search" :hexpand true :timeout "5s"
-             :onchange "~/.config/eww/scripts/apps search '{}'"
-             :onaccept "~/.config/eww/scripts/apps run '{}'")
+             :onchange "~/.config/eww/scripts/apps search \"$1\""
+             :onaccept "~/.config/eww/scripts/apps run \"$1\"")
       (button :timeout "10s" :class "pop-btn" :onclick "~/.config/eww/scripts/dash close" "close"))
     ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds): its place is kept, so it never
     ;; pushes what is under it
@@ -526,8 +526,8 @@
     :style "border-image-source: url('${EWW_CONFIG_DIR}/icons/panel-frame.svg');"
     (box :space-evenly false :spacing 10
       (input :class "search" :hexpand true :timeout "5s"
-             :onchange "~/.config/eww/scripts/apps search '{}'"
-             :onaccept "~/.config/eww/scripts/apps run '{}'")
+             :onchange "~/.config/eww/scripts/apps search \"$1\""
+             :onaccept "~/.config/eww/scripts/apps run \"$1\"")
       (button :timeout "10s" :class "pop-btn" :onclick "~/.config/eww/scripts/dash close" "close"))
     ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds)
     (label :class "lmsg" :halign "start" :visible {lmsg != ""} :text lmsg)
@@ -789,7 +789,7 @@
   :stacking "overlay"
   :exclusive false
   :namespace "ink-ptr"
-  (eventbox :timeout "5s" :onhover "echo '{0} {1}' > $XDG_RUNTIME_DIR/ink-ptr"
+  (eventbox :timeout "5s" :onhover "echo \"$1 $2\" > $XDG_RUNTIME_DIR/ink-ptr"
     (box :class "ptrprobe" :hexpand true :vexpand true)))
 
 ;; the picker: its position is given when it opens (--pos), under the pointer
@@ -824,7 +824,7 @@
           (label :class "dim" :halign "start" :hexpand true :text "screen brightness")
           (label :class "pct" :halign "end" :text "${qs.bright}%"))
         (scale :timeout "10s" :class "slider" :min 1 :max 101 :value {qs.bright >= 0 ? qs.bright : 50}
-               :onchange "brightnessctl -q set {}%"))
+               :onchange "brightnessctl -q set \"$1%\""))
       ;; the power profile (when power-profiles-daemon is there): click one to switch
       (box :orientation "v" :space-evenly false :spacing 4 :visible {qs.profile != "unknown"}
         (label :class "dim" :halign "start" :text "power profile")

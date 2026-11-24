@@ -891,6 +891,14 @@ def yuck_commands(src):
 # command is not affected). The default-device button passes the device's numeric id, never its name (step 15).
 COMMAND_CHANGES = {
     "~/.config/eww/scripts/audio default ${kind} '${d.name}'": "~/.config/eww/scripts/audio default ${kind} ${d.id}",
+    # feature 0009 R-41 (plan 0009 T-3): the patched widget program hands a widget's values to the shell as "$1", "$2"
+    # and replaces no placeholder; these are the nine commands that used one (as written in eww.yuck, escapes included)
+    "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}": 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ \\"5%$1\\"',
+    "~/.config/eww/scripts/audio set ${kind} {}": '~/.config/eww/scripts/audio set ${kind} \\"$1\\"',
+    "brightnessctl -q set {}%": 'brightnessctl -q set \\"$1%\\"',
+    "~/.config/eww/scripts/apps search '{}'": '~/.config/eww/scripts/apps search \\"$1\\"',
+    "~/.config/eww/scripts/apps run '{}'": '~/.config/eww/scripts/apps run \\"$1\\"',
+    "echo '{0} {1}' > $XDG_RUNTIME_DIR/ink-ptr": 'echo \\"$1 $2\\" > $XDG_RUNTIME_DIR/ink-ptr',
 }
 
 
@@ -1222,18 +1230,9 @@ EXCEPTION_SOURCES = {"workspaces": ("deflisten", "~/.config/eww/scripts/workspac
 # Listed on 2026-11-23 by plan 0009 T-4: the commands that still use the placeholder, which plan 0009 T-3 converts to
 # "$1" (feature 0009 R-41). With --strict (the acceptance mode) they fail like any other; without it their placeholder
 # and value-text reasons are printed as PENDING and do not fail, every other reason still does. An entry that no longer
-# matches a command fails in both modes: the list can only shrink, to nothing.
-PENDING_T3 = [
-    (("defwidget", "bar-content"), ":onscroll", "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}"),
-    (("defwidget", "slider-row"), ":onchange", "~/.config/eww/scripts/audio set ${kind} {}"),
-    (("defwidget", "quick"), ":onchange", "brightnessctl -q set {}%"),
-    (("defwidget", "launcher"), ":onchange", "~/.config/eww/scripts/apps search '{}'"),
-    (("defwidget", "launcher"), ":onaccept", "~/.config/eww/scripts/apps run '{}'"),
-    (("defwidget", "launcher-long"), ":onchange", "~/.config/eww/scripts/apps search '{}'"),
-    (("defwidget", "launcher-long"), ":onaccept", "~/.config/eww/scripts/apps run '{}'"),
-    (("defwindow", "ptrprobe"), ":onhover", "echo '{0} {1}' > $XDG_RUNTIME_DIR/ink-ptr"),
-    (("defwidget", "batpop"), ":onchange", "brightnessctl -q set {}%"),
-]
+# matches a command fails in both modes: the list can only shrink, to nothing. Emptied by plan 0009 T-3 on 2026-11-24:
+# every command reads its values as "$1", "$2" (COMMAND_CHANGES lists the nine).
+PENDING_T3 = []
 PENDING_TAGS = ("[R-28]", "[value-text]")
 
 # the widget program passes text to these commands; they may only call a script, with plain words and "$1"
