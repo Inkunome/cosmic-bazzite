@@ -14,20 +14,23 @@
 #   item 3   100,000 characters pasted: the launcher keeps working, still takes keys, and Escape closes it
 #   item 4   test entries (a file name with a space, an apostrophe and a semicolon; one beginning with `-`; a name
 #            holding markup; every field code; a first word NAME=value; Terminal=true; a missing Path; bytes that are not
-#            UTF-8; a name with an apostrophe), each searched and started with Return, behave as R-12 to R-23 say
+#            UTF-8; a name with an apostrophe), each searched and started with Return, behave as R-12 to R-23 say; the
+#            Terminal=true entry runs inside the session's terminal (the one Super+Shift+Return opens, R-18), chosen by
+#            the real terminal chooser (xdg-terminal-exec) from the list the checkout ships for the image
 #   item 5   pinned and dock files holding lines that name no application, bytes that are not UTF-8 and a very long
 #            line: the launcher, the dock and the strip still work, and only the line naming an application is used
 #
 # Where it may run: only in a session in which no eww daemon runs (it refuses to start otherwise, so that it never adds
 # a daemon beside a desktop's own) and whose HOME is not the account's home (the passwd entry's), because it starts the
 # widget program from $HOME/.config/eww and adds its test entries to $HOME/.local/share/applications, where the
-# window manager's own key bindings (Return in the launcher runs `apps accept`) and the desktop-entry launcher look for
-# them. The headless session of the development environment is such a session:
+# launcher's search field (Return runs its own `apps run "$1"`) and the desktop-entry launcher look for them. The eww
+# daemon it starts gets the checkout's etc/xdg first in XDG_CONFIG_DIRS, so that the terminal chooser reads the list the
+# image installs in /etc/xdg (the checkout is the one this script is in). The headless session of the development environment is such a session:
 #   devbox/desktop/headless.sh up <checkout>; headless.sh sh eww kill; headless.sh sh bash <checkout>/build_files/tools/try-launcher.sh
 # Everything it adds is removed when it ends: its test entries (each named qxtry-*), the eww daemon it started, the two
 # list files it replaced (put back as they were); its recorder, marker files and notes live in a throwaway directory.
-# Needs eww (a build that passes values as "$1"), swaymsg, wtype, wl-copy, ss, python3 and the desktop-entry launcher
-# (gtk-launch); notifications are read with makoctl when it is there.
+# Needs eww (a build that passes values as "$1"), swaymsg, wtype, wl-copy, ss, python3, the desktop-entry launcher
+# (gtk-launch) and the terminal chooser (xdg-terminal-exec); notifications are read with makoctl when it is there.
 # Exit status 0 when every item passed, 1 otherwise, 2 when it cannot run.
 set -euo pipefail
 
@@ -40,7 +43,7 @@ case $# in
 esac
 [[ -n ${WAYLAND_DISPLAY:-} ]] || cannot "no Wayland session (WAYLAND_DISPLAY is not set)"
 [[ -n ${SWAYSOCK:-} ]] || cannot "no window manager socket (SWAYSOCK is not set)"
-for t in eww swaymsg wtype wl-copy ss python3 gtk-launch getent; do command -v "$t" >/dev/null || cannot "$t not found"; done
+for t in eww swaymsg wtype wl-copy ss python3 gtk-launch xdg-terminal-exec getent; do command -v "$t" >/dev/null || cannot "$t not found"; done
 if ss -xlH 2>/dev/null | grep -q 'eww-server_'; then
     cannot "an eww daemon already runs here; this test never starts a second one (stop the session's own first)"
 fi
@@ -52,6 +55,14 @@ CFG=$HOME/.config/eww
 [[ -f $CFG/eww.yuck && -x $CFG/scripts/apps && -x $CFG/scripts/dash ]] || cannot "no launcher configuration in $CFG"
 APPS_DIR=$HOME/.local/share/applications
 INK=$HOME/.config/ink
+# the terminal chooser's configuration the image installs in /etc/xdg, from the checkout this script belongs to
+XDG_ETC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../system_files/etc/xdg" 2>/dev/null && pwd) \
+    || cannot "no etc/xdg beside this script (run the copy of a checkout)"
+[[ -f $XDG_ETC/sway-xdg-terminals.list ]] || cannot "no sway-xdg-terminals.list in $XDG_ETC"
+# the session's terminal: what Super+Shift+Return runs in the session's sway configuration
+# shellcheck disable=SC2016 # the pattern holds the characters $term, not an expansion
+TERM_PROG=$(sed -n 's/^set \$term \([^ ]*\) *$/\1/p' "$HOME/.config/sway/config" | head -n1)
+[[ -n $TERM_PROG ]] || cannot "no \$term in $HOME/.config/sway/config"
 
 dir=$(mktemp -d "${TMPDIR:-/tmp}/try-launcher.XXXXXX")
 mkdir "$dir/rec" "$dir/saved"
@@ -73,20 +84,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# the recorder an entry's command starts: its arguments (NUL-separated) and its working folder, written in one rename
+# the recorder an entry's command starts: its arguments (NUL-separated), its working folder and the name of the program
+# that started it, written in one rename
 cat >"$dir/rec.sh" <<EOF
 #!/bin/sh
 label=\$1
+cat /proc/\$PPID/comm >"$dir/rec/\$label.parent" 2>/dev/null
 printf '%s\0' "\$@" >"$dir/rec/\$label.tmp" && printf '%s' "\$PWD" >"$dir/rec/\$label.pwd" && mv "$dir/rec/\$label.tmp" "$dir/rec/\$label"
 EOF
 chmod 0755 "$dir/rec.sh"
 REC=$dir/rec.sh
 
 echo "eww: $(command -v eww) ($(eww --version 2>&1 | head -n1))"
-echo "terminal chooser: $(command -v xdg-terminal-exec || echo 'xdg-terminal-exec not on the search path')"
+echo "terminal chooser: $(command -v xdg-terminal-exec), configuration $XDG_ETC first; the session's terminal: $TERM_PROG"
 
 # the widget program, from the session's configuration
-eww daemon >/dev/null 2>&1
+XDG_CONFIG_DIRS="$XDG_ETC:${XDG_CONFIG_DIRS:-/etc/xdg}" eww daemon >/dev/null 2>&1
 started_daemon=1
 for _ in $(seq 1 50); do eww ping >/dev/null 2>&1 && break; sleep 0.1; done
 eww ping >/dev/null 2>&1 || cannot "the eww daemon did not answer"
@@ -232,7 +245,8 @@ search() {
     [[ $# -eq 0 ]] && want=""
     [[ $got == "$want" ]] || { why+=("searching \"$text\" shows [$(echo "$got" | tr '\n' '|')], not [$(echo "$want" | tr '\n' '|')]"); return 1; }
 }
-# start SEARCH-TEXT NAME LABEL: search, Return (the window manager's binding runs `apps accept`), wait for the recorder
+# start SEARCH-TEXT NAME LABEL: search, Return (the search field runs `apps run` with its own text), wait for the
+# recorder
 start() {
     rm -f "$dir/rec/$3"
     search "$1" "$2" || { close_launcher; return 1; }
@@ -270,6 +284,9 @@ start "qxe env" "Qxe Env Word" qxe || true
 expect_not_started qxe "Qxe Env Word"
 start "qxf term" "Qxf Term" qxf || true
 expect_args qxf qxf a "b c" "\$(touch" "$(mark 4t))"
+# started by the session's terminal itself (it runs the program as its own child)
+parent=$(cat "$dir/rec/qxf.parent" 2>/dev/null || true)
+[[ $parent == "$TERM_PROG" ]] || why+=("qxf was started by \"$parent\", not by the session's terminal ($TERM_PROG)")
 start "qxg missing" "Qxg Missing Path" qxg || true
 expect_not_started qxg "Qxg Missing Path"
 search "qxh bad" || true
