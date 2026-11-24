@@ -7,9 +7,11 @@ Standard library only. Every test runs the script as a program of its own, in a 
 folder and runtime folder, with an environment built from nothing: no display, no window manager socket, no session
 bus (one test starts a private bus of its own). The programs the script calls (eww, swaymsg, notify-send, sh, the dash
 script, gtk-launch, gtk4-launch) are replaced by recorders that write their arguments to a log and exit. In the entry
-tests gtk-launch is a stand-in that finds the entry by its identifier in the throwaway data folder and hands it to the
-system's GLib (`gio launch`), which interprets its command; the real gtk-launch needs a display, which a test must not
-open. Every entry a test can start runs only the recorder `zrec`.
+tests and the resolution tests gtk-launch is a stand-in that does what gtk-launch does, short of opening a display: it
+finds the entry by its identifier with GLib's own lookup (g_desktop_app_info_new on the identifier, with `.desktop` added
+unless it ends with it) and hands the file found to the system's GLib (`gio launch`), which interprets its command; the
+real gtk-launch needs a display, which a test must not open. Every entry a test can start runs only a recorder.
+The script itself asks the system's GLib which file the desktop-entry launcher will start, in every test.
 
 --script runs the same tests against another copy of the script (used to see them fail on the old one).
 """
@@ -35,6 +37,33 @@ if len(sys.argv) > 2 and sys.argv[1] == "--script":
 SCRIPT = os.path.abspath(SCRIPT)
 
 PY = "/usr/bin/python3"
+SKEL = os.path.join(os.path.dirname(SCRIPT), "..", "..", "..")      # etc/skel of the checkout the script is from
+SYSTEM_FILES = os.path.join(SKEL, "..", "..")
+SWAY_CONFIG = os.path.join(SKEL, ".config", "sway", "config")
+WIDGETS = os.path.join(SKEL, ".config", "eww", "eww.yuck")
+APPS_CMD = "~/.config/eww/scripts/apps"
+
+
+def enter_command(text):
+    """What Enter in the launcher's search field runs, read from the session's files: the window manager's binding of
+    Return in the launcher's modes when it has one (it takes the key first), the field's own `:onaccept` otherwise, with
+    the field's text as its "$1". Returns the arguments given to the launcher's script."""
+    with open(SWAY_CONFIG, encoding="utf-8") as f:
+        sway = f.read()
+    for mode in ("launcher", "launcher-pinned"):
+        block = re.search(r'^mode "%s" \{\n(.*?)^\}' % re.escape(mode), sway, re.M | re.S)
+        assert block, f"no mode {mode} in the sway configuration"
+        bound = re.findall(r"^\s*bindsym (?:Return|KP_Enter) exec (.*)$", block.group(1), re.M)
+        if bound:
+            words = bound[0].split()
+            assert words[0] == APPS_CMD, bound[0]
+            return words[1:]
+    with open(WIDGETS, encoding="utf-8") as f:
+        widgets = f.read()
+    accepts = re.findall(r':onaccept "([^"\\]*(?:\\.[^"\\]*)*)"', widgets)
+    assert accepts and len(set(accepts)) == 1, accepts
+    assert accepts[0] == APPS_CMD + ' run \\"$1\\"', accepts[0]
+    return ["run", text]
 TOKEN_RE = re.compile(r"[A-Za-z0-9%._][A-Za-z0-9%._-]{0,1023}", re.ASCII)
 NOT_FOUND = "application not found"
 
@@ -65,6 +94,18 @@ try:
 except OSError:
     st = {"vars": {}, "active": ""}
 if args[:1] == ["update"]:
+    # a test can hold one update (the argument named in STATE.hold) until it creates STATE.go: a search that is slow
+    hold = STATE + ".hold"
+    if os.path.exists(hold) and open(hold).read() in args[1:]:
+        os.unlink(hold)
+        open(STATE + ".held", "w").close()
+        import time
+        for _ in range(400):
+            if os.path.exists(STATE + ".go"):
+                break
+            time.sleep(0.05)
+        with open(STATE) as f:
+            st = json.load(f)
     for kv in args[1:]:
         k, _, v = kv.partition("=")
         st["vars"][k] = v
@@ -77,9 +118,11 @@ elif args[:1] == ["active-windows"]:
     sys.stdout.write(st["active"])
 '''
 
-# The stand-in for gtk-launch in the entry tests: the same lookup by identifier, then GLib's own desktop-entry code.
+# The stand-in for gtk-launch in the entry and resolution tests: gtk-launch's own lookup (the name as given when it ends
+# in `.desktop`, with `.desktop` added otherwise, looked up with GLib's g_desktop_app_info_new), then GLib's own
+# desktop-entry code on the file found.
 GLIB_LAUNCH = r'''#!/usr/bin/python3 -I
-import json, os, subprocess, sys
+import ctypes, json, os, subprocess, sys
 LOG = %r
 a = sys.argv[1:]
 with open(LOG, "a") as f:
@@ -87,15 +130,16 @@ with open(LOG, "a") as f:
 if len(a) != 2 or a[0] != "--":
     sys.stderr.write("Unknown option\n")
     sys.exit(1)
-dirs = [os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")]
-dirs += [d for d in os.environ.get("XDG_DATA_DIRS", "").split(":") if d]
-for d in dirs:
-    p = os.path.join(d, "applications", a[1] + ".desktop")
-    if os.path.isfile(p):
-        break
-else:
+name = a[1] if a[1].endswith(".desktop") else a[1] + ".desktop"
+gio = ctypes.CDLL("libgio-2.0.so.0")
+gio.g_desktop_app_info_new.restype, gio.g_desktop_app_info_new.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+gio.g_desktop_app_info_get_filename.restype = ctypes.c_char_p
+gio.g_desktop_app_info_get_filename.argtypes = [ctypes.c_void_p]
+info = gio.g_desktop_app_info_new(os.fsencode(name))
+if not info:
     sys.stderr.write("no such application %%s\n" %% a[1])
     sys.exit(2)
+p = os.fsdecode(gio.g_desktop_app_info_get_filename(info))
 r = subprocess.run(["/usr/bin/gio", "launch", p])
 sys.exit(0 if r.returncode == 0 else 3)
 '''
@@ -253,6 +297,10 @@ class Env:
             os.unlink(self.log)
         except FileNotFoundError:
             pass
+
+    def enter(self, text):
+        """Enter pressed in the launcher's field while it holds `text`."""
+        return self.run(*enter_command(text))
 
     def search_q(self, text):
         """The token of the first result the launcher shows for `text`."""
@@ -499,13 +547,13 @@ class Token(Base):
         # Enter on the stale list: the selected place shows `one`, which is gone: nothing starts
         e.set_state({"query": "zqxlist", "results": json.dumps(shown), "sel": "0"}, launcher_open=True)
         e.clear_log()
-        e.run("accept")
+        e.enter("zqxlist")
         self.assertEqual(e.calls("gtk-launch"), [])
         self.assertEqual(e.var("lmsg"), NOT_FOUND)
-        # the second place still shows `two`: it starts, not what the index now holds at that place
+        # the second place still shows `two`, which is also the second match for the text now: it starts
         e.set_state({"query": "zqxlist", "results": json.dumps(shown), "sel": "1"}, launcher_open=True)
         e.clear_log()
-        e.run("accept")
+        e.enter("zqxlist")
         self.started_args("zqxtwo")
         e.clear_log()
         e.run("launch", q_two)
@@ -515,7 +563,7 @@ class Token(Base):
             with self.subTest(sel=sel):
                 e.set_state({"query": "zqxlist", "results": json.dumps(shown), "sel": sel}, launcher_open=True)
                 e.clear_log()
-                e.run("accept")
+                e.enter("zqxlist")
                 self.assertEqual(e.calls("gtk-launch"), [])
         # a shown element whose token was tampered with is refused
         for bad in ("zqx a'$(touch M)", 5, None, "-zqxtwo"):
@@ -523,7 +571,7 @@ class Token(Base):
                 el = dict(shown[1], q=bad)
                 e.set_state({"query": "zqxlist", "results": json.dumps([el]), "sel": "0"}, launcher_open=True)
                 e.clear_log()
-                e.run("accept")
+                e.enter("zqxlist")
                 self.assertEqual(e.calls("gtk-launch"), [])
                 self.assertEqual(e.var("lmsg"), NOT_FOUND)
         e.nothing_started(self)
@@ -589,6 +637,79 @@ class Search(Base):
                 self.assertEqual(e.calls("gtk-launch"), [])
                 self.assertEqual(e.calls("notify-send"), [])
         e.nothing_started(self)
+
+
+    def test_enter_never_uses_an_earlier_search(self):
+        """R-6: when the search for an earlier text finishes after the search for the text now in the field, Enter
+        starts the best match for the field's text, or nothing; never a result of the earlier search."""
+        e = self.e
+        e.app("zqxrace", "Zqxrace App")
+        e.app("zqxracer", "Zqxracer Two")
+        e.set_state({"query": "", "results": "[]", "sel": "0"}, launcher_open=True)
+        # the search for the earlier text "zqxrac" is slow: its first update waits until the search for the later
+        # text "zqxracez" (which matches nothing) has finished
+        with open(e.state + ".hold", "w") as f:
+            f.write("query=zqxrac")
+        slow = subprocess.Popen([e.script, "search", "zqxrac"], env=e.env, cwd=e.cwd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            end = time.time() + 30
+            while not os.path.exists(e.state + ".held") and time.time() < end:
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(e.state + ".held"), "the slow search never reached its update")
+            self.assertEqual(e.run("search", "zqxracez").returncode, 0)
+            self.assertEqual(e.json_var("results"), [])
+        finally:
+            open(e.state + ".go", "w").close()
+            slow.wait(timeout=30)
+        # what the launcher shows now belongs to the earlier text
+        self.assertEqual(e.var("query"), "zqxrac")
+        self.assertEqual([r["name"] for r in e.json_var("results")], ["Zqxrace App", "Zqxracer Two"])
+        e.clear_log()
+        e.enter("zqxracez")
+        self.assertEqual(e.calls("gtk-launch"), [])
+        self.assertEqual(e.calls("gtk4-launch"), [])
+        # the launcher now shows what the field's text finds
+        self.assertEqual(e.var("query"), "zqxracez")
+        self.assertEqual(e.json_var("results"), [])
+        # the earlier text's list is still shown and the field holds a text whose best match is another entry: the
+        # entry shown first is not started; the list for the field's text is shown, and Enter then starts its best match
+        stale = json.dumps(shown_like(e, "zqxrac"))
+        for sel in ("0", "1"):
+            with self.subTest(sel=sel):
+                e.set_state({"query": "zqxrac", "results": stale, "sel": sel}, launcher_open=True)
+                e.clear_log()
+                e.enter("zqxracer")
+                self.assertEqual(e.calls("gtk-launch"), [])
+                self.assertEqual([r["name"] for r in e.json_var("results")], ["Zqxracer Two"])
+        e.clear_log()
+        e.enter("zqxracer")
+        self.started_args("zqxracer")
+        # the earlier text's list, where the entry shown at the selected place is also the one at that place for the
+        # field's text: it starts
+        e.set_state({"query": "zqxrac", "results": stale, "sel": "0"}, launcher_open=True)
+        e.clear_log()
+        e.enter("zqxrace")
+        self.started_args("zqxrace")
+        # an empty field shows the pinned list: Enter starts the pinned entry selected
+        e.write(e.pins, b"zqxracer\nzqxrace\n")
+        e.run("pinned")
+        e.set_state({"query": "", "results": "[]", "sel": "1", "pinned": e.var("pinned")}, launcher_open=True)
+        e.clear_log()
+        e.enter("")
+        self.started_args("zqxrace")
+        e.nothing_started(self)
+
+
+def shown_like(env, text):
+    """The results the launcher's script pushes for `text`, without changing the state of the test's eww."""
+    with open(env.state) as f:
+        saved = f.read()
+    env.run("search", text)
+    res = env.json_var("results")
+    with open(env.state, "w") as f:
+        f.write(saved)
+    return res
 
 
 class Entries(Base):
@@ -681,6 +802,48 @@ class Entries(Base):
         self.assertEqual(e.calls("zrec"), [])
         self.assertEqual([a[-2:] for a in e.args("notify-send")], [["Could not start", "Zqxnopath"]])
 
+    def test_terminal_entry_in_the_session_terminal(self):
+        """R-18: an entry with Terminal=true starts in the session's terminal (the one Super+Shift+Return opens), named
+        for the terminal chooser by the file the image ships for this session's desktop name, with the entry's program
+        and arguments as separate arguments, never a command line for a shell."""
+        e = self.e
+        # the session's terminal: what Super+Shift+Return runs
+        with open(SWAY_CONFIG, encoding="utf-8") as f:
+            sway = f.read()
+        term = re.search(r"^set \$term (\S+)\s*$", sway, re.M)
+        self.assertIsNotNone(term)
+        self.assertRegex(sway, r"(?m)^bindsym \$mod\+Shift\+Return exec \$term\s*$")
+        term = term.group(1)
+        # the file the image ships for the chooser, for the desktop name the session sets
+        self.assertRegex(sway, r"(?m)^exec dbus-update-activation-environment .*XDG_CURRENT_DESKTOP=sway\b")
+        config_dir = os.path.abspath(os.path.join(SYSTEM_FILES, "etc", "xdg"))
+        listed = os.path.join(config_dir, "sway-xdg-terminals.list")
+        self.assertTrue(os.path.isfile(listed), f"the image ships no {listed}")
+        with open(listed, encoding="utf-8") as f:
+            ids = [line.strip() for line in f if line.strip() and not line.lstrip().startswith(("#", "/", "-"))]
+        self.assertTrue(ids, "the list names no terminal")
+        # that entry is the session's terminal: the installed entry of that name starts the program sway runs
+        installed = os.path.join("/usr/share/applications", ids[0])
+        self.assertTrue(os.path.isfile(installed), f"no installed entry {installed} to compare with")
+        with open(installed, encoding="utf-8") as f:
+            execs = re.findall(r"^Exec=(\S+)", f.read().split("\n[", 1)[0], re.M)
+        self.assertEqual(execs[:1], [term])
+        # the chain, with the real chooser: a stand-in entry of that name whose program is a recorder of the same name,
+        # beside two other terminals the chooser would otherwise be free to pick
+        for ident, prog in ((ids[0][:-len(".desktop")], term), ("Zqxaaterm", "zqxaaterm"), ("Zqxzzterm", "zqxzzterm")):
+            e.entry(ident, f"[Desktop Entry]\nType=Application\nName={ident} stand-in\nExec={prog}\n"
+                           "Categories=System;TerminalEmulator;\n")
+            e.recorder(prog)
+        e.env.update(XDG_CURRENT_DESKTOP="sway", XDG_CONFIG_DIRS=config_dir)
+        self.assertTrue(os.path.isfile("/usr/bin/xdg-terminal-exec"), "the terminal chooser is not installed here")
+        r = self.start("zqxterm", "Zqxterm", 'zrec a "b c" $(touch M) `touch M` %f', extra="Terminal=true\n")
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        started = self.e.wait_started(prog=term)
+        self.assertEqual([c["args"] for c in started], [["-e", "zrec", "a", "b c", "$(touch", "M)", "`touch", "M`"]])
+        time.sleep(0.3)
+        self.assertEqual(e.calls("zqxaaterm") + e.calls("zqxzzterm") + e.calls("zrec"), [])
+        self.assertEqual(os.listdir(e.cwd), [])
+
     def test_dbus_activation(self):
         """R-20: an entry with DBusActivatable=true is started by D-Bus activation of its identifier (a private bus
         that knows only this test's service)."""
@@ -702,6 +865,163 @@ class Entries(Base):
         started = e.wait_started(prog="zsvc")
         self.assertEqual([c["args"] for c in started], [["activated"]])
         self.assertEqual(e.calls("zrec"), [])
+
+
+class Resolve(Base):
+    """R-10: the entry started is the entry shown. The desktop-entry launcher finds an identifier by GLib's rules, which
+    differ from the index's (subfolders, hidden entries, a name already ending in `.desktop`, the order of the data
+    folders): nothing is started unless the file it will start is the file of the entry the index holds."""
+    glib = True
+
+    def setUp(self):
+        super().setUp()
+        e = self.e
+        # the person's Flatpak applications: a folder the index reads before ~/.local/share/applications, and GLib
+        # after it (XDG_DATA_HOME comes before XDG_DATA_DIRS)
+        self.flat = os.path.join(e.home, ".local", "share", "flatpak", "exports", "share")
+        os.makedirs(os.path.join(self.flat, "applications"))
+        e.env["XDG_DATA_DIRS"] = self.flat + ":" + e.env["XDG_DATA_DIRS"]
+        e.set_state({}, launcher_open=True)
+
+    def write_entry(self, path, name, label, extra=""):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(f"[Desktop Entry]\nType=Application\nName={name}\nExec=zrec {label}\n{extra}")
+        self.e.touch_apps()
+        t = time.time() + 5
+        os.utime(os.path.join(self.flat, "applications"), (t, t))
+
+    def labels(self):
+        return [c["args"][0] for c in self.e.calls("zrec")]
+
+    def click(self, text):
+        """Search for `text`, then click the first result shown."""
+        q = self.e.search_q(text)
+        self.e.clear_log()
+        r = self.e.run("launch", q)
+        time.sleep(0.5)
+        return r
+
+    def refused(self):
+        self.assertEqual(self.e.calls("gtk-launch"), [])
+        self.assertEqual(self.e.calls("gtk4-launch"), [])
+        self.assertEqual(self.e.var("lmsg"), NOT_FOUND)
+        self.assertEqual(self.labels(), [])
+
+    def test_subfolder_twin_not_started(self):
+        """A file in a subfolder whose path, joined with `-`, is the identifier of the entry shown."""
+        e = self.e
+        apps = os.path.join(self.flat, "applications")
+        # GLib finds the twin first: it is in XDG_DATA_HOME, the shown entry in a later data folder
+        self.write_entry(os.path.join(apps, "zqxprobe-visible.desktop"), "Zqxv Visible", "visible")
+        self.write_entry(os.path.join(e.apps_dir, "zqxprobe", "visible.desktop"), "Zqxv Twin", "twin",
+                         "NoDisplay=true\n")
+        self.click("zqxv")
+        self.refused()
+        # the review's shape: both in the same folder; GLib may take either, whichever comes last in the folder's
+        # listing: the twin never starts, the entry shown starts or nothing does
+        self.write_entry(os.path.join(e.apps_dir, "zqxprobe-same.desktop"), "Zqxs Same", "same")
+        self.write_entry(os.path.join(e.apps_dir, "zqxprobe", "same.desktop"), "Zqxs Twin", "same-twin",
+                         "NoDisplay=true\n")
+        self.click("zqxs")
+        self.assertIn(self.labels(), ([], ["same"]))
+        if not self.labels():
+            self.refused()
+
+    def test_doubled_suffix_twin_not_started(self):
+        """An entry whose identifier itself ends in `.desktop` (its file is `X.desktop.desktop`) beside a hidden
+        `X.desktop`: the desktop-entry launcher looks the identifier up as it is."""
+        e = self.e
+        self.write_entry(os.path.join(e.apps_dir, "zqxdd.desktop.desktop"), "Zqxdd Outer", "outer")
+        self.write_entry(os.path.join(e.apps_dir, "zqxdd.desktop"), "Zqxdd Inner", "inner", "NoDisplay=true\n")
+        self.click("zqxdd outer")
+        self.refused()
+        # with no twin, the desktop-entry launcher finds nothing for that identifier: nothing starts, the person is told
+        os.unlink(os.path.join(e.apps_dir, "zqxdd.desktop"))
+        e.touch_apps()
+        e.set_state({}, launcher_open=True)
+        self.click("zqxdd outer")
+        self.assertEqual(self.labels(), [])
+        self.assertEqual(e.calls("gtk-launch"), [])
+        self.assertEqual([a[-2:] for a in e.args("notify-send")], [["Could not start", "Zqxdd Outer"]])
+
+    def test_twin_in_an_earlier_data_folder_not_started(self):
+        """The same identifier in an earlier data folder, hidden from the launcher (NoDisplay), or a link there to
+        another file."""
+        e = self.e
+        apps = os.path.join(self.flat, "applications")
+        self.write_entry(os.path.join(apps, "zqxearly.desktop"), "Zqxearly Shown", "shown")
+        self.write_entry(os.path.join(e.apps_dir, "zqxearly.desktop"), "Zqxearly Twin", "twin", "NoDisplay=true\n")
+        self.click("zqxearly")
+        self.refused()
+        # Enter on the same entry
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxearly")
+        e.clear_log()
+        e.enter("zqxearly")
+        self.refused()
+        # a link in the earlier folder to a hidden file elsewhere
+        other = os.path.join(e.root, "other", "hidden.desktop")
+        self.write_entry(other, "Zqxlinked Twin", "linked-twin", "NoDisplay=true\n")
+        self.write_entry(os.path.join(apps, "zqxlinked.desktop"), "Zqxlinked Shown", "linked-shown")
+        os.symlink(other, os.path.join(e.apps_dir, "zqxlinked.desktop"))
+        e.touch_apps()
+        e.set_state({}, launcher_open=True)
+        self.click("zqxlinked")
+        self.refused()
+
+    def test_link_resolved_before_comparing(self):
+        """The file GLib names and the file of the entry are compared after every link is resolved."""
+        e = self.e
+        # the entry's file is a link to a file elsewhere
+        real = os.path.join(e.root, "elsewhere", "real.desktop")
+        self.write_entry(real, "Zqxlink File", "link-file")
+        os.symlink(real, os.path.join(e.apps_dir, "zqxlinkfile.desktop"))
+        e.touch_apps()
+        self.click("zqxlink file")
+        self.assertEqual(self.labels(), ["link-file"])
+        # GLib reaches the person's applications through a linked data folder (XDG_DATA_HOME names a link)
+        self.write_entry(os.path.join(e.apps_dir, "zqxviadir.desktop"), "Zqxviadir", "via-dir")
+        os.symlink(os.path.join(e.home, ".local", "share"), os.path.join(e.root, "share-link"))
+        e.env["XDG_DATA_HOME"] = os.path.join(e.root, "share-link")
+        self.click("zqxviadir")
+        self.assertEqual(self.labels(), ["via-dir"])
+
+    def test_ordinary_entry_starts(self):
+        """An ordinary entry, clicked or chosen with Enter, starts as before."""
+        e = self.e
+        self.write_entry(os.path.join(e.apps_dir, "zqxplain.desktop"), "Zqxplain", "plain")
+        self.click("zqxplain")
+        self.assertEqual(self.labels(), ["plain"])
+        self.assertEqual(e.args("gtk-launch"), [["--", "zqxplain"]])
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxplain")
+        e.clear_log()
+        e.enter("zqxplain")
+        time.sleep(0.5)
+        self.assertEqual(self.labels(), ["plain"])
+
+    def test_nothing_starts_when_the_file_cannot_be_established(self):
+        """When GLib cannot be asked, nothing starts and the token is refused."""
+        e = self.e
+        self.write_entry(os.path.join(e.apps_dir, "zqxnoglib.desktop"), "Zqxnoglib", "noglib")
+        q = e.search_q("zqxnoglib")
+        no_glib = ("import ctypes, importlib.machinery, importlib.util, sys\n"
+                   "def refuse(*a, **k):\n    raise OSError('no libgio here')\n"
+                   "ctypes.CDLL = refuse\n"
+                   "loader = importlib.machinery.SourceFileLoader('apps', sys.argv[1])\n"
+                   "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('apps', loader))\n"
+                   "loader.exec_module(m)\n"
+                   "sys.exit(m.main(['apps'] + sys.argv[2:]))\n")
+        for args in (["launch", q], ["run", "zqxnoglib"]):
+            with self.subTest(args=args):
+                e.set_state({}, launcher_open=True)
+                e.run("search", "zqxnoglib")
+                e.clear_log()
+                subprocess.run([PY, "-I", "-c", no_glib, e.script, *args], env=e.env, cwd=e.cwd,
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                time.sleep(0.5)
+                self.refused()
 
 
 class Index(Base):
@@ -790,9 +1110,18 @@ class Lists(Base):
         # a cache of the wrong shape is rebuilt; a cache of the right shape is data only
         cache = os.path.join(e.home, ".cache", "ink", "apps.json")
         future = time.time() + 60
+        def cached(ident, path=None, **kw):
+            el = {"id": ident, "name": "Zqxcache", "icon": "", "initial": "Z", "keywords": "",
+                  "path": os.path.join(e.apps_dir, f"{ident}.desktop") if path is None else path}
+            el.update(kw)
+            return el
         for bad in ([{"id": "$(touch M)", "name": "Zqxcache"}],
-                    [{"id": "zqx\nbad", "name": "Zqxcache", "icon": "", "initial": "Z", "keywords": ""}],
-                    [{"id": 5, "name": "Zqxcache", "icon": "", "initial": "Z", "keywords": ""}],
+                    [cached("zqx\nbad")],
+                    [cached("zqxone", id=5)],
+                    [cached("zqxone", path=os.path.join(e.root, "elsewhere", "zqxone.desktop"))],
+                    [cached("zqxone", path=os.path.join(e.apps_dir, "sub", "zqxone.desktop"))],
+                    [cached("zqxone", path=os.path.join(e.apps_dir, "zqxtwo.desktop"))],
+                    [{k: v for k, v in cached("zqxone").items() if k != "path"}],
                     {"id": "x"}, "not a list"):
             with self.subTest(cache=bad):
                 e.write(cache, json.dumps(bad).encode())
@@ -801,9 +1130,11 @@ class Lists(Base):
                 self.assertEqual(e.json_var("results"), [])
                 e.run("search", "zqxone")
                 self.assertEqual([r["name"] for r in e.json_var("results")], ["Zqxone"])
+        # the entry's own file names it differently: the cache, not a rebuild, is what is shown
         hostile = "zqx`touch M`$(touch M);x"
-        e.write(cache, json.dumps([{"id": hostile, "name": "Zqxcache", "icon": "", "initial": "Z",
-                                    "keywords": ""}]).encode())
+        e.app(hostile, "Zqxfile")
+        e.write(cache, json.dumps([cached(hostile)]).encode())
+        future = time.time() + 120
         os.utime(cache, (future, future))
         q = e.search_q("zqxcache")
         e.clear_log()
