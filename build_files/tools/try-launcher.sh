@@ -145,14 +145,21 @@ still_open() {
     return 1
 }
 mode_is() { swaymsg -t get_binding_state 2>/dev/null | grep -q "\"name\": \"$1\""; }
-# the launcher is ready for keys once the window manager is in its mode: dash enters it after the window is listed
-launcher_ready() { launcher_open && mode_is launcher-pinned; }
+# open_launcher: the launcher's window is listed (what items 1 to 5 need). The window manager's mode is waited for too,
+# but only noted when it does not come: dash enters it only when `eww active-windows` lists the window right after
+# `eww open`, and a first open on a daemon that just started, on a loaded machine, can come before the listing; dash
+# then resets the mode to default and the launcher stays open without Escape, Up and Down (a finding of plan 0009 T-6,
+# older than feature 0009; item 3's Escape check still fails when it happens there)
 open_launcher() {
     "$CFG/scripts/dash" open launcher >/dev/null 2>&1 || true
-    until_ "$W" launcher_ready && return 0
-    echo "note: after dash open launcher: window listed: $(launcher_open && echo yes || echo no); sway mode:" \
-        "$(swaymsg -t get_binding_state 2>/dev/null | tr -d '\n ')" >&2
-    return 1
+    if ! until_ "$W" launcher_open; then
+        echo "note: after dash open launcher: the window is not listed; sway mode:" \
+            "$(swaymsg -t get_binding_state 2>/dev/null | tr -d '\n ')" >&2
+        return 1
+    fi
+    until_ 10 mode_is launcher-pinned \
+        || echo "note: the launcher opened without the window manager's mode (dash's check came before eww listed it)" >&2
+    return 0
 }
 close_launcher() {
     launcher_open || return 0
