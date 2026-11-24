@@ -285,7 +285,7 @@ expect_not_started() {   # expect_not_started LABEL NAME: the person is told, an
     else
         sleep 5
     fi
-    [[ -e $dir/rec/$1 ]] && why+=("$1 ($2) was started")
+    if [[ -e $dir/rec/$1 ]]; then why+=("$1 ($2) was started"); fi
 }
 
 start "qxa quote" "Qxa Quote File" qxa || true
