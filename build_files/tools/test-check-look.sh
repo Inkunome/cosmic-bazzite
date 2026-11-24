@@ -11,7 +11,8 @@
 # Needs bash, python3, git and coreutils. The cases are named as in plan 0009's Tests table:
 #   input-placeholder, unsafe-field, exceptions-are-exact, launcher-shell-string, broken-self-test-fails-the-check,
 #   strict-runs-the-command-rules, audio-cases-refused-by-the-general-rule, no-other-input-program
-# and, for the choices of T-4 that no requirement states: value-text, positional, lexical, pending-list.
+# and, for the choices of T-4 that no requirement states: value-text, positional, lexical, pending-list; and the
+# binding lines check 7 accepts as removed (feature 0009 R-6, plan 0009 T-6): enter-binding-removals.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -39,7 +40,7 @@ for _ in range(max(nth, 1)):
     at = s.index(old, at + 1)
 open(p, "w").write(s[:at] + new + s[at + len(old):])' "$@" || no "the edit above could not be made"
 }
-# the first launcher's search field (eww.yuck line 497), once converted
+# the first launcher's search field (eww.yuck line 500), once converted
 SEARCH='~/.config/eww/scripts/apps search \"$1\""'
 
 # the check as it is; since plan 0009 T-3 its pending list is empty, so "converted" (the name the cases below use for the
@@ -108,7 +109,7 @@ for form in "'{}'" '{}' '\"{}\"' '{0}' "'{0}'"; do
     fresh_converted
     edit "$(Y)" "$SEARCH" "~/.config/eww/scripts/apps search $form\"" 1
     check converted
-    refused "the launcher's search field given the placeholder $form" 'eww\.yuck:497: :onchange of \(input\) in widget launcher: \[R-28\]'
+    refused "the launcher's search field given the placeholder $form" 'eww\.yuck:500: :onchange of \(input\) in widget launcher: \[R-28\]'
 done
 fresh_converted
 edit "$(Y)" 'brightnessctl -q set \"$1%\""))
@@ -365,11 +366,11 @@ case_ value-text
 fresh_converted
 edit "$(Y)" "$SEARCH" '~/.config/eww/scripts/apps search \"$1\"; eval \"$1\""' 1
 check converted
-refused "the search field's command with a second command" 'eww\.yuck:497: :onchange of \(input\).*\[value-text\]'
+refused "the search field's command with a second command" 'eww\.yuck:500: :onchange of \(input\).*\[value-text\]'
 fresh_converted
 edit "$(Y)" "$SEARCH" 'xdg-open \"$1\""' 1
 check converted
-refused "the search field's text given to a program that is not a script" 'eww\.yuck:497: :onchange of \(input\).*\[value-text\]'
+refused "the search field's text given to a program that is not a script" 'eww\.yuck:500: :onchange of \(input\).*\[value-text\]'
 
 case_ positional
 fresh_converted
@@ -401,6 +402,45 @@ unconvert
 edit "$(Y)" '(slider-row :name "speakers" :kind "sink"' '(slider-row :name "speakers" :kind {query}'
 check pending
 refused "a pending command whose text is unchanged but whose reads are not: refused even without --strict" 'in widget slider-row: \[R-29\] it reads query'
+
+case_ enter-binding-removals
+# check 7 (sway) accepts exactly the two binding lines plan 0009 T-6 removed (feature 0009 R-6: Return and keypad Enter
+# in the launcher's modes go to the search field); a base holding them, then three working copies
+SWAY=build_files/system_files/etc/skel/.config/sway/config
+rm -rf "$tmp/s" && mkdir -p "$tmp/s/$(dirname "$SWAY")"
+python3 -I -c 'import sys
+s = open(sys.argv[1]).read()
+for after in ("    bindsym Shift+Tab exec ~/.config/eww/scripts/apps nav prev\n",
+              "    bindsym Left exec ~/.config/eww/scripts/apps nav left\n"):
+    pin = s.index("mode \"launcher-pinned\"")
+    at = s.index(after, pin if "Left" in after else 0) + len(after)
+    if "Left" not in after and at > pin:
+        sys.exit("test-check-look: the launcher mode is not where it was")
+    s = s[:at] + "    bindsym Return exec ~/.config/eww/scripts/apps accept\n" \
+        "    bindsym KP_Enter exec ~/.config/eww/scripts/apps accept\n" + s[at:]
+open(sys.argv[2], "w").write(s)' "$root/$SWAY" "$tmp/s/$SWAY" || no "the base could not be made"
+git -C "$tmp/s" init -q
+git -C "$tmp/s" add -A
+git -C "$tmp/s" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm base
+sway_check() { rc=0; python3 -I "$here/check-look.py" --root "$tmp/s" sway --base HEAD >"$tmp/out" 2>&1 || rc=$?; }
+cp "$root/$SWAY" "$tmp/s/$SWAY"
+sway_check
+accepted "the repository's sway configuration against a base that binds Return to apps accept"
+edit "$tmp/s/$SWAY" '    bindsym Shift+Tab exec ~/.config/eww/scripts/apps nav prev
+}' '    bindsym Shift+Tab exec ~/.config/eww/scripts/apps nav prev
+    bindsym Return exec ~/.config/eww/scripts/apps accept
+}'
+sway_check
+refused "Return bound again in the launcher's mode" 'binding added or changed: bindsym Return exec'
+cp "$root/$SWAY" "$tmp/s/$SWAY"
+edit "$tmp/s/$SWAY" '    bindsym Right exec ~/.config/eww/scripts/apps nav right
+' ''
+sway_check
+refused "another binding of the launcher's mode removed" 'binding gone or changed: bindsym Right exec'
+cp "$root/$SWAY" "$tmp/s/$SWAY"
+edit "$tmp/s/$SWAY" 'bindsym $mod+Shift+Return exec $term' 'bindsym $mod+Shift+Return exec foot'
+sway_check
+refused "the session's terminal binding changed" 'binding gone or changed: bindsym \$mod\+Shift\+Return exec \$term'
 
 echo
 if ((failures)); then

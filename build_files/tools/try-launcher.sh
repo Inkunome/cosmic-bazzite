@@ -14,20 +14,31 @@
 #   item 3   100,000 characters pasted: the launcher keeps working, still takes keys, and Escape closes it
 #   item 4   test entries (a file name with a space, an apostrophe and a semicolon; one beginning with `-`; a name
 #            holding markup; every field code; a first word NAME=value; Terminal=true; a missing Path; bytes that are not
-#            UTF-8; a name with an apostrophe), each searched and started with Return, behave as R-12 to R-23 say
+#            UTF-8; a name with an apostrophe), each searched and started with Return, behave as R-12 to R-23 say; the
+#            Terminal=true entry runs inside the session's terminal (the one Super+Shift+Return opens, R-18), chosen by
+#            the real terminal chooser (xdg-terminal-exec) from the list the checkout ships for the image
 #   item 5   pinned and dock files holding lines that name no application, bytes that are not UTF-8 and a very long
 #            line: the launcher, the dock and the strip still work, and only the line naming an application is used
 #
 # Where it may run: only in a session in which no eww daemon runs (it refuses to start otherwise, so that it never adds
 # a daemon beside a desktop's own) and whose HOME is not the account's home (the passwd entry's), because it starts the
 # widget program from $HOME/.config/eww and adds its test entries to $HOME/.local/share/applications, where the
-# window manager's own key bindings (Return in the launcher runs `apps accept`) and the desktop-entry launcher look for
-# them. The headless session of the development environment is such a session:
-#   devbox/desktop/headless.sh up <checkout>; headless.sh sh eww kill; headless.sh sh bash <checkout>/build_files/tools/try-launcher.sh
+# launcher's search field (Return runs its own `setsid -f apps run "$1"`) and the desktop-entry launcher look for them.
+# The eww daemon it starts gets the checkout's etc/xdg first in XDG_CONFIG_DIRS, so that the terminal chooser reads the
+# list the image installs in /etc/xdg (the checkout is the one this script is in). The headless session of the
+# development environment is such a session, once the session's own watchers that repair a missing bar with
+# `eww open` (screens, expose, winpill, ewwguard) and its eww are stopped: a
+# watcher would otherwise start a second daemon beside this script's, and ewwguard would then run panic, which closes the
+# launcher and resets the window manager's mode in the middle of an item (the script notes a daemon that changed):
+#   devbox/desktop/headless.sh up <checkout>
+#   headless.sh sh bash -c 'for p in screens expose winpill ewwguard popopen panic wslayout; do pkill -x $p; done
+#                            pkill -x eww-wayland'   # the daemon and any eww client a stopped watcher left, which
+#                                                    # would start a daemon again; check that none comes back
+#   headless.sh sh bash <checkout>/build_files/tools/try-launcher.sh
 # Everything it adds is removed when it ends: its test entries (each named qxtry-*), the eww daemon it started, the two
 # list files it replaced (put back as they were); its recorder, marker files and notes live in a throwaway directory.
-# Needs eww (a build that passes values as "$1"), swaymsg, wtype, wl-copy, ss, python3 and the desktop-entry launcher
-# (gtk-launch); notifications are read with makoctl when it is there.
+# Needs eww (a build that passes values as "$1"), swaymsg, wtype, wl-copy, ss, python3, the desktop-entry launcher
+# (gtk-launch) and the terminal chooser (xdg-terminal-exec); notifications are read with makoctl when it is there.
 # Exit status 0 when every item passed, 1 otherwise, 2 when it cannot run.
 set -euo pipefail
 
@@ -40,7 +51,7 @@ case $# in
 esac
 [[ -n ${WAYLAND_DISPLAY:-} ]] || cannot "no Wayland session (WAYLAND_DISPLAY is not set)"
 [[ -n ${SWAYSOCK:-} ]] || cannot "no window manager socket (SWAYSOCK is not set)"
-for t in eww swaymsg wtype wl-copy ss python3 gtk-launch getent; do command -v "$t" >/dev/null || cannot "$t not found"; done
+for t in eww swaymsg wtype wl-copy ss python3 gtk-launch xdg-terminal-exec getent; do command -v "$t" >/dev/null || cannot "$t not found"; done
 if ss -xlH 2>/dev/null | grep -q 'eww-server_'; then
     cannot "an eww daemon already runs here; this test never starts a second one (stop the session's own first)"
 fi
@@ -52,6 +63,14 @@ CFG=$HOME/.config/eww
 [[ -f $CFG/eww.yuck && -x $CFG/scripts/apps && -x $CFG/scripts/dash ]] || cannot "no launcher configuration in $CFG"
 APPS_DIR=$HOME/.local/share/applications
 INK=$HOME/.config/ink
+# the terminal chooser's configuration the image installs in /etc/xdg, from the checkout this script belongs to
+XDG_ETC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../system_files/etc/xdg" 2>/dev/null && pwd) \
+    || cannot "no etc/xdg beside this script (run the copy of a checkout)"
+[[ -f $XDG_ETC/sway-xdg-terminals.list ]] || cannot "no sway-xdg-terminals.list in $XDG_ETC"
+# the session's terminal: what Super+Shift+Return runs in the session's sway configuration
+# shellcheck disable=SC2016 # the pattern holds the characters $term, not an expansion
+TERM_PROG=$(sed -n 's/^set \$term \([^ ]*\) *$/\1/p' "$HOME/.config/sway/config" | head -n1)
+[[ -n $TERM_PROG ]] || cannot "no \$term in $HOME/.config/sway/config"
 
 dir=$(mktemp -d "${TMPDIR:-/tmp}/try-launcher.XXXXXX")
 mkdir "$dir/rec" "$dir/saved"
@@ -73,40 +92,81 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# the recorder an entry's command starts: its arguments (NUL-separated) and its working folder, written in one rename
+# the recorder an entry's command starts: its arguments (NUL-separated), its working folder and the name of the program
+# that started it, written in one rename
 cat >"$dir/rec.sh" <<EOF
 #!/bin/sh
 label=\$1
+cat /proc/\$PPID/comm >"$dir/rec/\$label.parent" 2>/dev/null
 printf '%s\0' "\$@" >"$dir/rec/\$label.tmp" && printf '%s' "\$PWD" >"$dir/rec/\$label.pwd" && mv "$dir/rec/\$label.tmp" "$dir/rec/\$label"
 EOF
 chmod 0755 "$dir/rec.sh"
 REC=$dir/rec.sh
 
 echo "eww: $(command -v eww) ($(eww --version 2>&1 | head -n1))"
-echo "terminal chooser: $(command -v xdg-terminal-exec || echo 'xdg-terminal-exec not on the search path')"
+echo "terminal chooser: $(command -v xdg-terminal-exec), configuration $XDG_ETC first; the session's terminal: $TERM_PROG"
 
 # the widget program, from the session's configuration
-eww daemon >/dev/null 2>&1
+XDG_CONFIG_DIRS="$XDG_ETC:${XDG_CONFIG_DIRS:-/etc/xdg}" eww daemon >/dev/null 2>&1
 started_daemon=1
-for _ in $(seq 1 50); do eww ping >/dev/null 2>&1 && break; sleep 0.1; done
-eww ping >/dev/null 2>&1 || cannot "the eww daemon did not answer"
+# Waiting. Nothing here stands for "the launcher has caught up" by a fixed pause: every step waits for the condition
+# it needs, up to W seconds, so that a loaded machine only makes the run slower; the bound costs time only on a failure.
+W=${TRY_LAUNCHER_WAIT:-45}
+# until SECONDS COMMAND...: true as soon as the command succeeds, false once SECONDS have passed (measured by the clock,
+# so a slow command does not stretch the bound)
+until_() { local end=$((SECONDS + $1)); shift; while :; do "$@" && return 0; ((SECONDS >= end)) && return 1; sleep 0.1; done; }
+pinged() { eww ping >/dev/null 2>&1; }
+until_ "$W" pinged || cannot "the eww daemon did not answer"
+# the daemon this script started: a run is only meaningful if it stays the one daemon (a second one makes the session's
+# ewwguard run panic, which closes the launcher and resets the window manager's mode)
+daemons() { ss -xlpH 2>/dev/null | grep 'eww-server_' | grep -o 'pid=[0-9]*' | sort -u | tr '\n' ' '; }
+DAEMON=$(daemons)
 
 # typing in a compositor: the first key of a wtype run can be lost, and so can a last key that prints nothing, hence
 # the leading Shift and the trailing End (End only moves the cursor)
-keys() { wtype -d 20 -k Shift_L -s 100 "$@" -s 150 -k End; sleep 0.2; }
-paste() { printf '%s' "$1" | wl-copy; keys -M ctrl v -m ctrl; }
-# until SECONDS COMMAND...: true as soon as the command succeeds, false after SECONDS
-until_() { local n=$(($1 * 10)); shift; for _ in $(seq 1 "$n"); do "$@" && return 0; sleep 0.1; done; return 1; }
+keys() { wtype -d 20 -k Shift_L -s 100 "$@" -s 150 -k End; }
+# paste TEXT: put the text on the clipboard, wait until the clipboard serves it (wl-copy hands it over in the
+# background), then Ctrl+V
+clip_sum() { printf '%s' "$1" | sha256sum; }
+clip_is() { [[ $(timeout 5 wl-paste -n 2>/dev/null | sha256sum) == "$1" ]]; }
+paste() {
+    printf '%s' "$1" | wl-copy
+    until_ "$W" clip_is "$(clip_sum "$1")" || echo "note: the clipboard did not serve the text within ${W} s" >&2
+    keys -M ctrl v -m ctrl
+}
 launcher_open() { eww active-windows 2>/dev/null | grep -q '^launcher:'; }
 launcher_closed() { ! launcher_open; }
+# still_open: the launcher is listed, read again for a few seconds so that one slow answer of eww is not taken for a
+# closed launcher (a launcher that closed does not reopen by itself); when it is not, say what eww and sway answered
+still_open() {
+    until_ 10 launcher_open && return 0
+    local out rc
+    out=$(timeout 10 eww active-windows 2>&1); rc=$?
+    echo "note: the launcher is not listed: eww active-windows exit $rc [${out//$'\n'/|}], sway mode" \
+        "$(swaymsg -t get_binding_state 2>/dev/null | tr -d '\n ')" >&2
+    return 1
+}
+mode_is() { swaymsg -t get_binding_state 2>/dev/null | grep -q "\"name\": \"$1\""; }
+# open_launcher: the launcher's window is listed (what items 1 to 5 need). The window manager's mode is waited for too,
+# but only noted when it does not come: dash enters it only when `eww active-windows` lists the window right after
+# `eww open`, and a first open on a daemon that just started, on a loaded machine, can come before the listing; dash
+# then resets the mode to default and the launcher stays open without Escape, Up and Down (a finding of plan 0009 T-6,
+# older than feature 0009; item 3's Escape check still fails when it happens there)
 open_launcher() {
     "$CFG/scripts/dash" open launcher >/dev/null 2>&1 || true
-    until_ 5 launcher_open && sleep 0.5
+    if ! until_ "$W" launcher_open; then
+        echo "note: after dash open launcher: the window is not listed; sway mode:" \
+            "$(swaymsg -t get_binding_state 2>/dev/null | tr -d '\n ')" >&2
+        return 1
+    fi
+    until_ 10 mode_is launcher-pinned \
+        || echo "note: the launcher opened without the window manager's mode (dash's check came before eww listed it)" >&2
+    return 0
 }
 close_launcher() {
     launcher_open || return 0
     keys -k Escape
-    until_ 5 launcher_closed || "$CFG/scripts/dash" close >/dev/null 2>&1 || true
+    until_ "$W" launcher_closed || "$CFG/scripts/dash" close >/dev/null 2>&1 || true
     swaymsg -q mode default >/dev/null 2>&1 || true
 }
 # the text the launcher's script last pushed as the search text, exactly (eww get adds one newline)
@@ -124,6 +184,11 @@ notified() { command -v makoctl >/dev/null && { makoctl list -j; makoctl history
 fails=0
 result() {   # result ITEM WHY...: ok when no reason is given
     local item=$1; shift
+    local now; now=$(daemons)
+    if [[ $now != "$DAEMON" ]]; then
+        echo "note: during item ${item%% *} the eww daemon changed from [$DAEMON] to [$now]: something outside the launcher started or killed one"
+        DAEMON=$now
+    fi
     if (($#)); then
         fails=$((fails + 1))
         printf 'FAIL item %s: %s\n' "$item" "$(IFS=';'; echo "$*")"
@@ -138,9 +203,8 @@ markers() { compgen -G "$dir/marker-*" >/dev/null; }
 why=()
 open_launcher || why+=("the launcher did not open")
 keys "'"
-until_ 5 query_is "'" || why+=("the script did not receive the text \"'\" (query: $(eww get query 2>/dev/null | head -c 80))")
-sleep 0.5
-launcher_open || why+=("the launcher closed")
+until_ "$W" query_is "'" || why+=("the script did not receive the text \"'\" (query: $(eww get query 2>/dev/null | head -c 80))")
+still_open || why+=("the launcher closed")
 [[ $(eww get results 2>/dev/null) == \[* ]] || why+=("no result list was pushed")
 markers && why+=("a marker file appeared")
 close_launcher
@@ -163,15 +227,14 @@ payloads=(
 for p in "${payloads[@]}"; do
     open_launcher || { why+=("the launcher did not open"); continue; }
     paste "$p"
-    if ! until_ 5 query_is "$p"; then
+    if ! until_ "$W" query_is "$p"; then
         why+=("the script did not receive the pasted text exactly: $(printf '%q' "$p" | head -c 60)")
     fi
-    sleep 0.5
     results_empty || why+=("results shown for $(printf '%q' "$p" | head -c 60)")
-    launcher_open || why+=("the launcher closed after $(printf '%q' "$p" | head -c 60)")
+    still_open || why+=("the launcher closed after $(printf '%q' "$p" | head -c 60)")
     close_launcher
 done
-sleep 1
+# each payload's search has run once its text was pushed: a shell that ran a payload would have made its marker then
 for m in "$dir"/marker-*; do [[ -e $m ]] && why+=("a shell ran a payload's command (${m##*/} created)"); done
 result "2 (${#payloads[@]} texts that leave quotes or hold {}, {0}, \${...}: no marker, no application found)" "${why[@]}"
 
@@ -182,16 +245,18 @@ open_launcher || why+=("the launcher did not open")
 paste "$long"
 qlen() { eww get query 2>/dev/null | python3 -I -c 'import sys; print(len(sys.stdin.read().rstrip("\n")))'; }
 grew() { (($(qlen) > 1000)); }
-until_ 10 grew || why+=("the script never received the pasted text (query length $(qlen))")
-sleep 1
-n1=$(qlen)
+# the last search of the paste has pushed: the length stays the same for two seconds
+n1=0
+settled() { local a; a=$(qlen); sleep 2; (( a > 1000 && a == $(qlen) )) && n1=$a; }
+until_ "$W" grew || why+=("the script never received the pasted text (query length $(qlen))")
+until_ "$W" settled || why+=("the pasted text never settled (query length $(qlen))")
 results_empty || why+=("results shown for the long text")
-launcher_open || why+=("the launcher closed after the paste")
+still_open || why+=("the launcher closed after the paste")
 keys -k BackSpace
 shrank() { (($(qlen) == n1 - 1)); }
-until_ 10 shrank || why+=("BackSpace after the paste did not reach the script (length $n1, then $(qlen))")
+until_ "$W" shrank || why+=("BackSpace after the paste did not reach the script (length $n1, then $(qlen))")
 keys -k Escape
-until_ 5 launcher_closed || why+=("Escape did not close the launcher")
+until_ "$W" launcher_closed || why+=("Escape did not close the launcher")
 swaymsg -q mode default >/dev/null 2>&1 || true
 markers && why+=("a marker file appeared")
 result "3 (100,000 characters pasted: results, keys still taken, Escape closes; the field kept $n1 characters)" "${why[@]}"
@@ -224,21 +289,22 @@ search() {
     local text=$1; shift
     open_launcher || { why+=("the launcher did not open for $text"); return 1; }
     paste "$text"
-    until_ 5 query_is "$text" || { why+=("the script did not receive $text"); return 1; }
-    sleep 0.7
+    until_ "$W" query_is "$text" || { why+=("the script did not receive $text"); return 1; }
+    # the search pushes its text and its results in one update: they are read once the text is there
     local got want
     got=$(names_of results)
     want=$(printf '%s\n' "$@")
     [[ $# -eq 0 ]] && want=""
     [[ $got == "$want" ]] || { why+=("searching \"$text\" shows [$(echo "$got" | tr '\n' '|')], not [$(echo "$want" | tr '\n' '|')]"); return 1; }
 }
-# start SEARCH-TEXT NAME LABEL: search, Return (the window manager's binding runs `apps accept`), wait for the recorder
+# start SEARCH-TEXT NAME LABEL: search, Return (the search field runs `apps run` with its own text), wait for the
+# recorder
 start() {
     rm -f "$dir/rec/$3"
     search "$1" "$2" || { close_launcher; return 1; }
     if [[ $3 == qxc && -n $shot ]] && command -v grim >/dev/null; then grim "$shot" && echo "note item 4: screenshot $shot"; fi
     keys -k Return
-    until_ 8 test -e "$dir/rec/$3"
+    until_ "$W" test -e "$dir/rec/$3"
     local r=$?
     close_launcher
     return $r
@@ -249,13 +315,14 @@ expect_args() {   # expect_args LABEL ARG...: the recorder started for LABEL rec
     want=$(printf '%s\n' "${@:2}")
     [[ $got == "$want" ]] || why+=("$1 received [${got//$'\n'/|}], not [${want//$'\n'/|}]")
 }
-expect_not_started() {   # expect_not_started LABEL NAME
-    sleep 2
-    [[ -e $dir/rec/$1 ]] && why+=("$1 ($2) was started")
+expect_not_started() {   # expect_not_started LABEL NAME: the person is told, and only then is it judged not started
     if command -v makoctl >/dev/null; then
-        until_ 5 notified "$2" || why+=("no notification for $2 (makoctl history)")
+        until_ "$W" notified "$2" || why+=("no notification for $2 (makoctl history)")
         notified "Could not start" || why+=("no \"Could not start\" notification")
+    else
+        sleep 5
     fi
+    if [[ -e $dir/rec/$1 ]]; then why+=("$1 ($2) was started"); fi
 }
 
 start "qxa quote" "Qxa Quote File" qxa || true
@@ -270,6 +337,9 @@ start "qxe env" "Qxe Env Word" qxe || true
 expect_not_started qxe "Qxe Env Word"
 start "qxf term" "Qxf Term" qxf || true
 expect_args qxf qxf a "b c" "\$(touch" "$(mark 4t))"
+# started by the session's terminal itself (it runs the program as its own child)
+parent=$(cat "$dir/rec/qxf.parent" 2>/dev/null || true)
+[[ $parent == "$TERM_PROG" ]] || why+=("qxf was started by \"$parent\", not by the session's terminal ($TERM_PROG)")
 start "qxg missing" "Qxg Missing Path" qxg || true
 expect_not_started qxg "Qxg Missing Path"
 search "qxh bad" || true
@@ -280,11 +350,11 @@ start "qxj player's" "Qxj Player's Game" qxj || true
 expect_args qxj qxj
 # the usual applications: the session's terminal entry, when it is installed
 if [[ -f /usr/share/applications/Alacritty.desktop ]]; then
-    search "alacritty" "Alacritty" && { keys -k Return; }
-    sleep 1; close_launcher
     has_term() { swaymsg -t get_tree 2>/dev/null | grep -q '"app_id": "Alacritty"'; }
-    if until_ 8 has_term; then swaymsg -q '[app_id="Alacritty"] kill' >/dev/null 2>&1 || true
+    search "alacritty" "Alacritty" && { keys -k Return; }
+    if until_ "$W" has_term; then swaymsg -q '[app_id="Alacritty"] kill' >/dev/null 2>&1 || true
     else why+=("the terminal (Alacritty) did not start"); fi
+    close_launcher
 else
     echo "note item 4: no Alacritty entry here: the usual terminal not tried"
 fi
@@ -304,7 +374,7 @@ open_launcher || why+=("the launcher did not open")
 [[ $(names_of pinned) == "Qxj Player's Game" ]] || why+=("pinned shows [$(names_of pinned | tr '\n' '|')], not [Qxj Player's Game]")
 rm -f "$dir/rec/qxj"
 keys -k Return
-until_ 8 test -e "$dir/rec/qxj" || why+=("Return on the pinned application started nothing")
+until_ "$W" test -e "$dir/rec/qxj" || why+=("Return on the pinned application started nothing")
 close_launcher
 "$CFG/scripts/apps" dock-sync >/dev/null 2>&1 || why+=("apps dock-sync failed")
 [[ $(names_of dock_apps | sort | tr '\n' '|') == "Qxj Player's Game|Terminal|" ]] \

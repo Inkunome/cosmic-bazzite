@@ -10,15 +10,20 @@
   apps dock-sync         push them to eww (variable dock_apps); the screens script runs it before opening a dock
   apps dock-toggle <token>  add an application to the dock, or remove it from the dock
   apps nav next|prev|right|left   move the selection in the open launcher
-  apps accept            start the selected entry (sway binds Return to this)
+
+Enter in the search field runs `apps run <the field's text>` (the field's own command: the window manager binds no
+Return in the launcher's modes), so the text compared is the field's text at that moment and never the text of a search
+that finished late. A search pushes the search text, its results, the selection and a new generation (`qgen`) in one
+eww update, so that what the launcher shows always belongs to one text.
 
 Every value this script receives (its arguments, the eww state it reads back, the desktop entries, the list files and
 its own cache) is treated as hostile text. What travels from the widgets to this script to designate an application is
 a token: the application's identifier encoded so that only letters, digits, `%`, `.`, `_` and `-` remain, never
 beginning with `-`, 1024 characters at most. A token is accepted only in that exact canonical form and only when it
 designates an application of the index held at that moment. An application is started by handing its identifier, as
-one argument after `--`, to the system's desktop-entry launcher (gtk-launch), as a process of its own: this script never
-reads an entry's command, never builds a command line and never hands text to a shell or to the window manager.
+one argument after `--`, to the system's desktop-entry launcher (gtk-launch), as a process of its own, and only when the
+file that launcher will start for that identifier is the file of the entry the index holds: this script never reads an
+entry's command, never builds a command line and never hands text to a shell or to the window manager.
 """
 import configparser
 import glob
@@ -205,6 +210,7 @@ def build():
             if len(icon_path) > PATH_MAX:
                 icon_path = ""
             apps[ident] = {"id": ident, "name": name, "icon": icon_path, "initial": (name[:1] or "?").upper(),
+                           "path": path,
                            "keywords": " ".join([e.get("GenericName", "")[:4 * TEXT_MAX],
                                                  e.get("Comment", "")[:4 * TEXT_MAX],
                                                  e.get("Keywords", "")[:4 * TEXT_MAX], ident])}
@@ -224,12 +230,12 @@ def build():
     return out
 
 
-_FIELDS = ("id", "name", "icon", "initial", "keywords")
+_FIELDS = ("id", "name", "icon", "initial", "keywords", "path")
 
 
 def valid_index(data):
     """The cache is a file anyone running as the user can write: it is used only when every value has the shape build()
-    gives it."""
+    gives it; an entry's file must be the file of that identifier directly in one of DIRS."""
     if not isinstance(data, list):
         return False
     seen = set()
@@ -239,6 +245,8 @@ def valid_index(data):
         if not ident_ok(a["id"]) or a["id"] in seen or not all(utf8(a[k]) for k in _FIELDS):
             return False
         if len(a["name"]) > NAME_MAX or len(a["icon"]) > PATH_MAX:
+            return False
+        if a["path"] not in {os.path.join(d, a["id"] + ".desktop") for d in DIRS}:
             return False
         seen.add(a["id"])
     return True
@@ -460,15 +468,46 @@ def launcher_open():
     return any(line.split(":", 1)[0].strip() == "launcher" for line in out.splitlines())
 
 
-def launcher_items():
-    """What the open launcher shows: the search results while something is typed, the pinned apps otherwise."""
+def eww_get_exact(var):
+    """The value of an eww variable exactly as held (eww get adds one line feed); None when it cannot be read."""
+    r = run_quiet(["eww", "get", var], capture_output=True)
+    if r is None or r.returncode != 0:
+        return None
+    out = r.stdout.decode("utf-8", "replace")
+    return out[:-1] if out.endswith("\n") else out
+
+
+def launcher_view():
+    """What the open launcher shows, read so that it belongs to one search: (search text, list shown, selection).
+    None when the launcher is not open; False when a search pushed something while it was read."""
     if not launcher_open():
         return None
-    var = "results" if eww_get("query").strip() else "pinned"
+    before = eww_get_exact("qgen")
+    query = eww_get_exact("query")
+    var = "results" if query else "pinned"
+    try:
+        items = json.loads(eww_get(var))
+    except ValueError:
+        items = []
+    sel = selected()
+    if before is None or query is None or eww_get_exact("qgen") != before:
+        return False
+    return query, items if isinstance(items, list) else [], sel
+
+
+def launcher_items():
+    """What the open launcher shows, as the widget file draws it: the search results while the search text it was
+    given is not empty, the pinned apps otherwise. None when the launcher is not open; [] when it cannot be read."""
+    if not launcher_open():
+        return None
+    before = eww_get_exact("query")
+    var = "results" if before else "pinned"
     try:
         items = json.loads(eww_get(var))
     except ValueError:
         return []
+    if eww_get_exact("query") != before:
+        return []   # a search changed what is shown while it was read
     return items if isinstance(items, list) else []
 
 
@@ -527,9 +566,68 @@ def close_dash():
     run_quiet([os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash"), "close"], timeout=10)
 
 
-def start(app):
+class Unknown(Exception):
+    """The file the desktop-entry launcher would start cannot be established."""
+
+
+def glib_entry_file(ident):
+    """The file gtk-launch will start for `ident`, as GLib finds it; None when GLib finds no entry it can start.
+
+    gtk-launch (and gtk4-launch) take the name as given when it ends in `.desktop` and add `.desktop` otherwise, then
+    look it up with GLib's g_desktop_app_info_new, which applies GLib's own rules (XDG_DATA_HOME before XDG_DATA_DIRS,
+    files in subfolders named with `-`, an entry that does not load passed over for the next folder, NoDisplay ignored).
+    This asks that same function of the same library (libgio), in this process, whose environment gtk-launch inherits,
+    instead of reproducing the rules. Raises Unknown when the question cannot be asked."""
+    import ctypes
+    name = ident if ident.endswith(".desktop") else ident + ".desktop"
+    try:
+        gio = ctypes.CDLL("libgio-2.0.so.0")
+        new = gio.g_desktop_app_info_new
+        new.restype, new.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+        get = gio.g_desktop_app_info_get_filename
+        get.restype, get.argtypes = ctypes.c_char_p, [ctypes.c_void_p]
+        unref = gio.g_object_unref
+        unref.restype, unref.argtypes = None, [ctypes.c_void_p]
+        info = new(name.encode("utf-8"))
+        if not info:
+            return None
+        try:
+            path = get(info)
+        finally:
+            unref(info)
+    except (OSError, AttributeError, TypeError, ValueError, UnicodeError) as err:
+        raise Unknown(err) from err
+    if not path:
+        raise Unknown("no file name")
+    return os.fsdecode(path)
+
+
+def same_file(a, b):
+    """True when the two paths name the same file once every link is resolved."""
+    try:
+        return os.path.realpath(a, strict=True) == os.path.realpath(b, strict=True)
+    except (OSError, ValueError):
+        return False
+
+
+def start(apps, app):
     """Hand the identifier, as one argument after `--`, to the desktop-entry launcher, which reads the entry and starts
-    the application with no shell; tell the person when it reports a failure."""
+    the application with no shell; tell the person when it reports a failure.
+
+    Before that, the file the desktop-entry launcher will start for the identifier is asked of GLib: when it is not the
+    file of the entry the index holds (a file in a subfolder, a hidden entry, a doubled suffix, another data folder),
+    or when that cannot be established, nothing starts and the token is refused as one that designates no application.
+    When GLib finds no entry it can start (a program that cannot be found), nothing starts and the person is told."""
+    try:
+        target = glib_entry_file(app["id"])
+    except Unknown:
+        return refuse(apps, True)
+    if target is None:
+        close_dash()
+        notify("Could not start", app["name"])
+        return 1
+    if not same_file(target, app["path"]):
+        return refuse(apps, True)
     proc = None
     for prog in ("gtk-launch", "gtk4-launch"):
         try:
@@ -554,17 +652,59 @@ def start(app):
 
 # ── commands ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-def cmd_search(apps, text):
-    res = dumps(shown(apps, matches(apps, text), True))
-    if not eww(query=text):
-        eww(query=text[:16384])
-    eww(results=res, sel=0)
+def push_search(apps, text):
+    """Push the search text, its results, the selection and a new generation in one eww update (so the launcher never
+    shows the results of one text under another), and return the matches."""
+    found = matches(apps, text)
+    res = dumps(shown(apps, found, True))
+    gen = os.urandom(8).hex()
+    for query in (text, text[:16384]):
+        r = run_quiet(["eww", "update", f"query={query}", f"results={res}", "sel=0", f"qgen={gen}"])
+        if r is not None:
+            break
+    return found
+
+
+def show_search(apps, text):
+    """Show the results for `text` in the launcher, and return them."""
+    found = push_search(apps, text)
     if launcher_open():
         # Left and Right choose a pinned app while the search is empty; once you type they belong to the text field
         run_quiet(["swaymsg", "-q", "mode", "launcher" if text else "launcher-pinned"])
+    return found
+
+
+def cmd_search(apps, text):
+    found = show_search(apps, text)
     if sys.stdout.isatty():
-        print(res)
+        print(dumps(shown(apps, found, True)))
     return 0
+
+
+def cmd_run(apps, text):
+    """Enter in the search field; `text` is the field's text at that moment, handed by the field itself.
+
+    When the launcher shows the list of `text` (the search for that text is the last one pushed), the entry at the
+    selected place is started (the best match, or the entry the person moved the selection to), and nothing when the
+    place is empty. Otherwise the list shown belongs to an earlier text (a search finished late, or the last one has
+    not pushed yet): the results for `text` are pushed and their first entry, the best match, is started in the same
+    press; nothing of the earlier list is ever started. An empty field whose launcher still shows an earlier text's
+    results starts nothing (the pinned apps are shown again). With no launcher on screen, the best match for `text` is
+    started, or nothing."""
+    view = launcher_view()
+    if view is None:
+        best = matches(apps, text)
+        return start(apps, best[0]) if best else 0
+    if view and view[0] == text:
+        _, items, sel = view
+        if sel is None or not 0 <= sel < len(items) or not isinstance(items[sel], dict):
+            return 0
+        app = resolve(apps, items[sel].get("q"))
+        if app is None:
+            return refuse(apps, True)
+        return start(apps, app)
+    best = show_search(apps, text)
+    return start(apps, best[0]) if text and best else 0
 
 
 def cmd_toggle_pin(apps, app):
@@ -623,7 +763,7 @@ def main(argv):
         if app is None:
             return refuse(apps, True)
         if cmd == "launch":
-            return start(app)
+            return start(apps, app)
         if cmd == "toggle-pin":
             return cmd_toggle_pin(apps, app)
         return cmd_dock_toggle(apps, canon(app["id"]), app["name"])
@@ -632,9 +772,8 @@ def main(argv):
         text = args[0] if args else ""
         if cmd == "search":
             return cmd_search(apps, text)
-        best = matches(apps, text)
-        return start(best[0]) if best else 0
-    if cmd in ("nav", "accept", "pinned", "dock", "dock-sync") and len(args) <= 1:
+        return cmd_run(apps, text)
+    if cmd in ("nav", "pinned", "dock", "dock-sync") and len(args) <= 1:
         apps = load()
         if cmd == "pinned":
             res = dumps(shown(apps, pinned_apps(apps), False))
@@ -650,17 +789,8 @@ def main(argv):
             sel = selected()
             if not items:
                 return 0
-            if cmd == "nav":
-                step = 1 if args and args[0] in ("next", "right") else -1 if args and args[0] in ("prev", "left") else 0
-                eww(sel=((sel or 0) + step) % len(items))
-                return 0
-            # accept: the element shown at the selected place, or nothing
-            if sel is None or not 0 <= sel < len(items) or not isinstance(items[sel], dict):
-                return 0
-            app = resolve(apps, items[sel].get("q"))
-            if app is None:
-                return refuse(apps, True)
-            return start(app)
+            step = 1 if args and args[0] in ("next", "right") else -1 if args and args[0] in ("prev", "left") else 0
+            eww(sel=((sel or 0) + step) % len(items))
         return 0
     sys.stderr.write(__doc__)
     return 2
