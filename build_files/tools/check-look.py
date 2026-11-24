@@ -15,8 +15,11 @@ reasons on failure.
   check-look.py --root DIR commands --base REF  the :on... commands of eww.yuck are the same as REF's, apart from the
                                               changes listed in COMMAND_CHANGES
   check-look.py --root DIR variables          every name read by an eww.yuck expression is defined
-  check-look.py --root DIR device-fields      no :on... command of eww.yuck takes more from an audio device than its
-                                              id or default flag (a self-test runs first)
+  check-look.py --root DIR shell-commands [--strict]
+                                              no :on... command of eww.yuck holds a placeholder or reads more than the
+                                              fields declared safe, and the launcher's scripts hand no value built at
+                                              run time to a shell or the window manager (feature 0009; a self-test
+                                              runs first; --strict: nothing pending)
   check-look.py --root DIR eww-build          the widget program comes from no package repository: built in its own
                                               stage from a pinned commit, a checked digest, the patch, --locked
                                               (a self-test runs first)
@@ -1147,50 +1150,411 @@ def cmd_variables(root):
            "(globals, parameters, for variables, EWW_*); every expression has a plausible shape")
 
 
-# ── 15. no audio device name or description in a command of eww.yuck ──
-# Audio device names and descriptions are chosen by whichever program created the device, and eww runs a command
-# attribute with /bin/sh -c: a device may reach a command only through its id or its default flag (a number, a boolean).
-# A device source is any defpoll, deflisten or defvar one of whose strings runs pactl, wpctl, pw-dump, pw-cli or the
-# audio script (with any argument). The rule is exact: from a source variable a command may read only
-# VAR.sinks[INDEX].id or .default (or .sources), and from a device element (a for variable over a source variable or
-# over its sinks or sources list, or a parameter holding one) only ELEMENT.id or ELEMENT.default; any other read of a
-# source (the value itself, another field, a longer path, an index by a string or a computed key, a function of it, a
-# string built from it and passed on) fails.
-# Limit: a variable that a script fills only with `eww update` is invisible to this check, so no script may push audio
-# device data into eww that way.
-DEVICE_SAFE_FIELDS = {"id", "default"}
-DEVICE_LISTS = {"sinks", "sources"}
-# a string of a variable's definition that runs one of these makes the variable a device source
-DEVICE_TOOLS = re.compile(r"(?<![\w.-])(?:pactl|wpctl|pw-dump|pw-cli)(?![\w-])|(?<![\w.-])audio(?![\w./-])")
-# the variable the sound panel really uses: the check refuses to run without one (it would see no device)
-DEVICE_COMMAND = "scripts/audio devices"
-# what a read of a device source holds, after its path: the source variable itself, one of its device lists, a device
-# element, an id or default flag (the only thing a command may take), or anything else
-D_SOURCE, D_LIST, D_DEVICE, D_SAFE, D_OPAQUE = "source", "list", "device", "safe", "opaque"
-INDEX = None  # a path step that indexes by a computed value (a number, a variable), not by a string literal
+# ── 1. no widget command and no launcher script hands a value to a shell (feature 0009: R-28 to R-31, R-36, R-38) ──
+# eww runs every :on... attribute with /bin/sh -c, and the patched widget program (build-eww.sh) hands a widget's own
+# value (the text typed into an input, a slider's number) to that shell as "$1", "$2". What else reaches the command
+# string is pasted into it: a ${...} interpolation of a variable, a widget parameter or a for variable. So:
+#   R-28   no command holds a brace: the placeholder ({}, {0}) in any form, or a piece of one
+#   R-29   a command reads only fields declared safe below (integer identifiers, numbers, booleans, the token of R-7) or
+#          fixed text written in eww.yuck; a value is followed through widget parameters, window parameters and for
+#          variables to the variable and the path it is read from; a declaration holds only for the definition it names
+#   R-30   the only other reads are the workspace and output names of finding 0008, each command listed exactly
+#   R-31   the launcher's scripts start a shell only with a fixed script that takes the value as "$1", and hand the
+#          window manager no value built at run time
+#   R-38   the launcher's scripts and widgets start no input program of their own (fuzzel, wofi, rofi...)
+#   [value-text]  (no requirement states it; the refusing choice of plan 0009 T-4) a command that receives text from the
+#          widget program (an input's :onchange and :onaccept, an eventbox's :ondropped, a combo box's :onchange) is
+#          one call of a script of ~/.config/eww/scripts/ whose words are plain words or exactly "$1"
+#   [positional]  (no requirement states it either) a positional parameter ($1, "$@") is read only inside double
+#          quotes and never inside a command substitution
+#   [lexical]  a ';' glued to a word, or a quote that the check does not read as a string, may be read otherwise by
+#          eww: refused
+# R-36: the earlier rule for audio devices is this rule: a device's name or description is no declared field, and its
+# self-test cases are judged by this rule (SHELL_SELF_TESTS, "device:").
+# A self-test (SHELL_SELF_TESTS) is judged before any file of the repository is read; the check fails when it fails.
+# Limits: a variable is trusted for exactly the paths declared here, on the word of the script that fills it (written
+# next to each declaration); and the scripts called by a command are trusted to handle "$1" as data (the launcher's own
+# scripts are read by R-31; the others are not read).
+SCRIPTS_DIR = EWW + "/scripts"
+SCRIPTS_HOME = "~/.config/eww/scripts/"
+# every :on... attribute (any spelling: :on-click and :onClick are judged too, though eww knows only :onclick); :on
+# alone is a parameter of the quick settings' tile, not a command
+COMMAND_ATTR = re.compile(r":on[-_]?[a-z][a-z0-9_-]*", re.I)
+IDX = "[]"           # a path step that indexes by a number or a computed value
+MAX_PATH = 16        # steps; a longer path (a widget that calls itself) is refused
+IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+
+# variable -> ((kind of its definition, its command or initial value, as written), {path: what the field holds})
+SAFE_FIELDS = {
+    # scripts/audio devices: the server's numeric index of each device
+    "adev": (("defpoll", "~/.config/eww/scripts/audio devices"), {".sinks[].id": "integer", ".sources[].id": "integer"}),
+    # ink-scratch watch: the window manager's container id of each minimised window
+    "scratch": (("deflisten", "ink-scratch watch"), {"[].id": "integer"}),
+    # scripts/apps pushes these three (eww update): q is the token of feature 0009 R-7, builtin a boolean
+    "dock_apps": (("defvar", "[]"), {"[].q": "token", "[].builtin": "boolean"}),
+    "results": (("defvar", "[]"), {"[].q": "token"}),
+    "pinned": (("defvar", "[]"), {"[].q": "token"}),
+    # scripts/expose pushes it (eww update): a window's container id, and whether a workspace is the scratchpad's
+    "expose": (("defvar", "[]"), {"[].workspaces[].windows[].id": "integer", "[].workspaces[].scratch": "boolean"}),
+}
+# (window, parameter) -> what it holds: scripts/screens opens the bar with --arg mon=<the monitor's index>
+SAFE_WINDOW_PARAMS = {("bar", "mon"): "integer"}
+SAFE_KINDS = {"integer", "number", "boolean", "token"}
+# never declared safe (feature 0009 R-29): the search text, the confirmation message, and names of any kind
+NEVER_SAFE_VARIABLES = {"query", "lmsg"}
+NEVER_SAFE_FIELDS = {"name", "desc", "description", "title", "initial", "icon", "comment", "keywords", "generic",
+                     "output", "ssid", "artist", "summary", "body", "app", "thumb", "label"}
+
+# R-30: the commands that pass a workspace or an output name (finding 0008), exactly, until that finding's fix removes
+# them: (finding, scope, attribute, the command as written, the reads it may make)
+EXCEPTIONS = [
+    ("0008", ("defwidget", "bar-content"), ":onclick", "swaymsg workspace ${ws.name}", {"workspaces[].name"}),
+    ("0008", ("defwidget", "wsdock"), ":onclick", "swaymsg workspace ${ws.name}", {"workspaces[].name"}),
+    ("0008", ("defwidget", "expose-ws"), ":onclick",
+     '{scratch ? "" : "~/.config/eww/scripts/expose header ${name}"}', {"expose[].workspaces[].name"}),
+    ("0008", ("defwidget", "expose-view"), ":onclick", "~/.config/eww/scripts/expose newws ${scr.output}",
+     {"expose[].output"}),
+]
+FINDING_0008_READS = {"workspaces[].name", "expose[].workspaces[].name", "expose[].output"}
+# an exception holds only while the variable it reads keeps this definition
+EXCEPTION_SOURCES = {"workspaces": ("deflisten", "~/.config/eww/scripts/workspaces"), "expose": ("defvar", "[]")}
+
+# Listed on 2026-11-23 by plan 0009 T-4: the commands that still use the placeholder, which plan 0009 T-3 converts to
+# "$1" (feature 0009 R-41). With --strict (the acceptance mode) they fail like any other; without it their placeholder
+# and value-text reasons are printed as PENDING and do not fail, every other reason still does. An entry that no longer
+# matches a command fails in both modes: the list can only shrink, to nothing.
+PENDING_T3 = [
+    (("defwidget", "bar-content"), ":onscroll", "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}"),
+    (("defwidget", "slider-row"), ":onchange", "~/.config/eww/scripts/audio set ${kind} {}"),
+    (("defwidget", "quick"), ":onchange", "brightnessctl -q set {}%"),
+    (("defwidget", "launcher"), ":onchange", "~/.config/eww/scripts/apps search '{}'"),
+    (("defwidget", "launcher"), ":onaccept", "~/.config/eww/scripts/apps run '{}'"),
+    (("defwidget", "launcher-long"), ":onchange", "~/.config/eww/scripts/apps search '{}'"),
+    (("defwidget", "launcher-long"), ":onaccept", "~/.config/eww/scripts/apps run '{}'"),
+    (("defwindow", "ptrprobe"), ":onhover", "echo '{0} {1}' > $XDG_RUNTIME_DIR/ink-ptr"),
+    (("defwidget", "batpop"), ":onchange", "brightnessctl -q set {}%"),
+]
+PENDING_TAGS = ("[R-28]", "[value-text]")
+
+# the widget program passes text to these commands; they may only call a script, with plain words and "$1"
+TEXT_ATTRS = {("input", ":onchange"), ("input", ":onaccept"), ("combo-box-text", ":onchange"),
+              ("eventbox", ":ondropped")}
+PLAIN_WORD = "(?:[A-Za-z0-9_./:%+=,@-]|\x01)+"
+TEXT_COMMAND = re.compile(r"[ \t]*~/\.config/eww/scripts/([A-Za-z0-9_][A-Za-z0-9_.-]*)((?:[ \t]+(?:" + PLAIN_WORD +
+                          r'|"\$[1-9]"))*)[ \t]*')
+POSITIONAL = re.compile(r"\$(?:[0-9@*]|\{[#!]?[0-9@*])")
+# expression functions whose result is made of their arguments (so the arguments are followed); any other is refused
+PURE_FUNCTIONS = EWW_FUNCTIONS - {"get_env"}
+
+# the launcher: its scripts (R-31) and its widgets (R-38)
+LAUNCHER_SCRIPTS = ("apps", "dash", "launch")
+LAUNCHER_WIDGETS = {"launcher", "launcher-long", "app-tile", "result-row", "dock-item", "dock-app"}
+INPUT_PROGRAMS = {"fuzzel", "wofi", "rofi", "rofi-wayland", "dmenu", "dmenu_run", "bemenu", "bemenu-run", "tofi",
+                  "tofi-run", "tofi-drun", "wmenu", "wmenu-run", "fzf", "sk", "gum", "zenity", "qarma", "yad", "kdialog",
+                  "walker", "anyrun", "ulauncher", "kickoff", "whiptail", "dialog", "xdialog", "gdialog", "sirula",
+                  "wldash", "nwg-menu", "nwggrid", "nwg-drawer", "lavalauncher", "jgmenu"}
+SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "yash", "posh", "fish", "csh", "tcsh", "busybox", "rbash",
+          "oksh", "loksh", "pdksh", "nu", "elvish", "xonsh"}
+WM_COMMANDS = {"swaymsg", "i3-msg"}
+# programs scripts/apps may start, each checked below; adding one means checking that it never runs an argument as code
+PY_PROGRAMS = {"eww", "swaymsg", "notify-send", "gtk-launch", "gtk4-launch", "sh"}
+EWW_SUBCOMMANDS = {"update", "get", "active-windows", "open", "close", "ping", "poll"}
+PY_SPAWN = {"run", "Popen", "call", "check_call", "check_output"}
+PY_SUBPROCESS_NAMES = PY_SPAWN | {"DEVNULL", "PIPE", "STDOUT", "TimeoutExpired", "SubprocessError",
+                                  "CalledProcessError", "CompletedProcess"}
+PY_OS_EXEC = {"system", "popen", "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
+              "fexecve", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
+              "posix_spawn", "posix_spawnp", "startfile", "fork", "forkpty"}
+PY_BANNED_MODULES = {"pty", "asyncio", "socket", "ctypes", "importlib", "multiprocessing", "posix", "commands",
+                     "popen2", "runpy", "code", "codeop", "pdb", "pipes", "webbrowser", "cffi", "builtins"}
+# keywords of a spawn call that would run something else than the program (env= can set LD_PRELOAD or BASH_ENV)
+PY_BANNED_KEYWORDS = {"executable", "env", "preexec_fn"}
+# programs whose arguments can be code; in a launcher shell script they take no value built at run time, except awk's
+# -v NAME=value (data)
+SH_CODE_PROGRAMS = {"awk", "gawk", "mawk", "nawk", "sed", "perl", "python", "python3", "ruby", "node", "php", "lua",
+                    "tclsh", "expect"}
+PY_BANNED_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint"}
+# shell words that start the program named after them
+SH_WRAPPERS = {"exec", "command", "builtin", "env", "sudo", "doas", "pkexec", "run0", "nohup", "setsid", "timeout",
+               "nice", "ionice", "stdbuf", "flock", "chrt", "taskset", "xargs", "systemd-run", "flatpak-spawn",
+               "unshare", "time", "firejail"}
+SH_KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "[[", "]]", "esac"}
 
 
-def device_advance(state, path):
-    """The state reached from `state` by the accessors of `path` (exact: one step out of the grammar is opaque)."""
-    for step in path:
-        if state == D_SOURCE and step in DEVICE_LISTS:
-            state = D_LIST
-        elif state == D_LIST and step is INDEX:
-            state = D_DEVICE
-        elif state == D_DEVICE and step in DEVICE_SAFE_FIELDS:
-            state = D_SAFE
+def unescape(text):
+    return re.sub(r"\\(.)", r"\1", text, flags=re.S)
+
+
+def split_string(raw):
+    """A string's text (without its quotes) as (template, interpolations): the template is the text, unescaped, with
+    every ${...} replaced by \\x01; the interpolations are the expressions inside the ${...}."""
+    lits, interps, piece = [], [], []
+    i = 0
+    while i < len(raw):
+        if raw[i] == "\\":
+            piece.append(raw[i:i + 2])
+            i += 2
+        elif raw.startswith("${", i):
+            k = scan_expr(raw, i + 1)
+            interps.append(raw[i + 2:k])
+            lits.append("".join(piece))
+            piece = []
+            i = k + 1
         else:
-            return D_OPAQUE
-    return state
+            piece.append(raw[i])
+            i += 1
+    lits.append("".join(piece))
+    return "\x01".join(unescape(p) for p in lits), interps
 
 
-def device_element(state):
-    """What a for variable holds when it iterates a value in `state`."""
-    return D_DEVICE if state in (D_SOURCE, D_LIST) else D_OPAQUE
+def parse_path(text):
+    """'.sinks[].id' -> ('sinks', IDX, 'id')"""
+    return tuple(IDX if s == "[]" else s[1:] for s in re.findall(r"\[\]|\.[A-Za-z_][A-Za-z0-9_-]*", text))
 
 
-def scan_index(text, i):
-    """text[i] is '['; return the index of the matching ']' (strings inside are skipped)."""
+def fmt_path(path):
+    return "".join(IDX if s == IDX else "." + s for s in path)
+
+
+def positionals(items):
+    """The items of a form that are not :key value pairs."""
+    out = []
+    i = 0
+    while i < len(items):
+        x = items[i]
+        if not is_form(x) and x[0] == "sym" and x[1].startswith(":"):
+            i += 2
+            continue
+        out.append(x)
+        i += 1
+    return out
+
+
+def positional_problems(text):
+    """Why a shell text reads a positional parameter unsafely: outside double quotes, or inside a command
+    substitution. Nothing when it reads none."""
+    probs = []
+    seen = False
+    stack = [None]   # the quoting at each level of $( ) nesting: None or '"'
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if stack[-1] is None and c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                probs.append("an unterminated single quote")
+                break
+            i = j + 1
+            continue
+        if text.startswith("$(", i):
+            stack.append(None)
+            i += 2
+            continue
+        if c == ")" and stack[-1] is None and len(stack) > 1:
+            stack.pop()
+            i += 1
+            continue
+        if c == '"':
+            stack[-1] = None if stack[-1] == '"' else '"'
+            i += 1
+            continue
+        m = POSITIONAL.match(text, i)
+        if m:
+            seen = True
+            if len(stack) > 1:
+                probs.append(f"{m.group(0)} is read inside a command substitution")
+            elif stack[-1] != '"':
+                probs.append(f"{m.group(0)} is read outside double quotes")
+            i = m.end()
+            continue
+        i += 1
+    if not seen:
+        return []
+    if "`" in text:
+        probs.append("a backquote in a command that reads a positional parameter")
+    if stack[-1] == '"' or len(stack) > 1:
+        probs.append("an unterminated quote or command substitution")
+    return probs
+
+
+class Origins:
+    """Where the values of eww.yuck come from: a value is a set of origins, each one of
+         ("lit", text)                      text written in eww.yuck (strings are templates, see split_string)
+         ("g", variable, path)              a read of a defvar, defpoll, deflisten or EWW_* variable
+         ("win", window, parameter, path)   a read of a window's parameter (given by a script with --arg)
+         ("param", widget, parameter, path) a widget's parameter: replaced by what its callers pass
+         ("bad", reason)                    anything the check cannot follow: never safe"""
+
+    def __init__(self, forms):
+        self.globals = {}
+        self.widgets = {}
+        self.windows = {}
+        for f in forms:
+            h = head(f)
+            items = f[1]
+            if len(items) < 2 or is_form(items[1]) or items[1][0] != "sym":
+                continue
+            name = items[1][1]
+            if h in ("defvar", "defpoll", "deflisten"):
+                pos = [x for x in positionals(items[2:]) if not is_form(x)]
+                self.globals.setdefault(name, []).append((h, pos[-1][1] if pos and pos[-1][0] == "str" else None))
+            elif h in ("defwidget", "defwindow"):
+                params, body = [], items[2:]
+                if len(items) > 2 and is_form(items[2]) and items[2][0] == "vec":
+                    params = [t[1].lstrip("?") for t in items[2][1] if not is_form(t)]
+                    body = items[3:]
+                (self.widgets if h == "defwidget" else self.windows).setdefault(name, []).append((params, body))
+        self.params = {}
+
+    def bound(self, name, binding):
+        defs = self.globals.get(name, [])
+        return len(defs) == 1 and defs[0] == binding
+
+    def base_env(self):
+        env = {b: ("global",) for b in EWW_BUILTIN_VARS}
+        env.update({g: ("global",) for g in self.globals})
+        return env
+
+    @staticmethod
+    def extend(o, path):
+        if o[0] in ("lit", "bad") or not path:
+            return o
+        if o[0] == "g":
+            new = o[2] + path
+        else:
+            new = o[3] + path
+        if len(new) > MAX_PATH:
+            return ("bad", "a path longer than the check follows")
+        return (o[0], o[1], o[2], new) if o[0] != "g" else ("g", o[1], new)
+
+    def expand(self, origins):
+        out = set()
+        for o in origins:
+            if o[0] == "param":
+                out |= {self.extend(p, o[3]) for p in self.params.get((o[1], o[2]), ())}
+            else:
+                out.add(o)
+        return out
+
+    def resolve(self, name, path, env):
+        b = env.get(name)
+        if b is None:
+            return {("bad", f"'{name}' is not defined here")}
+        if b[0] == "global":
+            return {("g", name, path)}
+        if b[0] == "param":
+            return self.expand({("param", b[1], b[2], path)})
+        if b[0] == "winparam":
+            return {("win", b[1], b[2], path)}
+        return {self.extend(o, (IDX,) + path) for o in self.value(b[1], b[2])}
+
+    def string(self, raw, env):
+        template, interps = split_string(raw)
+        out = {("lit", template)}
+        for e in interps:
+            out |= self.expr(e, env)
+        return out
+
+    def value(self, tok, env):
+        """The origins of an attribute value."""
+        if is_form(tok):
+            return {("bad", "a form given as a value")}
+        kind, text = tok[0], tok[1]
+        if kind == "str":
+            return self.string(text, env)
+        if kind == "expr":
+            return self.expr(text, env)
+        if re.fullmatch(r"-?\d+(\.\d+)?", text) or text in LITERAL_SYMS:
+            return {("lit", text)}
+        if IDENT.fullmatch(text):
+            return self.resolve(text, (), env)
+        return {("bad", f"the symbol {text}, which the check cannot read")}
+
+    def expr(self, text, env):
+        """The origins of a simplexpr: every string, number and read in it (a condition included)."""
+        out = set()
+        i = 0
+        operand = False   # the last token ended an operand: a '[' or '.' now applies to a computed value
+        while i < len(text):
+            c = text[i]
+            if c.isspace():
+                i += 1
+                continue
+            if c in "\"'`":
+                j = i + 1
+                while j < len(text) and text[j] != c:
+                    if text[j] == "\\":
+                        j += 2
+                    elif text.startswith("${", j):
+                        j = scan_expr(text, j + 1) + 1
+                    else:
+                        j += 1
+                if j >= len(text):
+                    return out | {("bad", "an unterminated string in an expression")}
+                out |= self.string(text[i + 1:j], env)
+                i, operand = j + 1, True
+                continue
+            if c.isdigit():
+                m = re.match(r"\d+(\.\d+)?", text[i:])
+                out.add(("lit", m.group(0)))
+                i, operand = i + len(m.group(0)), True
+                continue
+            if c.isascii() and (c.isalpha() or c == "_"):
+                name = IDENT.match(text, i).group(0)
+                i += len(name)
+                if text[i:].lstrip().startswith("("):
+                    if name not in PURE_FUNCTIONS:
+                        out.add(("bad", f"the function {name}()"))
+                    operand = False
+                    continue
+                path = []
+                while True:
+                    m = re.compile(r"\s*\??\.\s*([A-Za-z_][A-Za-z0-9_-]*)").match(text, i)
+                    if m:
+                        path.append(m.group(1))
+                        i = m.end()
+                        continue
+                    m = re.compile(r"\s*\[").match(text, i)
+                    if not m:
+                        break
+                    start = m.end() - 1
+                    end = scan_brackets(text, start)
+                    if end is None:
+                        return out | {("bad", "an unclosed '[' in an expression")}
+                    inner = text[start + 1:end].strip()
+                    lit = re.fullmatch(r"(['\"`])([A-Za-z_][A-Za-z0-9_-]*)\1", inner)
+                    if lit:
+                        path.append(lit.group(2))
+                    elif re.fullmatch(r"\d+", inner):
+                        path.append(IDX)
+                    else:
+                        path.append(IDX)
+                        out |= self.expr(inner, env)
+                    i = end + 1
+                if name in LITERAL_SYMS and not path:
+                    out.add(("lit", name))
+                else:
+                    out |= self.resolve(name, tuple(path), env)
+                operand = True
+                continue
+            if c.isalpha():
+                out.add(("bad", f"the character {c!r} in an expression"))
+                i += 1
+                continue
+            if (c == "." or text.startswith("?.", i)) and operand:
+                out.add(("bad", "a field of a computed value"))
+            elif c == "[" and operand:
+                out.add(("bad", "an index of a computed value"))
+            operand = c in ")]"
+            i += 1
+        return out
+
+
+def scan_brackets(text, i):
+    """text[i] is '['; the index of the matching ']', or None."""
     depth = 0
     j = i
     while j < len(text):
@@ -1206,175 +1570,948 @@ def scan_index(text, i):
             if depth == 0:
                 return j
         j += 1
-    raise ExprError("'[' never closed")
+    return None
 
 
-def expr_refs(text):
-    """(name, path) for every variable a simplexpr reads, its ${...} interpolations included. path lists the accessors
-    after the name: a field name, the key of an index by a string literal, or INDEX for any other index."""
+def walk_scope(form, env, scope, visit):
+    """visit(form, env, scope) for `form` and every form inside it; a for variable is in scope in the for's body."""
+    items = form[1]
+    if head(form) == "for" and len(items) >= 4 and not is_form(items[1]) and items[1][0] == "sym" \
+            and not is_form(items[2]) and items[2][1] == "in":
+        visit(form, env, scope)
+        inner = dict(env)
+        inner[items[1][1]] = ("for", items[3], env)
+        for x in items[4:]:
+            if is_form(x):
+                walk_scope(x, inner, scope, visit)
+        return
+    visit(form, env, scope)
+    for x in items:
+        if is_form(x):
+            walk_scope(x, env, scope, visit)
+
+
+def lexical_problems(src):
+    """(pos, reason) where eww may read eww.yuck otherwise than this check."""
     out = []
-    i = 0
-    while i < len(text):
-        c = text[i]
-        if c in "\"'`":
-            j = i + 1
-            while j < len(text) and text[j] != c:
-                if text[j] == "\\":
-                    j += 2
-                    continue
-                if text.startswith("${", j):
-                    k = scan_expr(text, j + 1)
-                    out += expr_refs(text[j + 2:k])
-                    j = k + 1
-                    continue
-                j += 1
-            if j >= len(text):
-                raise ExprError("unterminated string")
-            i = j + 1
-        elif c.isdigit():
-            i += len(re.match(r"\d+(\.\d+)?", text[i:]).group(0))
-        elif c.isalpha() or c == "_":
-            name = re.match(r"[A-Za-z_][A-Za-z0-9_]*", text[i:]).group(0)
-            i += len(name)
-            if text[i:].lstrip().startswith("("):
-                continue  # a function: its arguments are read by the loop
-            path = []
-            while True:
-                m = re.match(r"\s*\??\.\s*([A-Za-z_][A-Za-z0-9_-]*)", text[i:])
-                if m:
-                    path.append(m.group(1))
-                    i += m.end()
-                    continue
-                m = re.match(r"\s*\[", text[i:])
-                if m:
-                    start = i + m.end() - 1
-                    end = scan_index(text, start)
-                    inner = text[start + 1:end].strip()
-                    lit = re.fullmatch(r"(['\"`])([^'\"`$\\]*)\1", inner)
-                    path.append(lit.group(2) if lit else INDEX)
-                    out += expr_refs(inner)
-                    i = end + 1
-                    continue
-                break
-            if name not in LITERAL_SYMS:
-                out.append((name, path))
-        else:
-            i += 1
+    for kind, text, pos in tokenize(src):
+        if kind != "sym":
+            continue
+        if "'" in text or "`" in text:
+            out.append((pos, f"[lexical] a quote outside a double-quoted string ({text}): eww may read a string where "
+                             "this check reads a symbol"))
+        end = pos + len(text)
+        if end < len(src) and src[end] == ";":
+            out.append((pos, f"[lexical] a ';' glued to {text}: eww may read the rest of the line where this check "
+                             "reads a comment"))
     return out
 
 
-def value_refs(tok):
-    """The (name, path) reads of an attribute value: an expression, a string's ${...}, or a bare name."""
-    if is_form(tok):
-        return []
-    kind, text = tok[0], tok[1]
-    if kind == "expr":
-        return expr_refs(text)
-    if kind == "str":
-        out = []
-        i = 0
-        while (i := text.find("${", i)) >= 0:
-            k = scan_expr(text, i + 1)
-            out += expr_refs(text[i + 2:k])
-            i = k + 1
-        return out
-    if kind == "sym" and not text.startswith(":") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", text) \
-            and text not in LITERAL_SYMS:
-        return [(text, [])]
-    return []
+def scope_name(scope):
+    return f"{'widget' if scope[0] == 'defwidget' else 'window' if scope[0] == 'defwindow' else 'top level'} " \
+           f"{scope[1]}".rstrip()
 
 
-def device_reads(tok, taint):
-    """(name, path, states) for every read of a value that takes from a device source; `taint` maps a name to the
-    states it may hold, and `states` are the ones the read reaches after its path."""
-    return [(n, p, {device_advance(s, p) for s in taint[n]}) for n, p in value_refs(tok) if n in taint]
-
-
-def device_carried(tok, taint):
-    """The states a value built from `tok` carries (to a parameter, or to a for variable before iteration): everything
-    its device reads reach, except an id or a default flag, which is harmless wherever it goes."""
-    return {s for _, _, states in device_reads(tok, taint) for s in states} - {D_SAFE}
-
-
-def device_field_errors(src):
-    """(errors, number of commands checked, number of commands reading a device) for one eww.yuck source."""
-    errs = []
-    forms = [f for f in parse(src) if is_form(f)]
-    sources = set()
-    real = False
+def yuck_shell_reasons(src, scripts, exceptions=(), pending=(), strict=True, real=False):
+    """(reasons, pending notices, commands checked) for one eww.yuck source. `scripts` are the file names of
+    ~/.config/eww/scripts/; `real` adds the checks of the declarations and lists against the whole file."""
+    reasons, notices = [], []
+    at = lambda pos: f"eww.yuck:{line_of(src, pos)}"  # noqa: E731
+    try:
+        forms = [f for f in parse(src) if is_form(f)]
+    except YuckError as e:
+        return [f"eww.yuck: {e}"], [], 0
+    reasons += [f"{at(p)}: {m}" for p, m in lexical_problems(src)]
+    o = Origins(forms)
     for f in forms:
-        if head(f) in ("defvar", "defpoll", "deflisten") and len(f[1]) > 1:
-            strings = [x[1] for x in f[1][2:] if not is_form(x) and x[0] == "str"]
-            if any(DEVICE_TOOLS.search(s) for s in strings):
-                sources.add(f[1][1][1])
-            real = real or any(DEVICE_COMMAND in s for s in strings)
-    if not real:
-        return [f"no variable is filled by '{DEVICE_COMMAND}': this check would see no device"], 0, 0
-    scopes = [(head(f), f[1][1][1], f) for f in forms if head(f) in ("defwidget", "defwindow")]
-    widgets = {name: {p.lstrip("?") for p in params} for name, (params, _) in defs(forms, "defwidget").items()}
-    tainted_params = {name: {} for name in widgets}
+        h = head(f)
+        if h == "include":
+            reasons.append(f"{at(f[2])}: [R-29] include: another widget file, which this check does not read")
+        if h in ("defvar", "defpoll", "deflisten"):
+            for x in positionals(f[1][2:]):
+                if is_form(x) or x[0] == "expr" or (x[0] == "str" and "${" in x[1]):
+                    reasons.append(f"{at(f[2])}: [R-29] the command or value of a variable is not a plain string: "
+                                   "it would carry a value into a command")
+        for w in walk(f):
+            if head(w) == "literal":
+                reasons.append(f"{at(w[2])}: [R-29] a literal widget: its content is eww.yuck written at run time, "
+                               "which this check cannot read")
+    base = o.base_env()
+    scopes = []
+    for f in forms:
+        h = head(f)
+        items = f[1]
+        if h in ("defwidget", "defwindow") and len(items) > 1 and not is_form(items[1]):
+            name = items[1][1]
+            params = [t[1].lstrip("?") for t in items[2][1] if not is_form(t)] \
+                if len(items) > 2 and is_form(items[2]) and items[2][0] == "vec" else []
+            env = dict(base)
+            env.update({p: ("param" if h == "defwidget" else "winparam", name, p) for p in params})
+            has_vec = len(items) > 2 and is_form(items[2]) and items[2][0] == "vec"
+            body = [x for x in (items[3:] if has_vec else items[2:]) if is_form(x)]
+            scopes.append(((h, name), env, body))
+        elif h not in ("defvar", "defpoll", "deflisten", "include"):
+            scopes.append((("top", ""), base, [f]))
 
-    def add(taint, name, states):
-        """Add `states` to what `name` may hold; True when that grew."""
-        new = states - taint.get(name, set())
-        if new:
-            taint.setdefault(name, set()).update(new)
-        return bool(new)
+    # what each widget parameter may hold: what every caller passes, until nothing changes
+    def collect(form, env, scope):
+        nonlocal changed
+        callee = head(form)
+        if callee not in o.widgets:
+            return
+        names = {p for params, _ in o.widgets[callee] for p in params}
+        items = form[1]
+        for i, x in enumerate(items[1:-1], 1):
+            if not is_form(x) and x[0] == "sym" and x[1].startswith(":") and x[1][1:] in names:
+                new = o.expand(o.value(items[i + 1], env))
+                have = o.params.setdefault((callee, x[1][1:]), set())
+                if not new <= have:
+                    have |= new
+                    changed = True
+    for _ in range(64):
+        changed = False
+        for scope, env, body in scopes:
+            for b in body:
+                walk_scope(b, env, scope, collect)
+        if not changed:
+            break
+    else:
+        return [f"eww.yuck: [R-29] the values of the widget parameters do not settle"], [], 0
 
-    def scope_taint(kind, name, f):
-        # a parameter of the same name hides a global; a for variable adds to what its name may hold in the whole scope
-        # (wider than eww's own scoping, so it can only add failures, never hide a read)
-        hidden = widgets.get(name, set()) if kind == "defwidget" else set()
-        t = {s: {D_SOURCE} for s in sources - hidden}
-        for p, states in tainted_params.get(name, {}).items():
-            add(t, p, states)
-        grew = True
-        while grew:
-            grew = False
-            for w in walk(f):
-                items = w[1]
-                if head(w) == "for" and len(items) >= 4 and items[1][0] == "sym":
-                    states = {device_element(s) for s in device_carried(items[3], t)}
-                    grew = add(t, items[1][1], states) or grew
-        return t
+    used_decl, used_exc, used_pending = set(), set(), set()
+    count = 0
 
+    def safe(origin):
+        if origin[0] == "lit":
+            return True
+        if origin[0] == "g":
+            decl = SAFE_FIELDS.get(origin[1])
+            if decl and o.bound(origin[1], decl[0]) and fmt_path(origin[2]) in decl[1]:
+                used_decl.add((origin[1], fmt_path(origin[2])))
+                return True
+            return False
+        if origin[0] == "win":
+            if (origin[1], origin[2]) in SAFE_WINDOW_PARAMS and not origin[3]:
+                used_decl.add((origin[1], origin[2]))
+                return True
+        return False
+
+    def described(origin):
+        if origin[0] == "g":
+            return origin[1] + fmt_path(origin[2])
+        if origin[0] == "win":
+            return f"the parameter {origin[2]} of the window {origin[1]}{fmt_path(origin[3])}"
+        return origin[1]
+
+    def check(form, env, scope):
+        nonlocal count
+        items = form[1]
+        widget = head(form)
+        for i, x in enumerate(items[1:], 1):
+            if is_form(x) or x[0] != "sym" or not COMMAND_ATTR.fullmatch(x[1]):
+                continue
+            attr = x[1]
+            count += 1
+            where = f"{at(x[2])}: {attr} of ({widget}) in {scope_name(scope)}"
+            v = items[i + 1] if i + 1 < len(items) else None
+            local = []
+            if v is None:
+                reasons.append(f"{where}: [R-29] a command attribute without a value")
+                continue
+            raw = "(...)" if is_form(v) else v[1] if v[0] != "expr" else "{" + v[1] + "}"
+            if is_form(v) or (v[0] == "sym" and not (IDENT.fullmatch(v[1]) or v[1] in LITERAL_SYMS)):
+                local.append("[R-29] the value is not a string, an expression or a name: the check cannot read it")
+                origins = set()
+            else:
+                origins = o.expand(o.value(v, env))
+            lits = [t for kind, t, *_ in [p for p in origins if p[0] == "lit"]]
+            if any("{" in t or "}" in t for t in lits):
+                local.append("[R-28] it holds a brace: the widget program's value placeholder ({}, {0}) or a piece of "
+                             "one; a command reads the widget's value as \"$1\"")
+            unsafe = {described(p) for p in origins if not safe(p)}
+            if unsafe:
+                key = (scope, attr, raw)
+                exc = next((e for e in exceptions if (e[1], e[2], e[3]) == key), None)
+                if exc and unsafe <= exc[4] and all(o.bound(r.split("[")[0].split(".")[0],
+                                                            EXCEPTION_SOURCES.get(r.split("[")[0].split(".")[0]))
+                                                    for r in unsafe):
+                    used_exc.add(key)
+                else:
+                    for u in sorted(unsafe):
+                        local.append(f"[R-29] it reads {u}, which is not a field declared safe (SAFE_FIELDS: integer "
+                                     "identifiers, numbers, booleans, the token) nor text written in eww.yuck")
+            texts = set(lits)
+            if v is not None and not is_form(v) and v[0] == "str":
+                texts.add(split_string(v[1])[0])
+            for t in sorted(texts):
+                for p in positional_problems(t):
+                    local.append(f"[positional] {p}")
+            if (widget, attr) in TEXT_ATTRS:
+                if is_form(v) or v[0] != "str":
+                    local.append("[value-text] the widget program passes text to this command: it must be one string")
+                else:
+                    template, interps = split_string(v[1])
+                    m = TEXT_COMMAND.fullmatch(template)
+                    if not m or m.group(1) not in scripts:
+                        local.append("[value-text] the widget program passes text to this command: it must be one call "
+                                     f"of a script of {SCRIPTS_HOME} whose words are plain words or exactly \"$1\"")
+                    for e in interps:
+                        for p in o.expand(o.expr(e, env)):
+                            if p[0] == "lit" and not re.fullmatch(PLAIN_WORD, p[1]):
+                                local.append(f"[value-text] an interpolation gives {p[1]!r}, which is not a plain word")
+            if scope[0] == "defwidget" and scope[1] in LAUNCHER_WIDGETS:
+                for t in lits:
+                    for word in re.findall(r"[A-Za-z0-9_.-]+", t):
+                        if word in INPUT_PROGRAMS:
+                            local.append(f"[R-38] the launcher starts the input program {word}")
+            key = (scope, attr, raw)
+            if key in pending:
+                used_pending.add(key)
+                if not strict:
+                    notices.extend(f"{where}: {m}" for m in local if m.startswith(PENDING_TAGS))
+                    local = [m for m in local if not m.startswith(PENDING_TAGS)]
+            reasons.extend(f"{where}: {m}" for m in dict.fromkeys(local))
+
+    for scope, env, body in scopes:
+        for b in body:
+            walk_scope(b, env, scope, check)
+    for e in exceptions:
+        if (e[1], e[2], e[3]) not in used_exc:
+            reasons.append(f"eww.yuck: [R-30] the exception of finding {e[0]} for {e[2]} in {scope_name(e[1])} "
+                           f"({e[3]}) matches no command that needs it: remove it from EXCEPTIONS")
+    if real:
+        for name, (binding, paths) in SAFE_FIELDS.items():
+            if not o.bound(name, binding):
+                reasons.append(f"eww.yuck: [R-29] SAFE_FIELDS declares {name} as ({binding[0]} {name} ... "
+                               f"\"{binding[1]}\"), which eww.yuck does not define exactly once that way")
+            for p in paths:
+                if (name, p) not in used_decl:
+                    reasons.append(f"eww.yuck: [R-29] SAFE_FIELDS declares {name}{p}, which no command reads: "
+                                   "remove it")
+        for (window, param) in SAFE_WINDOW_PARAMS:
+            if (window, param) not in used_decl:
+                reasons.append(f"eww.yuck: [R-29] SAFE_WINDOW_PARAMS declares {param} of the window {window}, which "
+                               "no command reads: remove it")
+        for key in pending:
+            if key not in used_pending:
+                reasons.append(f"eww.yuck: PENDING_T3 lists {key[1]} in {scope_name(key[0])} ({key[2]}), which is no "
+                               "longer a command of eww.yuck: remove it from the list")
+    return reasons, notices, count
+
+
+def declaration_problems():
+    """Reasons why the lists of this rule are not what R-29 and R-30 allow."""
+    out = []
+    for name, (binding, paths) in SAFE_FIELDS.items():
+        if name in NEVER_SAFE_VARIABLES:
+            out.append(f"[R-29] SAFE_FIELDS declares {name}, which is never safe")
+        for p, kind in paths.items():
+            steps = parse_path(p)
+            if fmt_path(steps) != p:
+                out.append(f"[R-29] SAFE_FIELDS: {name}{p} is not a path")
+            if kind not in SAFE_KINDS:
+                out.append(f"[R-29] SAFE_FIELDS: {name}{p} holds '{kind}', not one of {sorted(SAFE_KINDS)}")
+            if any(s in NEVER_SAFE_FIELDS for s in steps):
+                out.append(f"[R-29] SAFE_FIELDS declares {name}{p}, a name, which is never safe")
+    for key, kind in SAFE_WINDOW_PARAMS.items():
+        if kind not in SAFE_KINDS:
+            out.append(f"[R-29] SAFE_WINDOW_PARAMS: {key} holds '{kind}'")
+    for e in EXCEPTIONS:
+        if e[0] != "0008" or not e[4] <= FINDING_0008_READS:
+            out.append(f"[R-30] the exception {e[1:4]} is not a workspace or output name of finding 0008")
+    return out
+
+
+# ── the launcher's scripts (R-31, R-38) ──
+def py_launcher_problems(src, siblings):
+    """Why a Python script of the launcher could hand a value built at run time to a shell or to the window manager,
+    or start an input program. `siblings` are the launcher's scripts it may start by their path."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as e:
+        return [f"[R-31] the script does not parse ({e.msg}): the check cannot read it"]
+    probs = []
+    parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+
+    def ln(n):
+        return f"line {getattr(n, 'lineno', '?')}"
+
+    def func_of(n):
+        while n in parents:
+            n = parents[n]
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                return n
+        return None
+
+    funcs = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                if a.name.split(".")[0] in PY_BANNED_MODULES:
+                    probs.append(f"[R-31] {ln(n)}: imports {a.name}, which can run commands")
+                if a.name in ("os", "subprocess", "sys") and a.asname:
+                    probs.append(f"[R-31] {ln(n)}: imports {a.name} under another name")
+        elif isinstance(n, ast.ImportFrom):
+            mod = (n.module or "").split(".")[0]
+            if mod in PY_BANNED_MODULES | {"os", "subprocess", "sys"} or n.level:
+                probs.append(f"[R-31] {ln(n)}: from {n.module} import ...: the check follows os, subprocess and sys "
+                             "only by their module name")
+        elif isinstance(n, ast.Name) and n.id in ("os", "subprocess", "sys"):
+            p = parents.get(n)
+            if not (isinstance(p, ast.Attribute) and p.value is n) or not isinstance(n.ctx, ast.Load):
+                probs.append(f"[R-31] {ln(n)}: the module {n.id} used other than by one of its attributes")
+        elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+            if n.value.id == "os" and n.attr in PY_OS_EXEC:
+                probs.append(f"[R-31] {ln(n)}: os.{n.attr} runs a command or a program")
+            if n.value.id == "subprocess" and n.attr not in PY_SUBPROCESS_NAMES:
+                probs.append(f"[R-31] {ln(n)}: subprocess.{n.attr}, which the check does not follow")
+            if n.value.id == "subprocess" and n.attr in PY_SPAWN and not (isinstance(parents.get(n), ast.Call)
+                                                                         and parents[n].func is n):
+                probs.append(f"[R-31] {ln(n)}: subprocess.{n.attr} used other than by a call: the check follows only "
+                             "its calls")
+            if n.value.id == "sys" and n.attr == "modules":
+                probs.append(f"[R-31] {ln(n)}: sys.modules")
+        if isinstance(n, ast.Attribute) and n.attr.startswith("__") and n.attr.endswith("__"):
+            probs.append(f"[R-31] {ln(n)}: the attribute {n.attr}, which reaches objects the check does not follow")
+        if isinstance(n, ast.Name) and n.id == "__builtins__":
+            probs.append(f"[R-31] {ln(n)}: __builtins__")
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+            if n.func.id in PY_BANNED_CALLS:
+                probs.append(f"[R-31] {ln(n)}: {n.func.id}() runs code built at run time")
+            if n.func.id in ("getattr", "setattr", "delattr", "vars", "globals", "locals"):
+                probs.append(f"[R-31] {ln(n)}: {n.func.id}(), which the check cannot follow")
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if n.name in funcs:
+                probs.append(f"[R-31] {ln(n)}: the function {n.name} is defined twice")
+            funcs[n.name] = n
+
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+
+    def is_spawn(c):
+        f = c.func
+        return isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "subprocess" \
+            and f.attr in PY_SPAWN
+
+    def argv_of(c, idx, kw):
+        if len(c.args) > idx and not any(isinstance(a, ast.Starred) for a in c.args[:idx + 1]):
+            return c.args[idx]
+        return next((k.value for k in c.keywords if k.arg == kw), None)
+
+    def param_names(f):
+        a = f.args
+        return [x.arg for x in a.posonlyargs + a.args]
+
+    wrappers = {}   # function name -> (index of its argument list, its name, forwards **kwargs)
     changed = True
     while changed:
         changed = False
-        for kind, name, f in scopes:
-            t = scope_taint(kind, name, f)
-            for w in walk(f):
-                callee = head(w)
-                if callee in widgets:
-                    for k, v in kwargs(w).items():
-                        if v is not None:
-                            changed = add(tainted_params[callee], k, device_carried(v, t)) or changed
-    commands = reading = 0
-    for kind, name, f in scopes:
-        t = scope_taint(kind, name, f)
-        for w in walk(f):
-            items = w[1]
-            for i, x in enumerate(items[:-1]):
-                if is_form(x) or x[0] != "sym" or not re.fullmatch(r":on[a-z]+", x[1]):
+        for c in calls:
+            if is_spawn(c):
+                idx, kw = 0, "args"
+            elif isinstance(c.func, ast.Name) and c.func.id in wrappers:
+                idx, kw = wrappers[c.func.id][:2]
+            else:
+                continue
+            f = func_of(c)
+            argv = argv_of(c, idx, kw)
+            if f is None or isinstance(f, ast.Lambda) or f.name in wrappers or not isinstance(argv, ast.Name) \
+                    or argv.id not in param_names(f):
+                continue
+            kwarg = f.args.kwarg.arg if f.args.kwarg else None
+            fw = any(k.arg is None and isinstance(k.value, ast.Name) and k.value.id == kwarg for k in c.keywords)
+            wrappers[f.name] = (param_names(f).index(argv.id), argv.id, fw)
+            changed = True
+    # a wrapper is followed only where it is called by its name: any other use (an alias, a method) is refused
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id in wrappers and not (isinstance(parents.get(n), ast.Call)
+                                                                 and parents[n].func is n):
+            probs.append(f"[R-31] {ln(n)}: {n.id}, which starts programs, used other than by a call of its name")
+        if isinstance(n, ast.Attribute) and n.attr in wrappers and not (
+                isinstance(n.value, ast.Name) and n.value.id in ("os", "subprocess", "sys")):
+            probs.append(f"[R-31] {ln(n)}: .{n.attr}, a name of a function that starts programs, used as a method")
+
+    def changed_in(f, name):
+        for n in ast.walk(f):
+            if isinstance(n, ast.Name) and n.id == name and not isinstance(n.ctx, ast.Load):
+                return True
+            if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == name \
+                    and not isinstance(n.ctx, ast.Load):
+                return True
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) \
+                    and n.func.value.id == name:
+                return True
+            if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
+                return True
+        return False
+
+    def bindings(scope, name):
+        """The nodes that bind `name` in `scope` (a function, or the module)."""
+        out = []
+        for n in ast.walk(scope):   # nested functions included: more bindings only refuse more
+            if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets):
+                out.append(("assign", n))
+            elif isinstance(n, (ast.AugAssign, ast.AnnAssign)) and isinstance(n.target, ast.Name) \
+                    and n.target.id == name:
+                out.append(("other", n))
+            elif isinstance(n, (ast.For, ast.AsyncFor)) and isinstance(n.target, ast.Name) and n.target.id == name:
+                out.append(("for", n))
+            elif isinstance(n, (ast.With, ast.AsyncWith)):
+                if any(isinstance(i.optional_vars, ast.Name) and i.optional_vars.id == name for i in n.items):
+                    out.append(("other", n))
+            elif isinstance(n, ast.NamedExpr) and n.target.id == name:
+                out.append(("other", n))
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is scope and name in param_names(n):
+                out.append(("param", n))
+        return out
+
+    def resolve_argv(argv, f):
+        """The elements of an argument list, or a reason."""
+        if isinstance(argv, (ast.List, ast.Tuple)):
+            return list(argv.elts)
+        if isinstance(argv, ast.Name):
+            scope = f or tree
+            b = bindings(scope, argv.id)
+            if len(b) != 1 or b[0][0] != "assign" or not isinstance(b[0][1].value, (ast.List, ast.Tuple)):
+                return "an argument list that is not one list written in the same function"
+            elts = list(b[0][1].value.elts)
+            for n in ast.walk(scope):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                        and isinstance(n.func.value, ast.Name) and n.func.value.id == argv.id:
+                    if n.func.attr == "append" and len(n.args) == 1:
+                        elts.append(n.args[0])
+                    else:
+                        return f"an argument list changed by .{n.func.attr}()"
+                elif isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == argv.id \
+                        and not isinstance(n.ctx, ast.Load):
+                    return "an argument list changed by an index"
+            return elts
+        return "an argument list built at run time"
+
+    def self_dir(e):
+        # os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.realpath(__file__)), os.path.dirname(__file__)
+        def is_os_path(f, attr):
+            return isinstance(f, ast.Attribute) and f.attr == attr and isinstance(f.value, ast.Attribute) \
+                and f.value.attr == "path" and isinstance(f.value.value, ast.Name) and f.value.value.id == "os"
+        if not (isinstance(e, ast.Call) and is_os_path(e.func, "dirname") and len(e.args) == 1):
+            return False
+        a = e.args[0]
+        if isinstance(a, ast.Name) and a.id == "__file__":
+            return True
+        return isinstance(a, ast.Call) and (is_os_path(a.func, "abspath") or is_os_path(a.func, "realpath")) \
+            and len(a.args) == 1 and isinstance(a.args[0], ast.Name) and a.args[0].id == "__file__"
+
+    def program(e, f):
+        """The names the first element of an argument list can be, or a reason."""
+        if isinstance(e, ast.Constant) and isinstance(e.value, str):
+            return {e.value}
+        if isinstance(e, ast.Name):
+            b = bindings(f or tree, e.id)
+            if len(b) == 1 and b[0][0] == "for" and isinstance(b[0][1].iter, (ast.Tuple, ast.List)) and \
+                    all(isinstance(x, ast.Constant) and isinstance(x.value, str) for x in b[0][1].iter.elts):
+                return {x.value for x in b[0][1].iter.elts}
+            if len(b) == 1 and b[0][0] == "assign" and isinstance(b[0][1].value, ast.Constant) \
+                    and isinstance(b[0][1].value.value, str):
+                return {b[0][1].value.value}
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "join" \
+                and isinstance(e.func.value, ast.Attribute) and e.func.value.attr == "path" \
+                and isinstance(e.func.value.value, ast.Name) and e.func.value.value.id == "os" and len(e.args) == 2 \
+                and self_dir(e.args[0]) and isinstance(e.args[1], ast.Constant) and isinstance(e.args[1].value, str):
+            return {"sibling:" + e.args[1].value}
+        return "a program that is not written in the script"
+
+    def fixed(e):
+        if isinstance(e, ast.Constant) and isinstance(e.value, (str, int)) and not isinstance(e.value, bool):
+            return True
+        if isinstance(e, ast.IfExp):
+            return fixed(e.body) and fixed(e.orelse)
+        if isinstance(e, ast.JoinedStr):
+            return all(isinstance(v, ast.Constant) for v in e.values)
+        return False
+
+    for c in calls:
+        if is_spawn(c):
+            idx, kw = 0, "args"
+        elif isinstance(c.func, ast.Name) and c.func.id in wrappers:
+            idx, kw = wrappers[c.func.id][:2]
+        else:
+            continue
+        f = func_of(c)
+        argv = argv_of(c, idx, kw)
+        inner = f is not None and not isinstance(f, ast.Lambda) and f.name in wrappers \
+            and isinstance(argv, ast.Name) and argv.id == wrappers[f.name][1]
+        for k in c.keywords:
+            if k.arg == "shell" and not (isinstance(k.value, ast.Constant) and k.value.value is False):
+                probs.append(f"[R-31] {ln(c)}: shell= hands the command to a shell")
+            elif k.arg in PY_BANNED_KEYWORDS:
+                probs.append(f"[R-31] {ln(c)}: {k.arg}= can run something else than the program")
+            elif k.arg is None and not (inner and is_spawn(c) and wrappers[f.name][2]
+                                        and isinstance(k.value, ast.Name) and f.args.kwarg
+                                        and k.value.id == f.args.kwarg.arg):
+                probs.append(f"[R-31] {ln(c)}: keywords given with **, which the check cannot read")
+        if inner:
+            if changed_in(f, argv.id):
+                probs.append(f"[R-31] {ln(c)}: {f.name} changes its argument list before starting it")
+            continue
+        if argv is None:
+            probs.append(f"[R-31] {ln(c)}: a program started with no argument list the check can read")
+            continue
+        elts = resolve_argv(argv, f)
+        if isinstance(elts, str):
+            probs.append(f"[R-31] {ln(c)}: {elts}")
+            continue
+        if not elts or isinstance(elts[0], ast.Starred):
+            probs.append(f"[R-31] {ln(c)}: the program is not the first element of a list")
+            continue
+        progs = program(elts[0], f)
+        if isinstance(progs, str):
+            probs.append(f"[R-31] {ln(c)}: {progs}")
+            continue
+        for p in sorted(progs):
+            if p.startswith("sibling:"):
+                if p[8:] not in siblings:
+                    probs.append(f"[R-31] {ln(c)}: starts the script {p[8:]}, which is not one of the launcher's "
+                                 "scripts")
+                continue
+            name = p.rsplit("/", 1)[-1]
+            if name in INPUT_PROGRAMS:
+                probs.append(f"[R-38] {ln(c)}: starts the input program {p}")
+            elif name not in PY_PROGRAMS:
+                probs.append(f"[R-31] {ln(c)}: starts {p}, which the check does not know: check that it never runs "
+                             "an argument as code, then add it to PY_PROGRAMS")
+            elif name in WM_COMMANDS:
+                if not all(fixed(e) for e in elts[1:]):
+                    probs.append(f"[R-31] {ln(c)}: hands the window manager a value built at run time")
+            elif name in SHELLS:
+                ok = len(elts) >= 3 and isinstance(elts[1], ast.Constant) and elts[1].value == "-c" \
+                    and isinstance(elts[2], ast.Constant) and isinstance(elts[2].value, str)
+                if not ok:
+                    probs.append(f"[R-31] {ln(c)}: starts a shell with a command string built at run time")
+                else:
+                    for q in positional_problems(elts[2].value):
+                        probs.append(f"[positional] {ln(c)}: the fixed shell script: {q}")
+            elif name == "eww":
+                if len(elts) < 2 or not (isinstance(elts[1], ast.Constant) and elts[1].value in EWW_SUBCOMMANDS):
+                    probs.append(f"[R-31] {ln(c)}: eww with a command that is not one of {sorted(EWW_SUBCOMMANDS)}")
+    return probs
+
+
+SH_OPS = ["&&", "||", ";;", "|&", "<<<", "<<-", "<<", ">>", ">&", "<&", "&>", "<(", ">(", ";", "&", "|", "<", ">",
+          "(", ")", "\n"]
+SH_SPLIT = {"&&", "||", ";;", "|&", ";", "&", "|", "(", ")", "\n"}
+
+
+def sh_lex(text, i=0, close=None):
+    """(tokens, end, substitutions): tokens are ('w', raw, dynamic, line) and ('op', op, False, line); a command
+    substitution, a backquote or a process substitution is lexed apart and listed in `substitutions` (as token lists),
+    and the word holding it is dynamic. A word is dynamic when it holds an expansion ($ or a backquote)."""
+    toks, subs = [], []
+    word, dyn, start = None, False, i
+    depth = 0
+    n = len(text)
+
+    def flush():
+        nonlocal word, dyn
+        if word is not None:
+            toks.append(("w", word, dyn, text.count("\n", 0, start) + 1))
+        word, dyn = None, False
+
+    def add(s, at):
+        nonlocal word, start
+        if word is None:
+            word, start = "", at
+        word += s
+
+    def sub(j, end):
+        t, j, s = sh_lex(text, j, end)
+        subs.append(t)
+        subs.extend(s)
+        return j
+
+    while i < n:
+        c = text[i]
+        if close == "`" and c == "`":
+            flush()
+            return toks, i + 1, subs
+        if c in " \t":
+            flush()
+            i += 1
+        elif c == "#" and word is None:
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c == "\\":
+            if text.startswith("\\\n", i):
+                i += 2
+            else:
+                add(text[i:i + 2], i)
+                i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            j = n - 1 if j < 0 else j
+            add(text[i:j + 1], i)
+            i = j + 1
+        elif c == '"':
+            add('"', i)
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\":
+                    word += text[i:i + 2]
+                    i += 2
+                elif text.startswith("$(", i):
+                    i = sub(i + 2, ")")
+                    word += "$(...)"
+                    dyn = True
+                elif text[i] == "`":
+                    i = sub(i + 1, "`")
+                    word += "`...`"
+                    dyn = True
+                else:
+                    if text[i] == "$":
+                        dyn = True
+                    word += text[i]
+                    i += 1
+            word += '"'
+            i += 1
+        elif text.startswith("$(", i):
+            add("$(...)", i)
+            dyn = True
+            i = sub(i + 2, ")")
+        elif c == "`":
+            add("`...`", i)
+            dyn = True
+            i = sub(i + 1, "`")
+        elif text.startswith("${", i):
+            add("", i)
+            j, d = i + 2, 1
+            while j < n and d:
+                if text.startswith("$(", j):
+                    j = sub(j + 2, ")")
                     continue
-                v = items[i + 1]
-                commands += 1
-                reads = device_reads(v, t)
-                if reads:
-                    reading += 1
-                for n, p, states in reads:
-                    if states == {D_SAFE}:
-                        continue
-                    what = n + "".join("[]" if s is INDEX else "." + s for s in p)
-                    errs.append(f"eww.yuck:{line_of(src, w[2])}: {x[1]} in {name} substitutes {what}, which takes "
-                                f"from an audio device more than its id or default flag: a command may read only "
-                                f"ELEMENT.id, ELEMENT.default, or VAR.sinks/sources[INDEX].id/default")
-    return errs, commands, reading
+                if text[j] == "{":
+                    d += 1
+                elif text[j] == "}":
+                    d -= 1
+                elif text[j] == "\\":
+                    j += 1
+                j += 1
+            word += text[i:j]
+            dyn = True
+            i = j
+        elif c == "$":
+            add("$", i)
+            dyn = True
+            i += 1
+        else:
+            op = next((o for o in SH_OPS if text.startswith(o, i)), None)
+            if op is None:
+                add(c, i)
+                i += 1
+                continue
+            flush()
+            if op in ("<(", ">("):
+                toks.append(("w", op + "...)", True, text.count("\n", 0, i) + 1))
+                i = sub(i + 2, ")")
+                continue
+            if close == ")" and op == ")":
+                if depth == 0:
+                    return toks, i + 1, subs
+                depth -= 1
+            elif op == "(":
+                depth += 1
+            toks.append(("op", op, False, text.count("\n", 0, i) + 1))
+            i += len(op)
+    flush()
+    return toks, n, subs
 
 
-DEVICE_SELF_TEST_HEAD = '(defpoll adev :interval "2s" "~/.config/eww/scripts/audio devices")\n'
-# (case, eww.yuck body, whether the check must fail on it)
-DEVICE_SELF_TESTS = [
+def sh_plain(raw):
+    """A word without its quotes and backslashes (for a word that is not dynamic)."""
+    out = []
+    i = 0
+    while i < len(raw):
+        c = raw[i]
+        if c == "'":
+            j = raw.find("'", i + 1)
+            j = len(raw) if j < 0 else j
+            out.append(raw[i + 1:j])
+            i = j + 1
+        elif c == '"':
+            i += 1
+            while i < len(raw) and raw[i] != '"':
+                if raw[i] == "\\":
+                    i += 1
+                out.append(raw[i:i + 1])
+                i += 1
+            i += 1
+        elif c == "\\":
+            out.append(raw[i + 1:i + 2])
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def sh_segment_problems(words):
+    """Why one simple command (its words, redirection targets left out) could hand a shell a command string built at
+    run time, hand the window manager a value built at run time, or start an input program."""
+    probs = []
+    # a word's program name; a script of ~/.config/eww/scripts/ is named as such, so that the launcher's `dash` is not
+    # taken for the shell of that name
+    names = [None if dyn else "script:" + sh_plain(raw)[len(SCRIPTS_HOME):]
+             if sh_plain(raw).startswith(SCRIPTS_HOME) and "/" not in sh_plain(raw)[len(SCRIPTS_HOME):]
+             else sh_plain(raw).rsplit("/", 1)[-1] for raw, dyn, _ in words]
+    k = 0
+    while k < len(words) and (names[k] in SH_KEYWORDS or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[k][0])):
+        k += 1
+    if k < len(words) and names[k] == "case":
+        return probs
+    prog, via_xargs = k, False
+    while prog < len(words) and names[prog] in SH_WRAPPERS:
+        via_xargs = via_xargs or names[prog] == "xargs"
+        prog += 1
+        while prog < len(words) and names[prog] is not None and \
+                (names[prog].startswith("-") or "=" in names[prog] or re.fullmatch(r"\d+(\.\d+)?[smhd]?", names[prog])):
+            prog += 1
+    for j, (raw, dyn, line) in enumerate(words):
+        name = names[j]
+        if name == "eval":
+            probs.append(f"[R-31] line {line}: eval runs a command string built at run time")
+        if j == k and name in ("source", "."):
+            probs.append(f"[R-31] line {line}: {name} runs a file as shell code")
+        if name in INPUT_PROGRAMS:
+            probs.append(f"[R-38] line {line}: starts the input program {name}")
+        if name in WM_COMMANDS and any(d for _, d, _ in words[j + 1:]):
+            probs.append(f"[R-31] line {line}: hands the window manager a value built at run time")
+        if dyn and "@P" in raw:
+            probs.append(f"[R-31] line {line}: ${{...@P}} expands a value as a prompt, which runs its command "
+                         "substitutions")
+        if j == k and name == "trap" and any(d for _, d, _ in words[j + 1:j + 2]):
+            probs.append(f"[R-31] line {line}: trap with an action built at run time")
+        if name in SH_CODE_PROGRAMS:
+            awk = name in ("awk", "gawk", "mawk", "nawk")
+            for m in range(j + 1, len(words)):
+                if words[m][1] and not (awk and (names[m - 1] == "-v" or words[m][0].startswith("-v"))):
+                    probs.append(f"[R-31] line {line}: {name}, which can run code, given a value built at run time")
+                    break
+        shell = name in SHELLS or (dyn and j == prog)
+        if not shell:
+            continue
+        opt = None
+        for m in range(j + 1, len(words)):
+            if names[m] is None or not names[m].startswith("-"):
+                break
+            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", names[m]):
+                opt = m
+                break
+        if opt is not None:
+            if opt + 1 >= len(words) or words[opt + 1][1] or (via_xargs and j == prog):
+                probs.append(f"[R-31] line {line}: starts a shell with a command string built at run time")
+        elif j == prog and name in SHELLS:
+            probs.append(f"[R-31] line {line}: starts a shell that reads its script from its input or a file")
+    return probs
+
+
+def sh_launcher_problems(src):
+    """Why a shell script of the launcher could hand a value built at run time to a shell or to the window manager,
+    or start an input program."""
+    toks, _, subs = sh_lex(src)
+    probs = []
+    for t in [toks] + subs:
+        words, skip = [], False
+        for kind, val, dyn, line in t + [("op", "\n", False, 0)]:
+            if kind == "op" and val in SH_SPLIT:
+                probs += sh_segment_problems(words)
+                words, skip = [], False
+            elif kind == "op":
+                skip = True   # a redirection: its target is not a word of the command
+            elif skip:
+                skip = False
+            else:
+                words.append((val, dyn, line))
+    return list(dict.fromkeys(probs))
+
+
+def launcher_script_problems(src, siblings):
+    first = src.split("\n", 1)[0]
+    if re.match(r"#!\s*/\S*python3?(\s|$)", first):
+        return py_launcher_problems(src, siblings)
+    if re.match(r"#!\s*(/bin/(ba)?sh|/usr/bin/(ba)?sh|/usr/bin/env\s+(ba)?sh)(\s|$)", first):
+        return sh_launcher_problems(src)
+    return [f"[R-31] the script starts with {first!r}: neither Python nor a POSIX shell, so the check cannot read it"]
+
+
+SELF_TEST_HEAD = """(defpoll adev :interval "2s" "~/.config/eww/scripts/audio devices")
+(deflisten scratch "ink-scratch watch")
+(deflisten workspaces "~/.config/eww/scripts/workspaces")
+(defvar dock_apps "[]")
+(defvar results "[]")
+(defvar pinned "[]")
+(defvar expose "[]")
+(defvar query "")
+(defvar lmsg "")
+"""
+SELF_TEST_SCRIPTS = {"apps", "audio", "launch", "expose"}
+SELF_TEST_EXCEPTIONS = [("0008", ("defwidget", "wsx"), ":onclick", "swaymsg workspace ${ws.name}",
+                         {"workspaces[].name"})]
+SELF_TEST_PY = '''#!/usr/bin/python3 -I
+import os
+import subprocess
+
+
+def run_quiet(argv, timeout=5, **kw):
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, timeout=timeout, check=False, **kw)
+    except OSError:
+        return None
+
+
+def say(text):
+    subprocess.Popen(["sh", "-c", 'sleep 2; [ "$(eww get m)" = "$1" ] && eww update m=""', "sh", text])
+
+
+def notify(title, body=""):
+    argv = ["notify-send", "--", title]
+    if body:
+        argv.append(body)
+    run_quiet(argv)
+
+
+def start(app, text):
+    for prog in ("gtk-launch", "gtk4-launch"):
+        subprocess.Popen([prog, "--", app])
+    run_quiet([os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash"), "close"], timeout=10)
+    run_quiet(["swaymsg", "-q", "mode", "launcher" if text else "launcher-pinned"])
+    run_quiet(["eww", "update", f"query={text}"], capture_output=True)
+'''
+SELF_TEST_SH = """#!/bin/bash
+here=$(dirname "$(readlink -f "$0")")
+swaymsg -q mode default
+read -r out w h < <(swaymsg -t get_outputs -r | jq -r --arg o "$out" '.[] | "\\(.name)"')
+idx=$("$here/screens" map | awk -v o="$out" '$1 == o {print $2}')
+"$here/apps" pinned >/dev/null
+eww open launcher-wide --id launcher --arg "mon=$idx"
+case "${1:-}" in
+    terminal) exec alacritty ;;
+    settings) XDG_CURRENT_DESKTOP=GNOME exec gnome-control-center ;;
+esac
+sh -c 'echo "$1"' sh "$x"
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+"""
+
+
+def py_case(old, new):
+    assert old in SELF_TEST_PY, old
+    return SELF_TEST_PY.replace(old, new, 1)
+
+
+def yuck_launcher(cmd):
+    """A launcher whose search field runs `cmd` (written as in eww.yuck)."""
+    return f'(defwidget launcher [] (box (input :onchange "{cmd}")))'
+
+
+# (case, whether the check must fail on it, kind of text, text): kind "yuck" (a body after SELF_TEST_HEAD, no
+# exception), "yuck-exc" (with SELF_TEST_EXCEPTIONS), "python" or "shell" (a script of the launcher)
+SHELL_SELF_TESTS = [
+    # R-28: the placeholder in any form, in any widget's command
+    ("a placeholder in an input", True, "yuck", yuck_launcher("~/.config/eww/scripts/apps search '{}'")),
+    ("a bare placeholder in a slider", True, "yuck", '(defwidget a [] (scale :onchange "brightnessctl set {}%"))'),
+    ("a numbered placeholder", True, "yuck", '(defwidget a [] (eventbox :onhover "echo {0} {1} > f"))'),
+    ("a placeholder in double quotes", True, "yuck", r'(defwidget a [] (scale :onchange "x \"{}\""))'),
+    ("a placeholder in an expression", True, "yuck", '(defwidget a [] (scale :onchange {true ? "x {}" : "y"}))'),
+    ("a placeholder built by concatenation", True, "yuck", '(defwidget a [] (scale :onchange {"x {" + "}"}))'),
+    ("a placeholder through a parameter", True, "yuck",
+     '(defwidget b [cmd] (scale :onchange cmd)) (defwidget a [] (b :cmd "x {}"))'),
+    ("a placeholder in an interpolated string", True, "yuck", "(defwidget a [] (scale :onchange \"x ${'{}'}\"))"),
+    ("a placeholder in a custom widget's command attribute", True, "yuck",
+     '(defwidget b [onchange] (scale :onchange onchange)) (defwidget a [] (b :onchange "x {0}"))'),
+    # R-29: only declared fields, directly, through a parameter, through a for variable
+    ("the search text", True, "yuck", '(defwidget a [] (button :onclick "x ${query}" "y"))'),
+    ("the confirmation message", True, "yuck", '(defwidget a [] (button :onclick "x ${lmsg}" "y"))'),
+    ("an application's name directly", True, "yuck",
+     '(defwidget a [] (box (for r in results (button :onclick "x ${r.name}" "y"))))'),
+    ("an application's name through a parameter", True, "yuck",
+     '(defwidget t [id name] (button :onclick "apps launch ${name}" "y")) '
+     '(defwidget a [] (box (for r in results (t :id {r.q} :name {r.name}))))'),
+    ("an application's name through two parameters", True, "yuck",
+     '(defwidget u [n] (button :onclick "x ${n}" "y")) (defwidget t [m] (u :n m)) '
+     '(defwidget a [] (box (for r in pinned (t :m {r.name}))))'),
+    ("a name through a for variable over a parameter", True, "yuck",
+     '(defwidget t [items] (box (for r in items (button :onclick "x ${r.name}" "y")))) '
+     '(defwidget a [] (t :items results))'),
+    ("the token's neighbour field renamed", True, "yuck",
+     '(defwidget a [] (box (for r in results (button :onclick "x ${r.qq}" "y"))))'),
+    ("a field by a computed key", True, "yuck",
+     '(defwidget a [k] (box (for r in results (button :onclick "x ${r[k]}" "y"))))'),
+    ("a field of a function's result", True, "yuck",
+     "(defwidget a [] (box (for r in results (button :onclick \"x ${jq(r, '.x').q}\" \"y\"))))"),
+    ("a function that reads the environment", True, "yuck",
+     "(defwidget a [] (button :onclick \"x ${get_env('X')}\" \"y\"))"),
+    ("a command held in a variable", True, "yuck", '(defvar c "echo") (defwidget a [] (button :onclick c "y"))'),
+    ("a command built in a parameter from the search text", True, "yuck",
+     '(defwidget b [cmd] (button :onclick cmd "y")) (defwidget a [] (b :cmd "apps search ${query}"))'),
+    ("a declared field of another definition", True, "yuck",
+     '(defvar results2 "[]") (defwidget a [] (box (for r in results2 (button :onclick "x ${r.q}" "y"))))'),
+    ("a redefined declared variable", True, "yuck",
+     '(defvar pinned "[1]") (defwidget a [] (box (for r in pinned (button :onclick "x ${r.q}" "y"))))'),
+    ("an undefined name", True, "yuck", '(defwidget a [] (button :onclick "x ${nothing}" "y"))'),
+    ("a hyphenated name", True, "yuck", '(defwidget a [] (button :onclick "x ${dock-apps}" "y"))'),
+    ("a command given as a form", True, "yuck", '(defwidget a [] (button :onclick (box) "y"))'),
+    ("a variable that interpolates", True, "yuck", '(defpoll p :interval "1s" "echo ${query}")'),
+    ("an include", True, "yuck", '(include "./other.yuck")'),
+    ("a literal widget", True, "yuck", '(defwidget a [] (literal :content query))'),
+    ("a glued comment", True, "yuck", '(defwidget a [] (button :class x;y :onclick "x ${query}"\n"y"))'),
+    ("a single-quoted command", True, "yuck", "(defwidget a [] (button :onclick 'x' \"y\"))"),
+    ("a command attribute spelled with a hyphen", True, "yuck", '(defwidget a [] (button :on-click "x ${query}" "y"))'),
+    ("a window parameter not declared", True, "yuck",
+     '(defwidget b [m] (button :onclick "x ${m}" "y")) (defwindow w [m] (b :m m))'),
+    ("the token", False, "yuck",
+     '(defwidget t [id] (button :onclick "~/.config/eww/scripts/apps launch ${id}" "y")) '
+     '(defwidget a [] (box (for r in results (t :id {r.q})) (for p in pinned (t :id {p.q}))))'),
+    ("the token and a boolean in an expression", False, "yuck",
+     '(defwidget t [id builtin] (button :onclick {builtin ? "launch ${id}" : "apps launch ${id}"} "y")) '
+     '(defwidget a [] (box (for d in dock_apps (t :id {d.q} :builtin {d.builtin}))))'),
+    ("fixed names through parameters", False, "yuck",
+     '(defwidget t [action cmd] (button :onclick "toggle ${action}; ${cmd} &" "y")) '
+     '(defwidget a [] (t :action "wifi" :cmd "sh -c \'a | b\'"))'),
+    ("a declared window parameter", False, "yuck",
+     '(defwidget b [mon] (eventbox :onhover "popopen cal cal ${mon}")) (defwindow bar [mon] (b :mon mon))'),
+    ("a name only drawn", False, "yuck",
+     '(defwidget a [] (box (for r in results (button :onclick "x ${r.q}" (label :text {r.name})))))'),
+    ("the widget's value as $1", False, "yuck", r'(defwidget a [] (scale :onchange "audio set sink \"$1\""))'),
+    # R-30: the exceptions are exact
+    ("an exception used", False, "yuck-exc",
+     '(defwidget wsx [] (box (for ws in workspaces (button :onclick "swaymsg workspace ${ws.name}" "y"))))'),
+    ("an exception unused", True, "yuck-exc", '(defwidget wsx [] (box))'),
+    ("an exception's command reworded", True, "yuck-exc",
+     '(defwidget wsx [] (box (for ws in workspaces (button :onclick "swaymsg  workspace ${ws.name}" "y"))))'),
+    ("an exception's command in another widget", True, "yuck-exc",
+     '(defwidget wsx [] (box (for ws in workspaces (button :onclick "swaymsg workspace ${ws.name}" "y")))) '
+     '(defwidget wsy [] (box (for ws in workspaces (button :onclick "swaymsg workspace ${ws.name}" "y"))))'),
+    ("an exception's command reading something else", True, "yuck-exc",
+     '(defwidget wsx [] (box (for ws in results (button :onclick "swaymsg workspace ${ws.name}" "y"))))'),
+    ("an exception's variable redefined", True, "yuck-exc",
+     '(defvar workspaces "[]") (defwidget wsx [] (box (for ws in workspaces (button :onclick '
+     '"swaymsg workspace ${ws.name}" "y"))))'),
+    # [value-text] and [positional]
+    ("the search text as $1 to a script", False, "yuck", yuck_launcher(r'~/.config/eww/scripts/apps search \"$1\"')),
+    ("the search text to a program that is not a script", True, "yuck", yuck_launcher(r'xdg-open \"$1\"')),
+    ("the search text to eval", True, "yuck", yuck_launcher(r'eval \"$1\"')),
+    ("the search text to a shell", True, "yuck", yuck_launcher(r'sh -c \"$1\"')),
+    ("the search text after a separator", True, "yuck",
+     yuck_launcher(r'~/.config/eww/scripts/apps search \"$1\"; eval \"$1\"')),
+    ("the search text unquoted", True, "yuck", yuck_launcher(r"~/.config/eww/scripts/apps search $1")),
+    ("the search text in single quotes", True, "yuck", yuck_launcher(r"~/.config/eww/scripts/apps search '$1'")),
+    ("the search text to a script that does not exist", True, "yuck",
+     yuck_launcher(r'~/.config/eww/scripts/nothing search \"$1\"')),
+    ("the search text read from the command line", True, "yuck",
+     yuck_launcher(r"~/.config/eww/scripts/apps search </proc/$$/cmdline")),
+    ("the search text in a command substitution", True, "yuck",
+     r'(defwidget a [] (scale :onchange "x \"$(echo $1)\""))'),
+    ("a positional parameter unquoted", True, "yuck", r'(defwidget a [] (scale :onchange "x $1"))'),
+    ("a launcher widget starting an input program", True, "yuck",
+     '(defwidget launcher [] (button :onclick "fuzzel --dmenu" "y"))'),
+    # R-36: the cases of the earlier rule for audio devices, judged by this rule
+] + [("device: " + case, must_fail, "yuck", body) for case, body, must_fail in [
     ("name in single quotes", '(defwidget devices [kind items] (box (for d in items (button :onclick '
      '"audio default ${kind} \'${d.name}\'" "x")))) (defwindow w (devices :kind "sink" :items {adev.sinks}))', True),
     ("description", '(defwidget devs [items] (box (for d in items (button :onclick "x ${d.desc}" "y")))) '
@@ -1419,36 +2556,158 @@ DEVICE_SELF_TESTS = [
      '(defwidget c [] (box (for d in {adev.sources} (b :cmd "set ${d.id}"))))', False),
     ("a label shows the description", '(defwidget a [] (box (for d in {adev.sinks} '
      '(button :onclick "x ${d.id}" (label :text "${d.desc}")))))', False),
+    # judged otherwise than by the earlier rule: a workspace name is no declared field (only the exact commands of
+    # finding 0008 may read one), and a variable not declared is not followed at all
     ("a name that is not a device", '(defwidget a [] (box (for ws in workspaces '
-     '(button :onclick "swaymsg workspace ${ws.name}" "y"))))', False),
-    ("the global spelled out", '(defwidget a [] (button :onclick "x ${adev.sinks[0].id} ${adev.sources[1].default}" '
+     '(button :onclick "swaymsg workspace ${ws.name}" "y"))))', True),
+    ("the global spelled out", '(defwidget a [] (button :onclick "x ${adev.sinks[0].id} ${adev.sources[1].id}" '
      '"y"))', False),
+    ("the default flag, which no command of eww.yuck reads and so is not declared",
+     '(defwidget a [] (button :onclick "x ${adev.sources[1].default}" "y"))', True),
     ("a list through a parameter, its id", '(defwidget b [items] (button :onclick "x ${items[0].id}" "y")) '
      '(defwindow w (b :items {adev.sinks}))', False),
     ("a raw pactl poll, its id", '(defpoll raw :interval "2s" "pactl -f json list sinks") '
-     '(defwidget a [] (box (for d in raw (button :onclick "x ${d.id}" "y"))))', False),
+     '(defwidget a [] (box (for d in raw (button :onclick "x ${d.id}" "y"))))', True),
+]] + [
+    # R-31 and R-38: the launcher's scripts
+    ("a Python launcher as written", False, "python", SELF_TEST_PY),
+    ("a shell started with a built string", True, "python",
+     py_case("'sleep 2; [ \"$(eww get m)\" = \"$1\" ] && eww update m=\"\"', \"sh\", text]",
+             "'eww update m=' + text]")),
+    ("a shell started with an f-string", True, "python",
+     py_case("'sleep 2; [ \"$(eww get m)\" = \"$1\" ] && eww update m=\"\"', \"sh\", text]", "f'echo {text}']")),
+    ("a shell by its full path", True, "python",
+     py_case('["sh", "-c", \'sleep 2; [ "$(eww get m)" = "$1" ] && eww update m=""\', "sh", text]',
+             '["/bin/sh", "-c", "x " + text]')),
+    ("bash with a built string", True, "python",
+     py_case('["sh", "-c", \'sleep 2; [ "$(eww get m)" = "$1" ] && eww update m=""\', "sh", text]',
+             '["bash", "-c", text]')),
+    ("the fixed script reads $1 unquoted", True, "python",
+     py_case('[ "$(eww get m)" = "$1" ]', '[ "$(eww get m)" = $1 ]')),
+    ("shell=True at the wrapper's caller", True, "python",
+     py_case("run_quiet(argv)", "run_quiet(argv, shell=True)")),
+    ("shell=True directly", True, "python",
+     py_case('subprocess.Popen([prog, "--", app])', 'subprocess.Popen([prog, "--", app], shell=True)')),
+    ("executable= replaces the program", True, "python",
+     py_case('subprocess.Popen([prog, "--", app])', 'subprocess.Popen([prog, "--", app], executable="/bin/sh")')),
+    ("keywords with ** at the caller", True, "python", py_case("run_quiet(argv)", "run_quiet(argv, **opts)")),
+    ("os.system", True, "python", py_case("    run_quiet(argv)\n", "    os.system('notify-send ' + title)\n")),
+    ("os.popen", True, "python", py_case("    run_quiet(argv)\n", "    os.popen(title)\n")),
+    ("subprocess.getoutput", True, "python", py_case("    run_quiet(argv)\n", "    subprocess.getoutput(title)\n")),
+    ("os.execvp", True, "python", py_case("    run_quiet(argv)\n", "    os.execvp('x', [title])\n")),
+    ("the window manager given a value", True, "python",
+     py_case('"launcher" if text else "launcher-pinned"]', 'text]')),
+    ("the window manager told to exec", True, "python",
+     py_case('["swaymsg", "-q", "mode", "launcher" if text else "launcher-pinned"]', '["swaymsg", "exec", app]')),
+    ("an argument list built at run time", True, "python", py_case("run_quiet(argv)", "run_quiet(argv + [])")),
+    ("an argument list changed at its head", True, "python",
+     py_case("argv.append(body)", "argv.insert(0, body)")),
+    ("a wrapper that changes its argument list", True, "python",
+     py_case("    try:\n        return subprocess.run(argv,", "    argv = ['sh', '-c', argv[0]]\n    try:\n"
+             "        return subprocess.run(argv,")),
+    ("a program from the environment", True, "python",
+     py_case('for prog in ("gtk-launch", "gtk4-launch"):', 'for prog in (os.environ["P"],):')),
+    ("a program the check does not know", True, "python",
+     py_case('["notify-send", "--", title]', '["xdg-open", "--", title]')),
+    ("a program through env", True, "python", py_case('["notify-send", "--", title]', '["env", "sh", "-c", title]')),
+    ("an input program", True, "python", py_case('["notify-send", "--", title]', '["fuzzel", "--dmenu"]')),
+    ("a sibling that is not a launcher script", True, "python", py_case('"dash"), "close"]', '"panic"), "close"]')),
+    ("eww with an unknown command", True, "python", py_case('["eww", "update",', '["eww", text,')),
+    ("subprocess imported under another name", True, "python",
+     py_case("import subprocess\n", "import subprocess as sp\n")),
+    ("a function imported from subprocess", True, "python",
+     py_case("import subprocess\n", "import subprocess\nfrom subprocess import run\n")),
+    ("the module given another name", True, "python", py_case("import subprocess\n", "import subprocess\nsp = subprocess\n")),
+    ("subprocess.Popen given another name", True, "python",
+     py_case("import subprocess\n", "import subprocess\nrun = subprocess.Popen\n")),
+    ("getattr on subprocess", True, "python",
+     py_case("    run_quiet(argv)\n", "    getattr(subprocess, 'Popen')(title, shell=True)\n")),
+    ("eval", True, "python", py_case("    run_quiet(argv)\n", "    eval(title)\n")),
+    ("__import__", True, "python", py_case("    run_quiet(argv)\n", "    __import__('os').system(title)\n")),
+    ("a socket to the window manager", True, "python", py_case("import os\n", "import os\nimport socket\n")),
+    ("asyncio", True, "python", py_case("import os\n", "import os\nimport asyncio\n")),
+    ("the argument list by keyword", True, "python",
+     py_case('subprocess.Popen([prog, "--", app])', 'subprocess.Popen(args=["sh", "-c", app])')),
+    ("a wrapper given another name", True, "python",
+     py_case("    run_quiet(argv)\n", "    w = run_quiet\n    w(['sh', '-c', title])\n")),
+    ("a wrapper called as a method", True, "python",
+     py_case("    run_quiet(argv)\n", "    self.run_quiet(['sh', '-c', title])\n")),
+    ("a chain of special attributes", True, "python",
+     py_case("    run_quiet(argv)\n", "    ().__class__.__base__.__subclasses__()\n")),
+    ("env= at a spawn", True, "python",
+     py_case('subprocess.Popen([prog, "--", app])', 'subprocess.Popen([prog, "--", app], env={"LD_PRELOAD": app})')),
+    ("a shell script of the launcher as written", False, "shell", SELF_TEST_SH),
+    ("a prompt expansion", True, "shell", SELF_TEST_SH + 'echo "${x@P}"\n'),
+    ("trap with an action built at run time", True, "shell", SELF_TEST_SH + 'trap "$x" EXIT\n'),
+    ("awk given a program built at run time", True, "shell", SELF_TEST_SH + 'awk "{print $x}" f\n'),
+    ("sed given a script built at run time", True, "shell", SELF_TEST_SH + 'sed "s/a/$x/e" f\n'),
+    ("a shell from find", True, "shell", SELF_TEST_SH + 'find . -exec sh -c "$x" \\;\n'),
+    ("eval", True, "shell", SELF_TEST_SH + 'eval "$x"\n'),
+    ("bash -c with a built string", True, "shell", SELF_TEST_SH + 'bash -c "echo $x"\n'),
+    ("sh -c with a variable", True, "shell", SELF_TEST_SH + 'sh -ec "$cmd"\n'),
+    ("a shell held in a variable", True, "shell", SELF_TEST_SH + '"$SHELL" -c "$x"\n'),
+    ("a shell after env", True, "shell", SELF_TEST_SH + 'env -i bash -c "$x"\n'),
+    ("a shell reading its input", True, "shell", SELF_TEST_SH + 'echo "$x" | sh\n'),
+    ("a shell reading a here-string", True, "shell", SELF_TEST_SH + 'bash <<<"$x"\n'),
+    ("xargs into a fixed shell script", True, "shell", SELF_TEST_SH + "echo \"$x\" | xargs -I{} sh -c 'echo {}'\n"),
+    ("source", True, "shell", SELF_TEST_SH + 'source "$x"\n'),
+    ("the window manager told to exec", True, "shell", SELF_TEST_SH + 'swaymsg exec "$x"\n'),
+    ("the window manager given a value", True, "shell", SELF_TEST_SH + 'swaymsg "workspace $x"\n'),
+    ("i3-msg", True, "shell", SELF_TEST_SH + "i3-msg exec $x\n"),
+    ("eval hidden after a quoted #", True, "shell", SELF_TEST_SH + 'echo "a #"; eval "$x"\n'),
+    ("eval in a command substitution in a string", True, "shell", SELF_TEST_SH + 'y="$(eval "$x")"\n'),
+    ("the window manager in a backquote", True, "shell", SELF_TEST_SH + "y=`swaymsg exec $x`\n"),
+    ("the window manager given a substitution", True, "shell", SELF_TEST_SH + 'swaymsg exec "$(cat f)"\n'),
+    ("an input program", True, "shell", SELF_TEST_SH + "fuzzel --dmenu </dev/null\n"),
+    ("not a script the check can read", True, "shell", "#!/usr/bin/perl\nexec $x;\n"),
 ]
 
 
-def cmd_device_fields(root):
-    for case, body, must_fail in DEVICE_SELF_TESTS:
+def shell_self_test(kind, text):
+    if kind in ("yuck", "yuck-exc"):
+        exc = SELF_TEST_EXCEPTIONS if kind == "yuck-exc" else ()
+        reasons, _, _ = yuck_shell_reasons(SELF_TEST_HEAD + text, SELF_TEST_SCRIPTS, exc)
+        return reasons
+    return launcher_script_problems(text, {"dash"})
+
+
+def cmd_shell_commands(root, strict):
+    for p in declaration_problems():
+        err(p)
+    for case, must_fail, kind, text in SHELL_SELF_TESTS:
         try:
-            got, _, _ = device_field_errors(DEVICE_SELF_TEST_HEAD + body)
-        except (YuckError, ExprError) as e:
-            got = [str(e)]
+            got = shell_self_test(kind, text)
+        except (YuckError, ExprError, RecursionError) as e:
+            got = [f"{type(e).__name__}: {e}"]
         if bool(got) != must_fail:
-            err(f"self-test '{case}': the check {'missed it' if must_fail else 'refused it'} ({'; '.join(got)})")
+            err(f"self-test {kind} '{case}': the check {'missed it' if must_fail else 'refused it'} "
+                f"({'; '.join(got)})")
     if errors:
         finish("")
-    src = read(root, EWW + "/eww.yuck")
+    scripts_dir = os.path.join(root, SCRIPTS_DIR)
+    scripts = {f for f in os.listdir(scripts_dir) if os.path.isfile(os.path.join(scripts_dir, f))} \
+        if os.path.isdir(scripts_dir) else set()
     try:
-        errs, commands, reading = device_field_errors(src)
-    except (YuckError, ExprError) as e:
-        errs, commands, reading = [f"eww.yuck: {e}"], 0, 0
-    for e in errs:
-        err(e)
-    finish(f"{len(DEVICE_SELF_TESTS)} self-test cases judged right; none of the {commands} :on... commands of eww.yuck "
-           f"takes more from an audio device than its id or default flag ({reading} read a device source)")
+        reasons, notices, count = yuck_shell_reasons(read(root, EWW + "/eww.yuck"), scripts, EXCEPTIONS,
+                                                     [tuple(p) for p in PENDING_T3], strict, real=True)
+    except (YuckError, ExprError, RecursionError) as e:
+        reasons, notices, count = [f"eww.yuck: {e}"], [], 0
+    for r in reasons:
+        err(r)
+    siblings = {s for s in LAUNCHER_SCRIPTS if s in scripts}
+    for s in LAUNCHER_SCRIPTS:
+        if s not in scripts:
+            err(f"scripts/{s}: [R-31] a script of the launcher is missing")
+            continue
+        for p in launcher_script_problems(read(root, f"{SCRIPTS_DIR}/{s}"), siblings):
+            err(f"scripts/{s}: {p}")
+    for n in notices:
+        print(f"  PENDING (plan 0009 T-3, refused with --strict): {n}")
+    finish(f"{len(SHELL_SELF_TESTS)} self-test cases judged right; none of the {count} commands of eww.yuck holds a "
+           f"placeholder or reads more than the declared fields ({len(EXCEPTIONS)} commands of finding 0008 excepted"
+           f"{f', {len(notices)} pending reasons for plan 0009 T-3' if notices else ''}), and the launcher's scripts "
+           f"({', '.join(LAUNCHER_SCRIPTS)}) hand no value built at run time to a shell or to the window manager and "
+           "start no input program")
 
 
 # ── 17. the widget program is built by the image from a pinned source, never installed from a package repository ──
@@ -1632,6 +2891,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=".")
     ap.add_argument("--base", default="main")
+    ap.add_argument("--strict", action="store_true", help="the acceptance mode (shell-commands: nothing is pending)")
     ap.add_argument("check")
     ap.add_argument("args", nargs="*")
     a = ap.parse_args()
@@ -1656,8 +2916,8 @@ def main():
         cmd_commands(root, a.base)
     elif a.check == "variables":
         cmd_variables(root)
-    elif a.check == "device-fields":
-        cmd_device_fields(root)
+    elif a.check == "shell-commands":
+        cmd_shell_commands(root, a.strict)
     elif a.check == "eww-build":
         cmd_eww_build(root)
     elif a.check == "png-size":
