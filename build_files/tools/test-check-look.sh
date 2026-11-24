@@ -40,7 +40,7 @@ for _ in range(max(nth, 1)):
     at = s.index(old, at + 1)
 open(p, "w").write(s[:at] + new + s[at + len(old):])' "$@" || no "the edit above could not be made"
 }
-# the first launcher's search field (eww.yuck line 497), once converted
+# the first launcher's search field (eww.yuck line 500), once converted
 SEARCH='~/.config/eww/scripts/apps search \"$1\""'
 
 # the check as it is; since plan 0009 T-3 its pending list is empty, so "converted" (the name the cases below use for the
@@ -109,7 +109,7 @@ for form in "'{}'" '{}' '\"{}\"' '{0}' "'{0}'"; do
     fresh_converted
     edit "$(Y)" "$SEARCH" "~/.config/eww/scripts/apps search $form\"" 1
     check converted
-    refused "the launcher's search field given the placeholder $form" 'eww\.yuck:497: :onchange of \(input\) in widget launcher: \[R-28\]'
+    refused "the launcher's search field given the placeholder $form" 'eww\.yuck:500: :onchange of \(input\) in widget launcher: \[R-28\]'
 done
 fresh_converted
 edit "$(Y)" 'brightnessctl -q set \"$1%\""))
@@ -366,11 +366,11 @@ case_ value-text
 fresh_converted
 edit "$(Y)" "$SEARCH" '~/.config/eww/scripts/apps search \"$1\"; eval \"$1\""' 1
 check converted
-refused "the search field's command with a second command" 'eww\.yuck:497: :onchange of \(input\).*\[value-text\]'
+refused "the search field's command with a second command" 'eww\.yuck:500: :onchange of \(input\).*\[value-text\]'
 fresh_converted
 edit "$(Y)" "$SEARCH" 'xdg-open \"$1\""' 1
 check converted
-refused "the search field's text given to a program that is not a script" 'eww\.yuck:497: :onchange of \(input\).*\[value-text\]'
+refused "the search field's text given to a program that is not a script" 'eww\.yuck:500: :onchange of \(input\).*\[value-text\]'
 
 case_ positional
 fresh_converted

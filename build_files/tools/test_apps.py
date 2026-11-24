@@ -62,7 +62,8 @@ def enter_command(text):
         widgets = f.read()
     accepts = re.findall(r':onaccept "([^"\\]*(?:\\.[^"\\]*)*)"', widgets)
     assert accepts and len(set(accepts)) == 1, accepts
-    assert accepts[0] == APPS_CMD + ' run \\"$1\\"', accepts[0]
+    # detached with setsid -f (eww 0.6 cuts an input's Enter command at 200 ms): the script receives the same arguments
+    assert accepts[0] == "setsid -f " + APPS_CMD + ' run \\"$1\\"', accepts[0]
     return ["run", text]
 TOKEN_RE = re.compile(r"[A-Za-z0-9%._][A-Za-z0-9%._-]{0,1023}", re.ASCII)
 NOT_FOUND = "application not found"

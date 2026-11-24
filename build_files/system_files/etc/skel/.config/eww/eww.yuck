@@ -498,7 +498,10 @@
     (box :space-evenly false :spacing 10
       (input :class "search" :hexpand true :timeout "5s"
              :onchange "~/.config/eww/scripts/apps search \"$1\""
-             :onaccept "~/.config/eww/scripts/apps run \"$1\"")
+             :onaccept "setsid -f ~/.config/eww/scripts/apps run \"$1\"")
+      ;; Enter's command is detached with setsid -f: eww 0.6 gives an input's :onaccept the 200 ms default whatever
+      ;; :timeout says (the attribute is consumed by :onchange) and kills the command then, which cut `apps run` before it
+      ;; started the application or told the person (the same in launcher-long below)
       (button :timeout "10s" :class "pop-btn" :onclick "~/.config/eww/scripts/dash close" "close"))
     ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds): its place is kept, so it never
     ;; pushes what is under it
@@ -530,7 +533,7 @@
     (box :space-evenly false :spacing 10
       (input :class "search" :hexpand true :timeout "5s"
              :onchange "~/.config/eww/scripts/apps search \"$1\""
-             :onaccept "~/.config/eww/scripts/apps run \"$1\"")
+             :onaccept "setsid -f ~/.config/eww/scripts/apps run \"$1\"")
       (button :timeout "10s" :class "pop-btn" :onclick "~/.config/eww/scripts/dash close" "close"))
     ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds)
     (label :class "lmsg" :halign "start" :visible {lmsg != ""} :text lmsg)

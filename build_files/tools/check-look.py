@@ -908,7 +908,8 @@ COMMAND_CHANGES = {
     "~/.config/eww/scripts/audio set ${kind} {}": '~/.config/eww/scripts/audio set ${kind} \\"$1\\"',
     "brightnessctl -q set {}%": 'brightnessctl -q set \\"$1%\\"',
     "~/.config/eww/scripts/apps search '{}'": '~/.config/eww/scripts/apps search \\"$1\\"',
-    "~/.config/eww/scripts/apps run '{}'": '~/.config/eww/scripts/apps run \\"$1\\"',
+    # plan 0009 T-6: Enter's command detached, see TEXT_COMMAND
+    "~/.config/eww/scripts/apps run '{}'": 'setsid -f ~/.config/eww/scripts/apps run \\"$1\\"',
     "echo '{0} {1}' > $XDG_RUNTIME_DIR/ink-ptr": 'echo \\"$1 $2\\" > $XDG_RUNTIME_DIR/ink-ptr',
 }
 
@@ -1250,7 +1251,9 @@ PENDING_TAGS = ("[R-28]", "[value-text]")
 TEXT_ATTRS = {("input", ":onchange"), ("input", ":onaccept"), ("combo-box-text", ":onchange"),
               ("eventbox", ":ondropped")}
 PLAIN_WORD = "(?:[A-Za-z0-9_./:%+=,@-]|\x01)+"
-TEXT_COMMAND = re.compile(r"[ \t]*~/\.config/eww/scripts/([A-Za-z0-9_][A-Za-z0-9_.-]*)((?:[ \t]+(?:" + PLAIN_WORD +
+# `setsid -f` may come first (and nothing else): it runs the script in a session of its own, with its arguments as
+# given, so that eww's command timeout does not cut it (an input's :onaccept gets eww 0.6's 200 ms whatever :timeout says)
+TEXT_COMMAND = re.compile(r"[ \t]*(?:setsid[ \t]+-f[ \t]+)?~/\.config/eww/scripts/([A-Za-z0-9_][A-Za-z0-9_.-]*)((?:[ \t]+(?:" + PLAIN_WORD +
                           r'|"\$[1-9]"))*)[ \t]*')
 POSITIONAL = re.compile(r"\$(?:[0-9@*]|\{[#!]?[0-9@*])")
 # expression functions whose result is made of their arguments (so the arguments are followed); any other is refused
@@ -2623,6 +2626,12 @@ SHELL_SELF_TESTS = [
     # [value-text] and [positional]
     ("the search text as $1 to a script", False, "yuck", yuck_launcher(r'~/.config/eww/scripts/apps search \"$1\"')),
     ("the search text to a program that is not a script", True, "yuck", yuck_launcher(r'xdg-open \"$1\"')),
+    ("Enter's text to a script detached with setsid -f", False, "yuck",
+     yuck_launcher(r'setsid -f ~/.config/eww/scripts/apps run \"$1\"')),
+    ("setsid -f before a program that is not a script", True, "yuck", yuck_launcher(r'setsid -f sh -c \"$1\"')),
+    ("setsid without -f", True, "yuck", yuck_launcher(r'setsid ~/.config/eww/scripts/apps run \"$1\"')),
+    ("setsid with another option", True, "yuck", yuck_launcher(r'setsid -w ~/.config/eww/scripts/apps run \"$1\"')),
+    ("another wrapper before the script", True, "yuck", yuck_launcher(r'nohup ~/.config/eww/scripts/apps run \"$1\"')),
     ("the search text to eval", True, "yuck", yuck_launcher(r'eval \"$1\"')),
     ("the search text to a shell", True, "yuck", yuck_launcher(r'sh -c \"$1\"')),
     ("the search text after a separator", True, "yuck",
