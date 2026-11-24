@@ -31,7 +31,9 @@
 # watcher would otherwise start a second daemon beside this script's, and ewwguard would then run panic, which closes the
 # launcher and resets the window manager's mode in the middle of an item (the script notes a daemon that changed):
 #   devbox/desktop/headless.sh up <checkout>
-#   headless.sh sh bash -c 'pkill -x screens; pkill -x expose; pkill -x winpill; pkill -x ewwguard; eww kill'
+#   headless.sh sh bash -c 'for p in screens expose winpill ewwguard popopen panic wslayout; do pkill -x $p; done
+#                            pkill -x eww-wayland'   # the daemon and any eww client a stopped watcher left, which
+#                                                    # would start a daemon again; check that none comes back
 #   headless.sh sh bash <checkout>/build_files/tools/try-launcher.sh
 # Everything it adds is removed when it ends: its test entries (each named qxtry-*), the eww daemon it started, the two
 # list files it replaced (put back as they were); its recorder, marker files and notes live in a throwaway directory.
