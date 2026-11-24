@@ -23,10 +23,16 @@
 # Where it may run: only in a session in which no eww daemon runs (it refuses to start otherwise, so that it never adds
 # a daemon beside a desktop's own) and whose HOME is not the account's home (the passwd entry's), because it starts the
 # widget program from $HOME/.config/eww and adds its test entries to $HOME/.local/share/applications, where the
-# launcher's search field (Return runs its own `apps run "$1"`) and the desktop-entry launcher look for them. The eww
-# daemon it starts gets the checkout's etc/xdg first in XDG_CONFIG_DIRS, so that the terminal chooser reads the list the
-# image installs in /etc/xdg (the checkout is the one this script is in). The headless session of the development environment is such a session:
-#   devbox/desktop/headless.sh up <checkout>; headless.sh sh eww kill; headless.sh sh bash <checkout>/build_files/tools/try-launcher.sh
+# launcher's search field (Return runs its own `setsid -f apps run "$1"`) and the desktop-entry launcher look for them.
+# The eww daemon it starts gets the checkout's etc/xdg first in XDG_CONFIG_DIRS, so that the terminal chooser reads the
+# list the image installs in /etc/xdg (the checkout is the one this script is in). The headless session of the
+# development environment is such a session, once the session's own watchers that repair a missing bar with
+# `eww open` (screens, expose, winpill, ewwguard) and its eww are stopped: a
+# watcher would otherwise start a second daemon beside this script's, and ewwguard would then run panic, which closes the
+# launcher and resets the window manager's mode in the middle of an item (the script notes a daemon that changed):
+#   devbox/desktop/headless.sh up <checkout>
+#   headless.sh sh bash -c 'pkill -x screens; pkill -x expose; pkill -x winpill; pkill -x ewwguard; eww kill'
+#   headless.sh sh bash <checkout>/build_files/tools/try-launcher.sh
 # Everything it adds is removed when it ends: its test entries (each named qxtry-*), the eww daemon it started, the two
 # list files it replaced (put back as they were); its recorder, marker files and notes live in a throwaway directory.
 # Needs eww (a build that passes values as "$1"), swaymsg, wtype, wl-copy, ss, python3, the desktop-entry launcher
