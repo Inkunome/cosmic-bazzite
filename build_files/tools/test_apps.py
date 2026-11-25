@@ -114,8 +114,30 @@ if args[:1] == ["update"]:
         json.dump(st, f)
     os.replace(STATE + ".tmp", STATE)
 elif args[:1] == ["get"] and len(args) == 2:
+    if args[1] in st.get("get_fail", []):
+        sys.exit(1)
     sys.stdout.buffer.write(os.fsencode(st["vars"].get(args[1], "")) + b"\n")
+    sys.stdout.flush()
+    # a test can push something right after one read of a variable (STATE.onget: {"var": ..., "set": {...}}), as a
+    # search or a refresh that runs between two reads of another command would
+    hook = STATE + ".onget"
+    try:
+        with open(hook) as f:
+            h = json.load(f)
+    except OSError:
+        h = None
+    if h and h["var"] == args[1]:
+        os.unlink(hook)
+        st["vars"].update(h["set"])
+        with open(STATE + ".tmp", "w") as f:
+            json.dump(st, f)
+        os.replace(STATE + ".tmp", STATE)
 elif args[:1] == ["active-windows"]:
+    if st.get("active_fail") == "exit":
+        sys.exit(1)
+    if st.get("active_fail") == "hang":
+        import time
+        time.sleep(30)
     sys.stdout.write(st["active"])
 '''
 
@@ -223,9 +245,29 @@ class Env:
             with open(os.path.join(self.exits, name), "w") as f:
                 f.write(str(exit_code))
 
-    def set_state(self, variables, launcher_open):
+    def set_state(self, variables, launcher_open, **flags):
+        """The stand-in eww's variables (a new generation `qgen` unless one is given, as every push of the launcher
+        carries one), whether the launcher is listed, and its failures: active_fail="exit"|"hang", get_fail=[vars]."""
+        variables = dict(variables)
+        variables.setdefault("qgen", "test-" + os.urandom(4).hex())
         with open(self.state, "w") as f:
-            json.dump({"vars": variables, "active": "launcher: launcher-wide\n" if launcher_open else ""}, f)
+            json.dump(dict({"vars": variables, "active": "launcher: launcher-wide\n" if launcher_open else ""},
+                           **flags), f)
+
+    def set_flags(self, launcher_open=None, **flags):
+        """Change whether the launcher is listed and the stand-in's failures, keeping its variables."""
+        with open(self.state) as f:
+            st = json.load(f)
+        if launcher_open is not None:
+            st["active"] = "launcher: launcher-wide\n" if launcher_open else ""
+        st.update(flags)
+        with open(self.state, "w") as f:
+            json.dump(st, f)
+
+    def on_get(self, var, **values):
+        """Right after the next read of `var`, the stand-in eww sets these variables (a push between two reads)."""
+        with open(self.state + ".onget", "w") as f:
+            json.dump({"var": var, "set": values}, f)
 
     def var(self, name):
         with open(self.state) as f:
@@ -283,6 +325,12 @@ class Env:
 
     def args(self, prog):
         return [c["args"] for c in self.calls(prog)]
+
+    def said(self):
+        """The messages pushed to the confirmation line since the log was cleared (the clearing of an earlier message,
+        by a process of its own, left aside)."""
+        return [a[1][len("lmsg="):] for a in self.args("eww")
+                if a[:1] == ["update"] and len(a) == 2 and a[1].startswith("lmsg=") and a[1] != "lmsg="]
 
     def wait_started(self, count=1, prog="zrec", timeout=8.0):
         end = time.time() + timeout
@@ -365,9 +413,8 @@ class Launch(Base):
                 self.assertIn(ident.encode(), e.read(e.pins).split(b"\n"))
                 msg = f"pinned {name} to the launcher"
                 self.assertEqual(e.var("lmsg"), msg)
-                fixed = 'sleep 2.5; [ "$(eww get lmsg)" = "$1" ] && eww update lmsg=""'
-                # the clearing shell is started detached: wait for its record
-                self.assertEqual([c["args"] for c in e.wait_started(prog="sh")], [["-c", fixed, "sh", msg]])
+                # the message is cleared by the script itself, never by a shell (R-31)
+                self.assertEqual(e.calls("sh"), [])
                 self.assertEqual(e.run("toggle-pin", q).returncode, 0)
                 self.assertNotIn(ident.encode(), e.read(e.pins).split(b"\n"))
                 self.assertEqual(e.run("dock-toggle", q).returncode, 0)
@@ -499,11 +546,11 @@ class Token(Base):
                     self.assertEqual(e.read(e.pins), pins)
                     self.assertEqual(e.read(e.dock), dock)
                     if open_:
-                        self.assertEqual(e.var("lmsg"), NOT_FOUND)
+                        self.assertEqual(e.said(), [NOT_FOUND])
                         self.assertEqual(e.calls("notify-send"), [])
                     else:
                         self.assertEqual(e.args("notify-send"), [["--app-name=Launcher", "--", NOT_FOUND]])
-                        self.assertIsNone(e.var("lmsg"))
+                        self.assertEqual(e.said(), [])
 
     def test_resolution_is_exact(self):
         """R-9: a token resolves to exactly one entry, compared exactly, letter case included; one that resolves to
@@ -566,10 +613,15 @@ class Token(Base):
                 e.clear_log()
                 e.enter("zqxlist")
                 self.assertEqual(e.calls("gtk-launch"), [])
+        # an element that is not drawn as selected (its place is not the selection) is not started
+        e.set_state({"query": "zqxlist", "results": json.dumps([shown[1]]), "sel": "0"}, launcher_open=True)
+        e.clear_log()
+        e.enter("zqxlist")
+        self.assertEqual(e.calls("gtk-launch"), [])
         # a shown element whose token was tampered with is refused
         for bad in ("zqx a'$(touch M)", 5, None, "-zqxtwo"):
             with self.subTest(bad=bad):
-                el = dict(shown[1], q=bad)
+                el = dict(shown[1], q=bad, idx=0)
                 e.set_state({"query": "zqxlist", "results": json.dumps([el]), "sel": "0"}, launcher_open=True)
                 e.clear_log()
                 e.enter("zqxlist")
@@ -620,30 +672,67 @@ class Search(Base):
         self.assertEqual([r["name"] for r in e.json_var("results")], ["Zqxlong"])
         e.nothing_started(self)
 
-    def test_run_starts_best_match_or_nothing(self):
-        """R-6: Enter in the field starts the best match for the text as typed, or nothing."""
+    def test_enter_starts_the_selected_entry_of_the_list_for_the_text(self):
+        """R-6: Enter starts the entry drawn as selected in the list shown for the field's text as typed, and nothing
+        when no entry is shown."""
         e = self.e
         e.app("zqxbest", "Zqxbest")
         e.app("zqxother", "Other zqxbest")
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxbest")
+        self.assertEqual([r["name"] for r in e.json_var("results")], ["Zqxbest", "Other zqxbest"])
         e.clear_log()
-        e.run("run", "zqxbest")
+        e.enter("zqxbest")
         self.started_args("zqxbest")
+        e.run("search", "zqxbest")
+        e.run("nav", "next")
         e.clear_log()
-        e.run("run", "other zqx")
+        e.enter("zqxbest")
         self.started_args("zqxother")
-        for text in ("zqxnomatch", "zqx'best", "", "   ", "$(touch M)"):
+        e.run("search", "other zqx")
+        e.clear_log()
+        e.enter("other zqx")
+        self.started_args("zqxother")
+        for text in ("zqxnomatch", "zqx'best", "   ", "$(touch M)"):
             with self.subTest(text=text):
+                e.run("search", text)
+                self.assertEqual(e.json_var("results"), [])
                 e.clear_log()
-                self.assertEqual(e.run("run", text).returncode, 0)
+                self.assertEqual(e.enter(text).returncode, 0)
                 self.assertEqual(e.calls("gtk-launch"), [])
                 self.assertEqual(e.calls("notify-send"), [])
         e.nothing_started(self)
 
+    def test_enter_starts_nothing_when_the_launcher_is_closed_or_cannot_be_read(self):
+        """R-6: when the launcher is not open, or its state cannot be read (eww fails or does not answer), Enter starts
+        nothing; a failed read of the open windows is never taken for a closed launcher."""
+        e = self.e
+        e.app("zqxbest", "Zqxbest")
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxbest")
+        for flags in ({"launcher_open": False}, {"active_fail": "exit"}, {"get_fail": ["qgen"]},
+                      {"get_fail": ["query"]}, {"get_fail": ["results"]}, {"get_fail": ["sel"]},
+                      {"active_fail": "hang"}):
+            with self.subTest(flags=flags):
+                e.run("search", "zqxbest")
+                e.set_flags(**flags)
+                e.clear_log()
+                self.assertEqual(e.enter("zqxbest").returncode, 0)
+                self.assertEqual(e.calls("gtk-launch"), [])
+                self.assertEqual(e.calls("notify-send"), [])
+                e.set_flags(launcher_open=True, active_fail=None, get_fail=[])
+        # with no runtime folder the starts cannot be ordered: nothing starts either
+        e.run("search", "zqxbest")
+        del e.env["XDG_RUNTIME_DIR"]
+        e.clear_log()
+        e.enter("zqxbest")
+        self.assertEqual(e.calls("gtk-launch"), [])
+        e.nothing_started(self)
 
-    def test_enter_never_uses_an_earlier_search(self):
-        """R-6: when the search for an earlier text finishes after the search for the text now in the field, one Enter
-        starts the best match for the field's text, or nothing when nothing matches; never an entry of the earlier
-        list."""
+    def test_enter_on_another_texts_list_starts_nothing(self):
+        """R-6: when the search for an earlier text finishes after the search for the text now in the field, or has
+        not pushed yet, the list shown is not the list for the field's text: Enter starts nothing and changes nothing
+        shown; never an entry of the earlier list."""
         e = self.e
         e.app("zqxrace", "Zqxrace App")
         e.app("zqxracer", "Zqxracer Two")
@@ -667,30 +756,18 @@ class Search(Base):
         # what the launcher shows now belongs to the earlier text
         self.assertEqual(e.var("query"), "zqxrac")
         self.assertEqual([r["name"] for r in e.json_var("results")], ["Zqxrace App", "Zqxracer Two"])
-        e.clear_log()
-        e.enter("zqxracez")
-        self.assertEqual(e.calls("gtk-launch"), [])
-        self.assertEqual(e.calls("gtk4-launch"), [])
-        # the launcher now shows what the field's text finds
-        self.assertEqual(e.var("query"), "zqxracez")
-        self.assertEqual(e.json_var("results"), [])
-        # the earlier text's list is still shown and the field holds a text whose best match is another entry: that
-        # best match starts at once, whatever place of the earlier list was selected, and its list is shown
-        stale = json.dumps(shown_like(e, "zqxrac"))
-        for sel in ("0", "1"):
-            with self.subTest(sel=sel):
-                e.set_state({"query": "zqxrac", "results": stale, "sel": sel}, launcher_open=True)
-                e.clear_log()
-                e.enter("zqxracer")
-                self.started_args("zqxracer")
-                self.assertEqual(e.var("query"), "zqxracer")
-                self.assertEqual([r["name"] for r in e.json_var("results")], ["Zqxracer Two"])
-        # the earlier text "zqxrac" shows Zqxrace App first; the field holds "zqxrace", whose best match is the same
-        e.set_state({"query": "zqxrac", "results": stale, "sel": "1"}, launcher_open=True)
-        e.clear_log()
-        e.enter("zqxrace")
-        self.started_args("zqxrace")
-        # an empty field shows the pinned list: Enter starts the pinned entry selected
+        for field in ("zqxracez", "zqxracer", "zqxrace", ""):
+            for sel in ("0", "1"):
+                with self.subTest(field=field, sel=sel):
+                    stale = json.dumps(shown_like(e, "zqxrac"))
+                    e.set_state({"query": "zqxrac", "results": stale, "sel": sel, "qgen": "stale"}, launcher_open=True)
+                    e.clear_log()
+                    e.enter(field)
+                    self.assertEqual(e.calls("gtk-launch"), [])
+                    self.assertEqual(e.calls("gtk4-launch"), [])
+                    self.assertEqual([c["args"][:1] for c in e.calls("eww") if c["args"][:1] == ["update"]], [])
+                    self.assertEqual(e.var("query"), "zqxrac")
+        # an empty field shows the pinned list, which is the list for the empty text: Enter starts its selected entry
         e.write(e.pins, b"zqxracer\nzqxrace\n")
         e.run("pinned")
         e.set_state({"query": "", "results": "[]", "sel": "1", "pinned": e.var("pinned")}, launcher_open=True)
@@ -699,11 +776,9 @@ class Search(Base):
         self.started_args("zqxrace")
         e.nothing_started(self)
 
-
-    def test_enter_before_the_last_search_pushed_anything(self):
+    def test_enter_before_the_search_for_the_text_pushed_starts_nothing(self):
         """R-6: Enter pressed before the search for the field's text has pushed anything (the launcher still shows
-        what it showed when it opened, or an earlier text's list) starts the best match for the field's text on that
-        one press."""
+        what it showed when it opened) starts nothing; once that search has pushed, Enter starts its selected entry."""
         e = self.e
         e.app("zqxquick", "Zqxquick App")
         e.app("zqxother", "Zqxother")
@@ -713,26 +788,12 @@ class Search(Base):
         e.set_state({"query": "", "results": "[]", "sel": "0", "pinned": e.var("pinned")}, launcher_open=True)
         e.clear_log()
         e.enter("zqxquick")
-        self.started_args("zqxquick")
-        self.assertEqual(e.var("query"), "zqxquick")
-        # an earlier, shorter text's list shown, with another entry first
-        e.run("search", "zqx")
-        self.assertEqual([r["name"] for r in e.json_var("results")][:1], ["Zqxother"])
-        e.clear_log()
-        e.enter("zqxq")
-        self.started_args("zqxquick")
-        # a text that matches nothing: nothing starts, whatever was shown
-        e.run("search", "zqx")
-        e.clear_log()
-        e.enter("zqxnothing")
-        self.assertEqual(e.calls("gtk-launch"), [])
-        self.assertEqual(e.json_var("results"), [])
-        # an empty field while an earlier text's results are shown: nothing starts, the pinned apps are shown again
-        e.run("search", "zqx")
-        e.clear_log()
-        e.enter("")
         self.assertEqual(e.calls("gtk-launch"), [])
         self.assertEqual(e.var("query"), "")
+        e.run("search", "zqxquick")
+        e.clear_log()
+        e.enter("zqxquick")
+        self.started_args("zqxquick")
         e.nothing_started(self)
 
     def test_enter_starts_the_entry_the_selection_was_moved_to(self):
@@ -751,11 +812,85 @@ class Search(Base):
         e.clear_log()
         e.enter("zqxsel")
         self.started_args("zqxsel2")
-        # and with nothing moved, the best match
+        # and with nothing moved, the first entry
         e.run("search", "zqxsel")
         e.clear_log()
         e.enter("zqxsel")
         self.started_args("zqxsel1")
+        e.nothing_started(self)
+
+    def test_two_presses_start_the_selected_entry_once(self):
+        """R-6: two presses close together (or a press after a start, while the launcher still shows the same list)
+        start the selected entry at most once; a new push makes the next press count again."""
+        e = self.e
+        e.app("zqxtwice1", "Zqxtwice one")
+        e.app("zqxtwice2", "Zqxtwice two")
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxtwice")
+        e.run("nav", "next")
+        e.clear_log()
+        argv = [e.script] + enter_command("zqxtwice")
+        procs = [subprocess.Popen(argv, env=e.env, cwd=e.cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL) for _ in range(3)]
+        for p in procs:
+            p.wait(timeout=60)
+        self.assertEqual(e.args("gtk-launch"), [["--", "zqxtwice2"]])
+        e.clear_log()
+        e.enter("zqxtwice")
+        self.assertEqual(e.calls("gtk-launch"), [])
+        e.run("search", "zqxtwice")
+        e.clear_log()
+        e.enter("zqxtwice")
+        self.started_args("zqxtwice1")
+        e.nothing_started(self)
+
+    def test_a_push_between_two_reads_of_a_start(self):
+        """R-6 (finding L-5 of the re-check T-7): a search, or a refresh, that pushes between the reads of one Enter
+        makes that Enter start nothing of the earlier list."""
+        e = self.e
+        e.app("zqxfiles", "Zqxfiles")
+        e.app("zqxfire2", "Zqxfire2")
+        e.app("zqxfirefox", "Zqxfirefox")
+        newer = json.dumps(shown_like(e, "zqxfir"))
+        for var in ("qgen", "query", "results", "sel"):
+            for push in ({"query": "zqxfir", "results": newer, "sel": "0", "qgen": "newer"},
+                         {"results": newer, "qgen": "newer"}):
+                with self.subTest(after=var, push=sorted(push)):
+                    e.set_state({}, launcher_open=True)
+                    e.run("search", "zqxfi")
+                    self.assertEqual([r["name"] for r in e.json_var("results")],
+                                     ["Zqxfiles", "Zqxfire2", "Zqxfirefox"])
+                    e.on_get(var, **push)
+                    e.clear_log()
+                    e.enter("zqxfi")
+                    self.assertFalse(os.path.exists(e.state + ".onget"), "the push did not happen")
+                    self.assertEqual(e.calls("gtk-launch"), [])
+        e.nothing_started(self)
+
+    def test_a_refresh_pushes_the_results_with_their_own_text(self):
+        """R-6 (finding L-1 of the re-check T-7): a refresh of the lists (after a pin) pushes the results in the same
+        update as their search text and a new generation, and pushes nothing when a search pushed meanwhile."""
+        e = self.e
+        e.app("zqxfiles", "Zqxfiles")
+        e.app("zqxfire2", "Zqxfire2")
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxfi")
+        gen = e.var("qgen")
+        q = e.json_var("results")[1]["q"]
+        e.clear_log()
+        e.run("toggle-pin", q)
+        updates = [c["args"][1:] for c in e.calls("eww") if c["args"][:1] == ["update"]]
+        lists = [u for u in updates if any(a.startswith(("results=", "pinned=")) for a in u)]
+        self.assertEqual(len(lists), 1, lists)
+        self.assertEqual(sorted(a.split("=", 1)[0] for a in lists[0]), ["pinned", "qgen", "query", "results"])
+        self.assertIn("query=zqxfi", lists[0])
+        self.assertNotEqual(e.var("qgen"), gen)
+        # a search for "zqxfir" pushes right after the refresh read the search text: the refresh pushes nothing
+        later = json.dumps(shown_like(e, "zqxfir"))
+        e.on_get("query", query="zqxfir", results=later, sel="0", qgen="later")
+        e.run("toggle-pin", q)
+        self.assertFalse(os.path.exists(e.state + ".onget"), "the push did not happen")
+        self.assertEqual((e.var("query"), e.var("results"), e.var("qgen")), ("zqxfir", later, "later"))
         e.nothing_started(self)
 
 
@@ -768,6 +903,23 @@ def shown_like(env, text):
     with open(env.state, "w") as f:
         f.write(saved)
     return res
+
+
+def label_drawn(text):
+    """What an eww label draws for :text `text`, for the texts the launcher pushes: the label reads backslash sequences
+    (the unescape crate: \\\\ is one backslash; a sequence it does not know draws nothing). None for a text it would
+    refuse."""
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == "\\":
+            if text[i + 1:i + 2] != "\\":
+                return None
+            out.append("\\")
+            i += 2
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
 
 
 class Entries(Base):
@@ -963,8 +1115,34 @@ class Resolve(Base):
     def refused(self):
         self.assertEqual(self.e.calls("gtk-launch"), [])
         self.assertEqual(self.e.calls("gtk4-launch"), [])
-        self.assertEqual(self.e.var("lmsg"), NOT_FOUND)
+        self.assertEqual(self.e.said(), [NOT_FOUND])
         self.assertEqual(self.labels(), [])
+
+    def test_special_file_on_the_way_refused_before_the_lookup(self):
+        """R-10 (finding L-2 of the re-check T-7): a named pipe, or a link to one, where GLib could look for the entry
+        shown makes the start refused at once, before GLib opens it (opening a named pipe blocks until a writer
+        comes); nothing is left waiting and nothing starts."""
+        e = self.e
+        # the entry shown comes from the Flatpak folder, which GLib reads after ~/.local/share/applications, where a
+        # named pipe of the same name waits (the index passes over it: it is not a regular file)
+        self.write_entry(os.path.join(self.flat, "applications", "zqxfifofirst.desktop"), "Zqxfifo first", "fifo-first")
+        os.mkfifo(os.path.join(e.apps_dir, "zqxfifofirst.desktop"))
+        self.write_entry(os.path.join(e.apps_dir, "zqx-fifo.desktop"), "Zqxfifo sub", "fifo-sub")
+        os.mkdir(os.path.join(e.apps_dir, "zqx"))
+        os.mkfifo(os.path.join(e.apps_dir, "zqx", "fifo.desktop"))
+        self.write_entry(os.path.join(e.apps_dir, "zqxfifolater.desktop"), "Zqxfifo later", "fifo-later")
+        os.mkfifo(os.path.join(self.flat, "applications", "zqxfifolater.desktop"))
+        self.write_entry(os.path.join(e.apps_dir, "zqxfifolink.desktop"), "Zqxfifo link", "fifo-link")
+        os.mkfifo(os.path.join(e.root, "pipe"))
+        os.mkdir(os.path.join(e.apps_dir, "zqxfifolink.desktop.d"))
+        os.symlink(os.path.join(e.root, "pipe"), os.path.join(self.flat, "applications", "zqxfifolink.desktop"))
+        for text in ("zqxfifo first", "zqxfifo sub", "zqxfifo later", "zqxfifo link"):
+            with self.subTest(text=text):
+                t0 = time.time()
+                r = self.click(text)
+                self.assertLess(time.time() - t0, 15)
+                self.assertNotEqual(r.returncode, 0)
+                self.refused()
 
     def test_subfolder_twin_not_started(self):
         """A file in a subfolder whose path, joined with `-`, is the identifier of the entry shown."""
@@ -1116,6 +1294,43 @@ class Index(Base):
         self.assertEqual(e.var("lmsg"), f"pinned {name} to the launcher")
         e.run("pinned")
         self.assertIn(name, [p["name"] for p in e.json_var("pinned")])
+
+    def test_backslash_names_drawn_as_written(self):
+        """R-22: a name holding a backslash followed by a letter is shown with that backslash and that letter: the
+        labels of the launcher and the confirmation line read backslash sequences, so they are given the name with
+        each backslash doubled; the tooltips (of the launcher and the dock), which do not, get the name as it is."""
+        e = self.e
+        names = ["Zqxbs \\n new", "Zqxbs \\t tab \\q", "Zqxbs \\\\ two", "Zqxbs \\u{41}", "\\Zqxbs lead"]
+        for i, name in enumerate(names):
+            e.app(f"zqxbs{i}", name)
+        e.set_state({}, launcher_open=True)
+        e.write(e.pins, b"")
+        e.write(e.dock, "".join(f"zqxbs{i}\n" for i in range(len(names))).encode())
+        for i, name in enumerate(names):
+            with self.subTest(name=name):
+                e.run("search", name.lower())
+                el = e.json_var("results")[0]
+                self.assertEqual(el["name"], name)
+                self.assertEqual(label_drawn(el["ltext"]), name)
+                self.assertEqual(label_drawn(el["initial"]), name[0].upper())
+                e.run("toggle-pin", el["q"])
+                self.assertEqual(label_drawn(e.var("lmsg")), f"pinned {name} to the launcher")
+        e.run("pinned")
+        self.assertEqual(sorted(label_drawn(p["ltext"]) for p in e.json_var("pinned")), sorted(names))
+        e.run("dock-sync")
+        dock = e.json_var("dock_apps")
+        self.assertEqual(sorted(d["name"] for d in dock), sorted(names))
+        self.assertEqual(sorted(label_drawn(d["initial"]) for d in dock), sorted(n[0].upper() for n in names))
+        # the widget file draws names with labels only through ltext and initial, and tooltips through name
+        with open(WIDGETS, encoding="utf-8") as f:
+            widgets = f.read()
+        for widget in ("app-tile", "result-row", "dock-item"):
+            body = re.search(r"^\(defwidget %s \[.*?(?=^\(def|\Z)" % re.escape(widget), widgets, re.M | re.S).group(0)
+            self.assertNotRegex(body, r":text\s+(?:name\b|\{[^}]*\bname\b|\"[^\"]*\$\{name)")
+            if widget != "result-row":      # a result row's tooltip names no application
+                self.assertRegex(body, r':tooltip\s+"\$\{name\}')
+        self.assertRegex(widgets, r":text ltext\b")
+        self.assertRegex(widgets, r":text lmsg\b")
 
     def test_control_characters_and_long_names(self):
         """R-22 and R-5, the script's part: a name holding control characters is pushed as is and confirmed with them
@@ -1289,6 +1504,100 @@ class Lists(Base):
         e.run("dock-toggle", "browser")
         self.assertEqual(e.read(e.dock), b"\n".join([d for d in dock if d != b"Firefox"] + [b"zqxone"]) + b"\n")
 
+
+    def test_list_written_through_a_temporary_file_and_a_rename(self):
+        """R-44: a list file that is a plain file is written through a temporary file in the same folder and a rename:
+        the list is replaced in one step with its permission bits kept, a write cut short leaves the list as it was and
+        no partial file, and a list that cannot be written is left as it was."""
+        e = self.e
+        e.app("zqxone", "Zqxone")
+        e.app("zqxtwo", "Zqxtwo")
+        folder = os.path.dirname(e.pins)
+        pins = b"# mine\n" + b"x" * 7000 + b"\nzqxone\n"
+        e.write(e.pins, pins)
+        os.chmod(e.pins, 0o640)
+        before = os.stat(e.pins).st_ino
+        e.set_state({}, launcher_open=True)
+        e.run("toggle-pin", "zqxtwo")
+        self.assertEqual(e.read(e.pins), pins + b"zqxtwo\n")
+        st = os.stat(e.pins)
+        self.assertNotEqual(st.st_ino, before, "the list was rewritten in place, not replaced by a rename")
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o640)
+        self.assertEqual(sorted(os.listdir(folder)), ["pinned"])
+        # a write cut short (the file size limit stops it after 2 KiB): the list is as it was, no partial file is left
+        e.write(e.pins, pins)
+        e.run("toggle-pin", "zqxtwo", wrap=["/bin/bash", "-c", 'ulimit -f 2 && exec "$@"', "bash"])
+        self.assertEqual(e.read(e.pins), pins)
+        self.assertEqual(sorted(os.listdir(folder)), ["pinned"])
+        # a folder that cannot be written: the list is as it was, and the person is told
+        os.chmod(folder, 0o500)
+        try:
+            e.run("toggle-pin", "zqxtwo")
+            self.assertEqual(e.read(e.pins), pins)
+            self.assertEqual(e.var("lmsg"), "the pinned list could not be written")
+            e.run("dock-toggle", "zqxtwo")
+            self.assertFalse(os.path.exists(e.dock))
+            self.assertEqual(e.var("lmsg"), "the dock list could not be written")
+        finally:
+            os.chmod(folder, 0o700)
+        self.assertEqual(sorted(os.listdir(folder)), ["pinned"])
+        # a new list file gets the usual mode
+        e.run("dock-toggle", "zqxtwo")
+        self.assertEqual(e.read(e.dock), b"browser\nterminal\nfiles\nsettings\nzqxtwo\n")
+        self.assertEqual(stat.S_IMODE(os.stat(e.dock).st_mode), 0o644)
+
+    def test_list_that_is_a_link_is_not_written(self):
+        """R-44: when a list file is a link, nothing is written (the link and what it leads to stay as they are) and
+        the launcher says that the list is managed elsewhere."""
+        e = self.e
+        e.app("zqxone", "Zqxone")
+        target = os.path.join(e.root, "managed")
+        os.makedirs(target)
+        e.write(os.path.join(target, "pinned"), b"zqxone\n")
+        e.write(os.path.join(target, "dock"), b"terminal\n")
+        os.makedirs(os.path.dirname(e.pins), exist_ok=True)
+        os.symlink(os.path.join(target, "pinned"), e.pins)
+        os.symlink(os.path.join(target, "dock"), e.dock)
+        e.set_state({}, launcher_open=True)
+        # the lists are still read through their links
+        e.run("pinned")
+        self.assertEqual([p["name"] for p in e.json_var("pinned")], ["Zqxone"])
+        for cmd, which in (("toggle-pin", "pinned"), ("dock-toggle", "dock")):
+            with self.subTest(cmd=cmd):
+                e.run(cmd, "zqxone")
+                self.assertTrue(os.path.islink(os.path.join(os.path.dirname(e.pins), which)))
+                self.assertEqual(os.readlink(os.path.join(os.path.dirname(e.pins), which)),
+                                 os.path.join(target, which))
+                self.assertEqual(e.var("lmsg"), f"the {which} list is managed elsewhere: it was not changed")
+        self.assertEqual(e.read(os.path.join(target, "pinned")), b"zqxone\n")
+        self.assertEqual(e.read(os.path.join(target, "dock")), b"terminal\n")
+        # a link that leads nowhere is a link too
+        os.unlink(os.path.join(target, "pinned"))
+        e.run("toggle-pin", "zqxone")
+        self.assertTrue(os.path.islink(e.pins))
+        self.assertFalse(os.path.exists(os.path.join(target, "pinned")))
+        self.assertEqual(sorted(os.listdir(os.path.dirname(e.pins))), ["dock", "pinned"])
+        e.nothing_started(self)
+
+    def test_confirmation_cleared_without_a_shell(self):
+        """R-31: the confirmation line is cleared after a few seconds by the script itself, and only when it still
+        holds the message; no shell is started."""
+        e = self.e
+        e.app("zqxone", "Zqxone")
+        e.set_state({}, launcher_open=True)
+        e.run("toggle-pin", "zqxone")
+        self.assertEqual(e.var("lmsg"), "pinned Zqxone to the launcher")
+        end = time.time() + 15
+        while e.var("lmsg") != "" and time.time() < end:
+            time.sleep(0.2)
+        self.assertEqual(e.var("lmsg"), "")
+        # a newer message is not cleared by the older one's clearing
+        e.run("toggle-pin", "zqxone")
+        time.sleep(1.5)
+        e.run("dock-toggle", "zqxone")
+        time.sleep(1.6)
+        self.assertEqual(e.var("lmsg"), "added Zqxone to the dock")
+        self.assertEqual(e.calls("sh"), [])
 
 if __name__ == "__main__":
     for var in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
