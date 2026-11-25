@@ -72,8 +72,9 @@ case "${1:-watch}" in
     watch)
         # a single watcher per session (a second one would only fight the first)
         exec 8>"${XDG_RUNTIME_DIR:-/tmp}/ink-winpill.watch"; flock -n 8 || exit 0
-        poll= sub=
-        cleanup() { kill $poll 2>/dev/null; pkill -P "${sub:-0}" 2>/dev/null; kill $sub 2>/dev/null; hide; }
+        poll='' sub=''
+        # shellcheck disable=SC2329 # run by the trap below
+        cleanup() { [[ -n $poll ]] && kill "$poll" 2>/dev/null; pkill -P "${sub:-0}" 2>/dev/null; [[ -n $sub ]] && kill "$sub" 2>/dev/null; hide; }
         trap cleanup EXIT
         trap 'exit 0' TERM INT HUP
         show

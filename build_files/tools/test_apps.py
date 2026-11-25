@@ -1024,8 +1024,22 @@ class Entries(Base):
         self.assertIsNotNone(term)
         self.assertRegex(sway, r"(?m)^bindsym \$mod\+Shift\+Return exec \$term\s*$")
         term = term.group(1)
-        # the file the image ships for the chooser, for the desktop name the session sets
-        self.assertRegex(sway, r"(?m)^exec dbus-update-activation-environment .*XDG_CURRENT_DESKTOP=sway\b")
+        # the desktop name the session has (finding L-3 of the re-check T-7): GDM sets XDG_CURRENT_DESKTOP from the
+        # DesktopNames of the session file the image installs with swayfx, from the package repository the image
+        # enables (the sway configuration's dbus line only passes the variable on to D-Bus and systemd). The file read
+        # is the development environment's copy, installed from that same repository; the image itself is not opened.
+        with open(os.path.join(SYSTEM_FILES, "..", "build.sh"), encoding="utf-8") as f:
+            build = f.read()
+        self.assertRegex(build, r"(?m)^\s*swayfx/swayfx\s*$")
+        self.assertRegex(build, r"(?m)^\s*swayfx \\\s*$")
+        session = "/usr/share/wayland-sessions/sway.desktop"
+        owner = subprocess.run(["rpm", "-qf", "--qf", "%{NAME}", session], capture_output=True, text=True)
+        self.assertTrue(owner.stdout.startswith("swayfx"), owner.stdout + owner.stderr)
+        with open(session, encoding="utf-8") as f:
+            names = re.search(r"(?m)^DesktopNames=(.*)$", f.read()).group(1)
+        desktop = ":".join(n for n in names.split(";") if n)
+        self.assertIn("sway", desktop.lower().split(":"))
+        # the file the image ships for the chooser, for that desktop name
         config_dir = os.path.abspath(os.path.join(SYSTEM_FILES, "etc", "xdg"))
         listed = os.path.join(config_dir, "sway-xdg-terminals.list")
         self.assertTrue(os.path.isfile(listed), f"the image ships no {listed}")
@@ -1044,7 +1058,7 @@ class Entries(Base):
             e.entry(ident, f"[Desktop Entry]\nType=Application\nName={ident} stand-in\nExec={prog}\n"
                            "Categories=System;TerminalEmulator;\n")
             e.recorder(prog)
-        e.env.update(XDG_CURRENT_DESKTOP="sway", XDG_CONFIG_DIRS=config_dir)
+        e.env.update(XDG_CURRENT_DESKTOP=desktop, XDG_CONFIG_DIRS=config_dir)
         self.assertTrue(os.path.isfile("/usr/bin/xdg-terminal-exec"), "the terminal chooser is not installed here")
         r = self.start("zqxterm", "Zqxterm", 'zrec a "b c" $(touch M) `touch M` %f', extra="Terminal=true\n")
         self.assertEqual(r.returncode, 0, r.stderr[-400:])
