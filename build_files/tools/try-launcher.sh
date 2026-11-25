@@ -429,6 +429,7 @@ press_case() {
 }
 # the presses that reach the launcher's script are counted: its file is wrapped for this item, and put back
 mv -- "$CFG/scripts/apps" "$CFG/scripts/apps.qxtry-real"
+# shellcheck disable=SC2016 # $* and $0 are the wrapper's own, expanded when it runs
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/calls"\nexec "$(dirname "$0")/apps.qxtry-real" "$@"\n' "$dir" >"$CFG/scripts/apps"
 chmod 0755 "$CFG/scripts/apps"
 press_case "two Returns 20 ms apart" 1 qxk3 -k Return -k Return
