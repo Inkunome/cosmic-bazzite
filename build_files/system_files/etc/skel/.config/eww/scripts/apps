@@ -626,10 +626,12 @@ def refresh_lists(apps):
         return
     argv = ["eww", "update", f"pinned={dumps(shown(apps, pinned_apps(apps), False))}"]
     if query:
-        argv += [f"query={query}", f"results={dumps(shown(apps, matches(apps, query), True))}"]
+        argv.append(f"query={query}")
+        argv.append(f"results={dumps(shown(apps, matches(apps, query), True))}")
     if eww_get_exact("qgen") != gen or eww_get_exact("query") != query:
         return      # a search pushed meanwhile: its own push is newer than this one
-    run_quiet(argv + [f"qgen={new_gen()}"])
+    argv.append(f"qgen={new_gen()}")
+    run_quiet(argv)
 
 
 def close_dash():

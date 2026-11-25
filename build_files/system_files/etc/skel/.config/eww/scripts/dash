@@ -7,6 +7,8 @@
 # Each kind has a wide layout (landscape screens) and a long one (portrait screens), chosen from
 # the shape of the focused output; the dashboard has a third, dashboard-xl, for landscape outputs 2560 px wide or more. Only one is open at a time. While one is open, sway is in the
 # "dash" binding mode so Escape, Ctrl+Space and Alt+Space close it.
+# feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
+digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 here=$(dirname "$(readlink -f "$0")")
 # one dash command at a time: a double press (key repeat) used to send two `eww open` at once, and the one that arrived while
 # the daemon was busy opening the first made eww start a second daemon
@@ -43,6 +45,7 @@ open_kind() {
     # the focused output, and the eww monitor index that lands on it (GDK does not always list the monitors in sway's order)
     local out
     read -r out w h < <(swaymsg -t get_outputs -r | jq -r '[.[] | select(.active)] | (map(select(.focused))[0] // .[0]) | "\(.name) \(.rect.width) \(.rect.height)"')
+    digits_only w h || { w=1; h=0; }   # a size that is not digits: the landscape layout
     idx=$("$here/screens" map | awk -v o="$out" '$1 == o {print $2}')
     [[ -n $idx ]] || idx=$(swaymsg -t get_outputs -r | jq -r --arg o "$out" '[.[] | select(.active) | .name] | index($o)')
     if [[ $kind == expose ]]; then eww update picked=""; "$here/expose" refresh; eww open expose --id expose --arg "mon=$idx"

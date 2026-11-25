@@ -7,6 +7,8 @@
 # makoctl cannot erase its history, so "clear" remembers the id of the newest entry and the panel only lists
 # entries newer than that. mako numbers notifications from 1 again after a restart: a marker above the newest
 # id is stale and is dropped.
+# feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
+digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 dir="${XDG_CACHE_HOME:-$HOME/.cache}/ink"; mkdir -p "$dir"; marker_file="$dir/notif-cleared"
 # mako versions differ: fields may be plain values or {"type":..,"data":..} wrappers, and the name is app_name or app-name.
 JQ='def v: if type=="object" then .data else . end;
@@ -25,8 +27,10 @@ case "${1:-json}" in
     json)
         dnd=false; makoctl mode 2>/dev/null | grep -qx do-not-disturb && dnd=true
         a=$(active); h=$(history)
-        marker=$(cat "$marker_file" 2>/dev/null || echo 0)
-        (( marker > $(newest <<<"$h") )) && marker=0
+        marker=$(cat "$marker_file" 2>/dev/null); top=$(newest <<<"$h")
+        digits_only marker || marker=0
+        digits_only top || top=0
+        (( marker > top )) && marker=0
         h=$(jq -c --argjson m "${marker:-0}" '[.[] | select(.id > $m)] | .[:8]' <<<"$h")
         jq -nc --argjson dnd "$dnd" --argjson a "${a:-[]}" --argjson h "${h:-[]}" '{dnd:$dnd, count:($a|length), items:$h}' ;;
     *) echo "usage: notifs [json|clear]" >&2; exit 1 ;;

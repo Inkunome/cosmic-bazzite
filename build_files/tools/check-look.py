@@ -625,20 +625,47 @@ def binding_lines(text):
     return [l for l in text.splitlines() if re.match(r"\s*(bindsym|bindcode|mode)\b", l)]
 
 
-# bindings removed on purpose (not a change of the look), each line as written in the sway configuration, leading
-# spaces aside. Feature 0009 R-6 (plan 0009 T-6): Return and keypad Enter in the launcher's two modes are left to the
-# search field, whose own command hands its text to `apps run`; this binding read the results of whichever search
-# finished last. A line listed here is dropped from the base's lines only; anything else still has to be identical.
+# bindings removed on purpose (not a change of the look): (the mode, the line as written in the sway configuration,
+# leading spaces aside). Feature 0009 R-6 (plan 0009 T-6): Return and keypad Enter in the launcher's two modes are left
+# to the search field, whose own command hands its text to `apps run`; this binding read the results of whichever
+# search finished last. A pair listed here drops that line from the base's lines once, and only inside that mode
+# (finding L-6 of the re-check T-7): the same line anywhere else, or a second time, still has to be identical.
 BINDING_REMOVALS = {
-    "bindsym Return exec ~/.config/eww/scripts/apps accept",
-    "bindsym KP_Enter exec ~/.config/eww/scripts/apps accept",
+    (mode, line) for mode in ("launcher", "launcher-pinned")
+    for line in ("bindsym Return exec ~/.config/eww/scripts/apps accept",
+                 "bindsym KP_Enter exec ~/.config/eww/scripts/apps accept")
 }
+
+
+def binding_lines_in_modes(text):
+    """(mode, line) for each line binding_lines keeps: the mode whose block holds it (`mode "x" {` ... `}`), or None."""
+    out, mode = [], None
+    for l in text.splitlines():
+        m = re.match(r'\s*mode\s+"([^"]*)"\s*\{\s*$', l)
+        if m:
+            mode = m.group(1)
+        elif mode is not None and re.match(r"\s*\}\s*$", l):
+            mode = None
+        if re.match(r"\s*(bindsym|bindcode|mode)\b", l):
+            out.append((mode, l))
+    return out
+
+
+def without_removals(text):
+    """The base's binding lines, each pair of BINDING_REMOVALS dropped once where it stands."""
+    left, out = set(BINDING_REMOVALS), []
+    for mode, l in binding_lines_in_modes(text):
+        if (mode, l.strip()) in left:
+            left.discard((mode, l.strip()))
+            continue
+        out.append(l)
+    return out
 
 
 def cmd_sway(root, base):
     cur = read(root, SWAY)
     old = git_show(root, base, SWAY)
-    a, b = [l for l in binding_lines(old) if l.strip() not in BINDING_REMOVALS], binding_lines(cur)
+    a, b = without_removals(old), binding_lines(cur)
     if a != b:
         for l in sorted(set(a) - set(b)):
             err(f"sway: binding gone or changed: {l.strip()}")
@@ -904,7 +931,9 @@ COMMAND_CHANGES = {
     "~/.config/eww/scripts/audio default ${kind} '${d.name}'": "~/.config/eww/scripts/audio default ${kind} ${d.id}",
     # feature 0009 R-41 (plan 0009 T-3): the patched widget program hands a widget's values to the shell as "$1", "$2"
     # and replaces no placeholder; these are the nine commands that used one (as written in eww.yuck, escapes included)
-    "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}": 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ \\"5%$1\\"',
+    # feature 0009 R-45 (plan 0009 T-8): the scroll's direction ("up" or "down") goes to the audio script, which hands
+    # wpctl a step of 5%+ or 5%- (eww's "up" and "down" made 5%up and 5%down, which wpctl refused)
+    "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}": '~/.config/eww/scripts/audio scroll \\"$1\\"',
     "~/.config/eww/scripts/audio set ${kind} {}": '~/.config/eww/scripts/audio set ${kind} \\"$1\\"',
     "brightnessctl -q set {}%": 'brightnessctl -q set \\"$1%\\"',
     "~/.config/eww/scripts/apps search '{}'": '~/.config/eww/scripts/apps search \\"$1\\"',
@@ -1256,6 +1285,14 @@ PLAIN_WORD = "(?:[A-Za-z0-9_./:%+=,@-]|\x01)+"
 TEXT_COMMAND = re.compile(r"[ \t]*(?:setsid[ \t]+-f[ \t]+)?~/\.config/eww/scripts/([A-Za-z0-9_][A-Za-z0-9_.-]*)((?:[ \t]+(?:" + PLAIN_WORD +
                           r'|"\$[1-9]"))*)[ \t]*')
 POSITIONAL = re.compile(r"\$(?:[0-9@*]|\{[#!]?[0-9@*])")
+# feature 0009 R-42: every command attribute of an input is exactly one of these, written as in eww.yuck (escapes
+# resolved): the input's text goes only to the launcher's script, as the one word "$1" after `search` or `run`
+INPUT_COMMAND = re.compile(r'(?:setsid -f )?~/\.config/eww/scripts/apps (?:search|run) "\$1"')
+# feature 0009 R-43: what the rules of this check do not read, printed with its result
+STATED_LIMIT = ("stated limit (feature 0009 R-43): this check reads eww.yuck and the launcher's scripts "
+                f"({', '.join(('apps', 'dash', 'launch'))}); it does not read the session's other scripts, which "
+                "receive no text of an input and no token, nor the programs that produce the fields declared safe "
+                "(SAFE_FIELDS), whose word for what they put there is taken")
 # expression functions whose result is made of their arguments (so the arguments are followed); any other is refused
 PURE_FUNCTIONS = EWW_FUNCTIONS - {"get_env"}
 
@@ -1269,8 +1306,11 @@ INPUT_PROGRAMS = {"fuzzel", "wofi", "rofi", "rofi-wayland", "dmenu", "dmenu_run"
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "yash", "posh", "fish", "csh", "tcsh", "busybox", "rbash",
           "oksh", "loksh", "pdksh", "nu", "elvish", "xonsh"}
 WM_COMMANDS = {"swaymsg", "i3-msg"}
-# programs scripts/apps may start, each checked below; adding one means checking that it never runs an argument as code
-PY_PROGRAMS = {"eww", "swaymsg", "notify-send", "gtk-launch", "gtk4-launch", "sh"}
+# programs scripts/apps may start, each checked below; adding one means checking that it never runs an argument as code.
+# No shell, whatever its command (feature 0009 R-31 as replaced on 2026-11-25): every name of SHELLS is refused.
+PY_PROGRAMS = {"eww", "swaymsg", "notify-send", "gtk-launch", "gtk4-launch"}
+# the launcher's scripts that are shell scripts: started by the Python script only with arguments written in it
+SH_SIBLINGS = {"dash", "launch"}
 EWW_SUBCOMMANDS = {"update", "get", "active-windows", "open", "close", "ping", "poll"}
 PY_SPAWN = {"run", "Popen", "call", "check_call", "check_output"}
 PY_SUBPROCESS_NAMES = PY_SPAWN | {"DEVNULL", "PIPE", "STDOUT", "TimeoutExpired", "SubprocessError",
@@ -1781,6 +1821,12 @@ def yuck_shell_reasons(src, scripts, exceptions=(), pending=(), strict=True, rea
                         for p in o.expand(o.expr(e, env)):
                             if p[0] == "lit" and not re.fullmatch(PLAIN_WORD, p[1]):
                                 local.append(f"[value-text] an interpolation gives {p[1]!r}, which is not a plain word")
+            if widget == "input":
+                if is_form(v) or v[0] != "str" or split_string(v[1])[1] \
+                        or not INPUT_COMMAND.fullmatch(split_string(v[1])[0]):
+                    local.append("[R-42] a command of an input: the input's text goes only to the launcher's script, "
+                                 "as the one separate word \"$1\" after `search` or `run` "
+                                 "(~/.config/eww/scripts/apps search \"$1\", or run, setsid -f allowed first)")
             if scope[0] == "defwidget" and scope[1] in LAUNCHER_WIDGETS:
                 for t in lits:
                     for word in re.findall(r"[A-Za-z0-9_.-]+", t):
@@ -1849,9 +1895,44 @@ def ffi_problems(tree, parents, func_of, ffi_import):
     """The narrow use of ctypes PY_FFI_* allow, or why a use is outside it. Every use is refused unless it has exactly
     the allowed form: one `import ctypes` in the function PY_FFI_FUNCTION; one handle `H = ctypes.CDLL(PY_FFI_LIBRARY)`
     there; H used only as `H.<symbol>` for a symbol of PY_FFI_SYMBOLS; a symbol only called, or bound to a name of that
-    function that is only called or given a type in PY_FFI_SETTABLE; ctypes used only for CDLL and PY_FFI_TYPES, a type
-    only as a plain value."""
+    function that is only called or given its declaration; ctypes used only for CDLL and PY_FFI_TYPES.
+
+    The declaration (finding L-4 of plan 0009's re-check T-7): `S.restype = T` and `S.argtypes = [T, ...]`, or both in
+    one assignment of two names to two values; a restype is a type of PY_FFI_TYPES or None (never a callable, which
+    ctypes would call on every return), an argtypes is a list written there of types of PY_FFI_TYPES (never a class,
+    whose from_param ctypes would call on every argument); a type of PY_FFI_TYPES appears nowhere else (bound to a name,
+    it would give raw memory through from_address)."""
     probs = []
+    declared_types = set()   # the ctypes.<type> nodes that stand in a declaration of the allowed form
+
+    def ffi_type(e):
+        return isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name) and e.value.id == "ctypes" \
+            and e.attr in PY_FFI_TYPES and isinstance(e.ctx, ast.Load)
+
+    def declaration_ok(target):
+        """`target` is the stored attribute S.restype or S.argtypes: True when its value is of the allowed form."""
+        asg = parents.get(target)
+        if isinstance(asg, ast.Tuple):
+            tup, asg = asg, parents.get(asg)
+            if not (isinstance(asg, ast.Assign) and len(asg.targets) == 1 and asg.targets[0] is tup
+                    and isinstance(asg.value, ast.Tuple) and len(asg.value.elts) == len(tup.elts)):
+                return False
+            value = asg.value.elts[tup.elts.index(target)]
+        elif isinstance(asg, ast.Assign) and len(asg.targets) == 1 and asg.targets[0] is target:
+            value = asg.value
+        else:
+            return False
+        if target.attr == "restype":
+            if isinstance(value, ast.Constant) and value.value is None:
+                return True
+            if ffi_type(value):
+                declared_types.add(value)
+                return True
+            return False
+        if isinstance(value, ast.List) and value.elts and all(ffi_type(e) for e in value.elts):
+            declared_types.update(value.elts)
+            return True
+        return False
 
     def ln(n):
         return f"line {getattr(n, 'lineno', '?')}"
@@ -1864,6 +1945,7 @@ def ffi_problems(tree, parents, func_of, ffi_import):
     f = parents[imports[0]]
     names_in = [n for n in ast.walk(tree) if isinstance(n, ast.Name)]
     handle = None
+    types_seen = []
     for n in names_in:
         if n.id != "ctypes":
             continue
@@ -1872,8 +1954,7 @@ def ffi_problems(tree, parents, func_of, ffi_import):
             probs.append(f"[R-31] {ln(n)}: ctypes used other than by one of its attributes in {PY_FFI_FUNCTION}")
             continue
         if a.attr in PY_FFI_TYPES:
-            if not isinstance(parents.get(a), (ast.List, ast.Tuple, ast.Assign)) or isinstance(a.ctx, ast.Store):
-                probs.append(f"[R-31] {ln(n)}: ctypes.{a.attr} used other than as a plain value")
+            types_seen.append((n, a))   # judged once the declarations are known
             continue
         if a.attr != "CDLL":
             probs.append(f"[R-31] {ln(n)}: ctypes.{a.attr}, which the check does not allow")
@@ -1891,6 +1972,8 @@ def ffi_problems(tree, parents, func_of, ffi_import):
             continue
         handle = asg.targets[0].id
     if handle is None:
+        for n, a in types_seen:
+            probs.append(f"[R-31] {ln(n)}: ctypes.{a.attr} with no library handle to declare")
         return probs
     aliases = set()
     for n in names_in:
@@ -1927,10 +2010,15 @@ def ffi_problems(tree, parents, func_of, ffi_import):
             continue
         elif isinstance(a, ast.Attribute) and a.value is n and a.attr in PY_FFI_SETTABLE \
                 and isinstance(a.ctx, ast.Store):
-            continue
+            if not declaration_ok(a):
+                probs.append(f"[R-31] {ln(n)}: {n.id}.{a.attr} given something else than a declaration of "
+                             f"{sorted(PY_FFI_TYPES)} (restype: one type or None; argtypes: a list of types)")
         else:
-            probs.append(f"[R-31] {ln(n)}: the symbol {n.id} used other than by a call or by setting "
-                         f"{sorted(PY_FFI_SETTABLE)}")
+            probs.append(f"[R-31] {ln(n)}: the symbol {n.id} used other than by a call or by its declaration "
+                         f"({sorted(PY_FFI_SETTABLE)})")
+    for n, a in types_seen:
+        if a not in declared_types:
+            probs.append(f"[R-31] {ln(n)}: ctypes.{a.attr} outside the declaration of a symbol's restype or argtypes")
     return probs
 
 
@@ -2189,24 +2277,21 @@ def py_launcher_problems(src, siblings):
                 if p[8:] not in siblings:
                     probs.append(f"[R-31] {ln(c)}: starts the script {p[8:]}, which is not one of the launcher's "
                                  "scripts")
+                elif p[8:] in SH_SIBLINGS and not all(fixed(e) for e in elts[1:]):
+                    probs.append(f"[R-31] {ln(c)}: hands the shell script {p[8:]} a value built at run time")
                 continue
             name = p.rsplit("/", 1)[-1]
             if name in INPUT_PROGRAMS:
                 probs.append(f"[R-38] {ln(c)}: starts the input program {p}")
+            elif name in SHELLS:
+                probs.append(f"[R-31] {ln(c)}: starts the shell {p}: the launcher's script starts no shell, whatever "
+                             "its command")
             elif name not in PY_PROGRAMS:
                 probs.append(f"[R-31] {ln(c)}: starts {p}, which the check does not know: check that it never runs "
                              "an argument as code, then add it to PY_PROGRAMS")
             elif name in WM_COMMANDS:
                 if not all(fixed(e) for e in elts[1:]):
                     probs.append(f"[R-31] {ln(c)}: hands the window manager a value built at run time")
-            elif name in SHELLS:
-                ok = len(elts) >= 3 and isinstance(elts[1], ast.Constant) and elts[1].value == "-c" \
-                    and isinstance(elts[2], ast.Constant) and isinstance(elts[2].value, str)
-                if not ok:
-                    probs.append(f"[R-31] {ln(c)}: starts a shell with a command string built at run time")
-                else:
-                    for q in positional_problems(elts[2].value):
-                        probs.append(f"[positional] {ln(c)}: the fixed shell script: {q}")
             elif name == "eww":
                 if len(elts) < 2 or not (isinstance(elts[1], ast.Constant) and elts[1].value in EWW_SUBCOMMANDS):
                     probs.append(f"[R-31] {ln(c)}: eww with a command that is not one of {sorted(EWW_SUBCOMMANDS)}")
@@ -2484,7 +2569,7 @@ def run_quiet(argv, timeout=5, **kw):
 
 
 def say(text):
-    subprocess.Popen(["sh", "-c", 'sleep 2; [ "$(eww get m)" = "$1" ] && eww update m=""', "sh", text])
+    subprocess.Popen([os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps"), "clear-message", text])
 
 
 def notify(title, body=""):
@@ -2509,6 +2594,9 @@ def glib_entry_file(ident):
     new.restype, new.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
     get = gio.g_desktop_app_info_get_filename
     get.restype, get.argtypes = ctypes.c_char_p, [ctypes.c_void_p]
+    unref = gio.g_object_unref
+    unref.restype = None
+    unref.argtypes = [ctypes.c_void_p]
     info = new(ident.encode())
     path = get(info)
     gio.g_object_unref(info)
@@ -2528,6 +2616,9 @@ esac
 sh -c 'echo "$1"' sh "$x"
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 """
+
+
+SELF_TEST_SAY = '''[os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps"), "clear-message", text]'''
 
 
 def py_case(old, new):
@@ -2645,6 +2736,19 @@ SHELL_SELF_TESTS = [
     ("the search text in a command substitution", True, "yuck",
      r'(defwidget a [] (scale :onchange "x \"$(echo $1)\""))'),
     ("a positional parameter unquoted", True, "yuck", r'(defwidget a [] (scale :onchange "x $1"))'),
+    # R-42: an input's text goes only to the launcher's script, as the one word "$1" after search or run
+    ("the input's text to another script", True, "yuck", yuck_launcher(r'~/.config/eww/scripts/audio set sink \"$1\"')),
+    ("the input's text after another word", True, "yuck", yuck_launcher(r'~/.config/eww/scripts/apps launch \"$1\"')),
+    ("the input's text inside a longer word", True, "yuck", yuck_launcher(r'~/.config/eww/scripts/apps search \"x$1\"')),
+    ("the input's text glued after", True, "yuck", yuck_launcher(r'~/.config/eww/scripts/apps search \"$1\"x')),
+    ("the input's text twice", True, "yuck", yuck_launcher(r'~/.config/eww/scripts/apps search \"$1\" \"$1\"')),
+    ("a word after the input's text", True, "yuck", yuck_launcher(r'~/.config/eww/scripts/apps run \"$1\" now')),
+    ("the input's second value", True, "yuck", yuck_launcher(r'~/.config/eww/scripts/apps search \"$2\"')),
+    ("an input command that reads no text", True, "yuck", yuck_launcher(r'~/.config/eww/scripts/dash close')),
+    ("an input command given as an expression", True, "yuck",
+     '(defwidget launcher [] (box (input :onchange {"~/.config/eww/scripts/apps search \\"$1\\""})))'),
+    ("Enter's text to run as written", False, "yuck",
+     '(defwidget launcher [] (box (input :onaccept "setsid -f ~/.config/eww/scripts/apps run \\"$1\\"")))'),
     ("a launcher widget starting an input program", True, "yuck",
      '(defwidget launcher [] (button :onclick "fuzzel --dmenu" "y"))'),
     # R-36: the cases of the earlier rule for audio devices, judged by this rule
@@ -2708,19 +2812,18 @@ SHELL_SELF_TESTS = [
 ]] + [
     # R-31 and R-38: the launcher's scripts
     ("a Python launcher as written", False, "python", SELF_TEST_PY),
-    ("a shell started with a built string", True, "python",
-     py_case("'sleep 2; [ \"$(eww get m)\" = \"$1\" ] && eww update m=\"\"', \"sh\", text]",
-             "'eww update m=' + text]")),
-    ("a shell started with an f-string", True, "python",
-     py_case("'sleep 2; [ \"$(eww get m)\" = \"$1\" ] && eww update m=\"\"', \"sh\", text]", "f'echo {text}']")),
-    ("a shell by its full path", True, "python",
-     py_case('["sh", "-c", \'sleep 2; [ "$(eww get m)" = "$1" ] && eww update m=""\', "sh", text]',
-             '["/bin/sh", "-c", "x " + text]')),
-    ("bash with a built string", True, "python",
-     py_case('["sh", "-c", \'sleep 2; [ "$(eww get m)" = "$1" ] && eww update m=""\', "sh", text]',
-             '["bash", "-c", text]')),
-    ("the fixed script reads $1 unquoted", True, "python",
-     py_case('[ "$(eww get m)" = "$1" ]', '[ "$(eww get m)" = $1 ]')),
+    # R-31 as replaced on 2026-11-25: no shell at all, whatever its command
+    ("a shell with a fixed command string", True, "python",
+     py_case(SELF_TEST_SAY, '''["sh", "-c", 'sleep 2; [ "$(eww get m)" = "$1" ] && eww update m=""', "sh", text]''')),
+    ("a shell started with a built string", True, "python", py_case(SELF_TEST_SAY, '["sh", "-c", "eww update m=" + text]')),
+    ("a shell started with an f-string", True, "python", py_case(SELF_TEST_SAY, "['sh', '-c', f'echo {text}']")),
+    ("a shell by its full path", True, "python", py_case(SELF_TEST_SAY, '["/bin/sh", "-c", "x"]')),
+    ("bash with a built string", True, "python", py_case(SELF_TEST_SAY, '["bash", "-c", text]')),
+    ("a shell reading a script file", True, "python", py_case(SELF_TEST_SAY, '["sh", "clear.sh", text]')),
+    ("the shell named dash", True, "python", py_case(SELF_TEST_SAY, '["dash", "-c", "x"]')),
+    ("a shell held in a name", True, "python",
+     py_case("    subprocess.Popen(" + SELF_TEST_SAY + ")\n", "    shell = 'sh'\n    subprocess.Popen([shell, 'x'])\n")),
+    ("the launcher's shell script given a value", True, "python", py_case('"dash"), "close"]', '"dash"), "close", app]')),
     ("shell=True at the wrapper's caller", True, "python",
      py_case("run_quiet(argv)", "run_quiet(argv, shell=True)")),
     ("shell=True directly", True, "python",
@@ -2795,6 +2898,34 @@ SHELL_SELF_TESTS = [
      py_case("    gio.g_object_unref(info)\n", "    new.from_address(info)(path)\n")),
     ("a symbol rebound", True, "python",
      py_case("    gio.g_object_unref(info)\n", "    new = run_quiet\n    new(['sh', '-c', path])\n")),
+    # finding L-4 of the re-check T-7: the declaration is the only place for a type, and holds types only
+    ("a type bound to a name", True, "python",
+     py_case("    gio.g_object_unref(info)\n", "    t = ctypes.c_void_p\n    t.from_address(0)\n")),
+    ("a type bound to a name and never used", True, "python",
+     py_case("    gio.g_object_unref(info)\n", "    gio.g_object_unref(info)\n    t = ctypes.c_void_p\n")),
+    ("a type in a tuple elsewhere", True, "python",
+     py_case("    gio.g_object_unref(info)\n", "    gio.g_object_unref(info)\n    k = (ctypes.c_char_p,)\n")),
+    ("a callable restype in the declaration", True, "python",
+     py_case("new.restype, new.argtypes = ctypes.c_void_p, [ctypes.c_char_p]",
+             "new.restype, new.argtypes = notify, [ctypes.c_char_p]")),
+    ("a function of the os module as restype", True, "python",
+     py_case("get.restype, get.argtypes = ctypes.c_char_p, [ctypes.c_void_p]",
+             "get.restype, get.argtypes = os.fsdecode, [ctypes.c_void_p]")),
+    ("a callable restype set alone", True, "python",
+     py_case("    unref.restype = None\n", "    unref.restype = os.fsdecode\n")),
+    ("a class with its own conversion in argtypes", True, "python",
+     py_case("    unref.argtypes = [ctypes.c_void_p]\n",
+             "    class E:\n        from_param = staticmethod(say)\n    unref.argtypes = [E]\n")),
+    ("a class beside a type in argtypes", True, "python",
+     py_case("    unref.argtypes = [ctypes.c_void_p]\n", "    unref.argtypes = [ctypes.c_void_p, notify]\n")),
+    ("argtypes built at run time", True, "python",
+     py_case("    unref.argtypes = [ctypes.c_void_p]\n", "    unref.argtypes = list([ctypes.c_void_p])\n")),
+    ("argtypes as a tuple", True, "python",
+     py_case("    unref.argtypes = [ctypes.c_void_p]\n", "    unref.argtypes = (ctypes.c_void_p,)\n")),
+    ("a chained declaration", True, "python",
+     py_case("    unref.restype = None\n", "    unref.restype = get.restype = ctypes.c_char_p\n")),
+    ("another loader of the library", True, "python",
+     py_case('ctypes.CDLL("libgio-2.0.so.0")', 'ctypes.PyDLL("libgio-2.0.so.0")')),
     ("env= at a spawn", True, "python",
      py_case('subprocess.Popen([prog, "--", app])', 'subprocess.Popen([prog, "--", app], env={"LD_PRELOAD": app})')),
     ("a shell script of the launcher as written", False, "shell", SELF_TEST_SH),
@@ -2829,7 +2960,7 @@ def shell_self_test(kind, text):
         exc = SELF_TEST_EXCEPTIONS if kind == "yuck-exc" else ()
         reasons, _, _ = yuck_shell_reasons(SELF_TEST_HEAD + text, SELF_TEST_SCRIPTS, exc)
         return reasons
-    return launcher_script_problems(text, {"dash"})
+    return launcher_script_problems(text, {"dash", "apps"})
 
 
 def cmd_shell_commands(root, strict):
@@ -2864,11 +2995,533 @@ def cmd_shell_commands(root, strict):
             err(f"scripts/{s}: {p}")
     for n in notices:
         print(f"  PENDING (plan 0009 T-3, refused with --strict): {n}")
+    print(f"  {STATED_LIMIT}")
     finish(f"{len(SHELL_SELF_TESTS)} self-test cases judged right; none of the {count} commands of eww.yuck holds a "
            f"placeholder or reads more than the declared fields ({len(EXCEPTIONS)} commands of finding 0008 excepted"
            f"{f', {len(notices)} pending reasons for plan 0009 T-3' if notices else ''}), and the launcher's scripts "
            f"({', '.join(LAUNCHER_SCRIPTS)}) hand no value built at run time to a shell or to the window manager and "
            "start no input program")
+
+
+# ── 18. no shell arithmetic on another program's output that was not checked to be digits (feature 0009 R-46) ──
+# Bash evaluates the value of a variable it meets in arithmetic ($((x)), ((x)), let, [[ x -eq y ]], an indexed array's
+# subscript, ${x:offset}) as an arithmetic expression, and an expression can hold a subscript that runs a command
+# (a[$(cmd)]): a field split from the window manager's output (an output name holding a space shifts the fields) must
+# not reach it unchecked. The rule is narrow and fails loudly: a variable a session script uses in arithmetic is either
+# assigned only from digits or from arithmetic in that script, or is checked by the one guard below, named with plain
+# names and followed by `||`, after its last assignment from anything else and before its use, in the same function;
+# anything the rule cannot follow (a positional parameter, a command substitution or an expansion inside arithmetic,
+# an integer attribute, an assignment after a use, a here-document with arithmetic) is refused.
+ARITH_GUARD = "digits_only"
+# the guard, exactly (spaces aside): digits listed one by one, as a range can match other characters in some locales
+ARITH_GUARD_TEXT = ("digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }")
+ARITH_BUILTINS = {"SECONDS", "RANDOM", "LINENO", "EPOCHSECONDS"}
+ARITH_DIRS = ("build_files/system_files",)
+ARITH_CMP = {"-eq", "-ne", "-lt", "-le", "-gt", "-ge"}
+SH_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class ShScan:
+    """A shell script read for its arithmetic: words with their offsets, the operators between them, and every place
+    the shell evaluates arithmetic. Single quotes, comments, double quotes, command substitutions (whose words are
+    kept, at a depth of their own), parameter expansions and here-documents are followed; nothing else of the shell."""
+
+    def __init__(self, text):
+        self.text = text
+        self.toks = []      # ("w", raw, start, depth) | ("op", op, start, depth)
+        self.arith = []     # (start, expression text)
+        self.probs = []
+        self.heredocs = []  # pending here-document delimiters (word, strip tabs)
+        self.scan(0, None, 0)
+
+    def line(self, pos):
+        return self.text.count("\n", 0, pos) + 1
+
+    def match_close(self, i, open_, close):
+        """The offset just after the `close` that ends a bracket opened before `i` (quotes followed)."""
+        depth, t, n = 1, self.text, len(self.text)
+        while i < n:
+            c = t[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                j = t.find("'", i + 1)
+                i = n if j < 0 else j + 1
+                continue
+            if t.startswith(open_, i):
+                depth += 1
+                i += len(open_)
+                continue
+            if t.startswith(close, i):
+                depth -= 1
+                i += len(close)
+                if depth == 0:
+                    return i
+                continue
+            i += 1
+        self.probs.append(f"line {self.line(i - 1)}: an unterminated {open_}")
+        return n
+
+    def param(self, i, depth):
+        """A parameter expansion starting at `${` (offset i): its arithmetic parts recorded; returns its end."""
+        end = self.match_close(i + 2, "{", "}")
+        body = self.text[i + 2:end - 1]
+        m = re.match(r"([!#]?)([A-Za-z_][A-Za-z0-9_]*)(\[([^]]*)\])?(.*)", body, re.S)
+        if m:
+            sub, rest = m.group(4), m.group(5)
+            if sub is not None and sub not in ("@", "*"):
+                self.arith.append((i, sub, m.group(2)))     # a subscript: arithmetic unless the array is associative
+            mm = re.match(r":(?![-=?+])(.*)", rest, re.S)
+            if mm and not m.group(1):
+                self.arith.append((i, mm.group(1).replace(":", ","), None))   # ${x:offset:length}
+        self.scan_inner(i + 2, end - 1, depth)
+        return end
+
+    def scan_inner(self, start, end, depth):
+        """Command substitutions and arithmetic inside a span (a parameter expansion's operand)."""
+        sub = ShScan.__new__(ShScan)
+        sub.text, sub.toks, sub.arith, sub.probs, sub.heredocs = self.text[:end], [], [], [], []
+        sub.scan(start, None, depth + 1)
+        self.toks += sub.toks
+        self.arith += sub.arith
+        self.probs += sub.probs
+
+    def scan(self, i, close, depth):
+        t, n = self.text, len(self.text)
+        word, wstart = None, 0
+        cmd_start = True
+
+        def flush():
+            nonlocal word, cmd_start
+            if word is not None:
+                self.toks.append(("w", word, wstart, depth))
+                # after a keyword (`if`, `elif`, `while`, `do`, ... and `for`) a `((` is still arithmetic
+                cmd_start = word in SH_KEYWORDS or word in ("for", "time")
+            word = None
+
+        def add(s, at):
+            nonlocal word, wstart
+            if word is None:
+                word, wstart = "", at
+            word += s
+
+        def op(o, at):
+            nonlocal cmd_start
+            self.toks.append(("op", o, at, depth))
+            cmd_start = o in SH_SPLIT or o in ("{", "}")
+
+        while i < n:
+            c = t[i]
+            if close == ")" and c == ")" and word is None or close == ")" and c == ")" and word is not None:
+                flush()
+                return i + 1
+            if close == "`" and c == "`":
+                flush()
+                return i + 1
+            if c in " \t":
+                flush()
+                i += 1
+            elif c == "\n":
+                flush()
+                op("\n", i)
+                i += 1
+                if self.heredocs:
+                    i = self.skip_heredocs(i)
+            elif c == "#" and word is None:
+                while i < n and t[i] != "\n":
+                    i += 1
+            elif t.startswith("\\\n", i):
+                i += 2
+            elif c == "\\":
+                add(t[i:i + 2], i)
+                i += 2
+            elif c == "'":
+                j = t.find("'", i + 1)
+                j = n - 1 if j < 0 else j
+                add(t[i:j + 1], i)
+                i = j + 1
+            elif c == '"':
+                start = i
+                i += 1
+                while i < n and t[i] != '"':
+                    if t[i] == "\\":
+                        i += 2
+                    elif t.startswith("$((", i):
+                        i = self.arith_expansion(i)
+                    elif t.startswith("$(", i):
+                        i = self.scan(i + 2, ")", depth + 1)
+                    elif t[i] == "`":
+                        i = self.scan(i + 1, "`", depth + 1)
+                    elif t.startswith("${", i):
+                        i = self.param(i, depth)
+                    elif t.startswith("$[", i):
+                        i = self.arith_bracket(i)
+                    else:
+                        i += 1
+                i += 1
+                add(t[start:i], start)
+            elif t.startswith("$((", i):
+                start = i
+                i = self.arith_expansion(i)
+                add(t[start:i], start)
+            elif t.startswith("$(", i):
+                start = i
+                i = self.scan(i + 2, ")", depth + 1)
+                add("$(...)", start)
+            elif c == "`":
+                start = i
+                i = self.scan(i + 1, "`", depth + 1)
+                add("`...`", start)
+            elif t.startswith("${", i):
+                start = i
+                i = self.param(i, depth)
+                add(t[start:i], start)
+            elif t.startswith("$[", i):
+                start = i
+                i = self.arith_bracket(i)
+                add(t[start:i], start)
+            elif t.startswith("((", i) and word is None and cmd_start:
+                end = self.match_close(i + 2, "(", ")")
+                if not t.startswith(")", end):
+                    self.probs.append(f"line {self.line(i)}: (( without its ))")
+                    return n
+                expr = t[i + 2:end - 1]
+                self.arith.append((i, expr, None))
+                self.toks.append(("arith", expr, i, depth))
+                cmd_start = False
+                i = end + 1
+            else:
+                o = next((x for x in SH_OPS if t.startswith(x, i)), None)
+                if o is None:
+                    add(c, i)
+                    i += 1
+                    if word in ("{", "}") and (i >= n or t[i] in " \t\n;"):
+                        w, word = word, None
+                        op(w, i - 1)
+                    continue
+                flush()
+                if o in ("<(", ">("):
+                    i = self.scan(i + 2, ")", depth + 1)
+                    continue
+                if o in ("<<", "<<-"):
+                    m = re.match(r"[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", t[i + len(o):])
+                    if not m:
+                        self.probs.append(f"line {self.line(i)}: a here-document whose delimiter the check cannot read")
+                        return n
+                    self.heredocs.append((m.group(2), o == "<<-", bool(m.group(1))))
+                    i += len(o) + m.end()
+                    continue
+                op(o, i)
+                i += len(o)
+        flush()
+        return n
+
+    def skip_heredocs(self, i):
+        t, n = self.text, len(self.text)
+        while self.heredocs:
+            delim, tabs, quoted = self.heredocs.pop(0)
+            start = i
+            while i < n:
+                j = t.find("\n", i)
+                j = n if j < 0 else j
+                line = t[i:j]
+                if (line.lstrip("\t") if tabs else line) == delim:
+                    body = t[start:i]
+                    if not quoted and ("$((" in body or "$[" in body or "${" in body):
+                        self.probs.append(f"line {self.line(start)}: a here-document that expands values, which this "
+                                          "check does not read")
+                    i = j + 1
+                    break
+                i = j + 1
+        return i
+
+    def arith_expansion(self, i):
+        end = self.match_close(i + 3, "(", ")")
+        if not self.text.startswith(")", end):
+            self.probs.append(f"line {self.line(i)}: $(( without its ))")
+            return len(self.text)
+        self.arith.append((i, self.text[i + 3:end - 1], None))
+        return end + 1
+
+    def arith_bracket(self, i):
+        end = self.match_close(i + 2, "[", "]")
+        self.arith.append((i, self.text[i + 2:end - 1], None))
+        return end
+
+
+def arith_names(expr):
+    """(the variable names an arithmetic expression reads or sets, the names it sets, why it cannot be followed)."""
+    why = []
+    if "$(" in expr.replace("$((", "") or "`" in expr:
+        why.append("a command substitution inside arithmetic")
+    if re.search(r"\$(?:[0-9@*!?-]|\{[0-9@*])", expr):
+        why.append("a positional or special parameter inside arithmetic")
+    for m in re.finditer(r"\$\{([^}]*)\}", expr):
+        if not re.fullmatch(r"#?[A-Za-z_][A-Za-z0-9_]*(?:\[[@*]\])?", m.group(1)):
+            why.append(f"the expansion ${{{m.group(1)}}} inside arithmetic")
+    stripped = re.sub(r"\$\{#[A-Za-z_][A-Za-z0-9_]*(?:\[[@*]\])?\}", "0", expr)     # a length is digits
+    stripped = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", r"\1", stripped)
+    stripped = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)", r"\1", stripped)
+    stripped = stripped.replace("$#", "0").replace("$$", "0")
+    stripped = re.sub(r"(?<![A-Za-z0-9_])[0-9][A-Za-z0-9_#@]*", "0", stripped)       # numbers, 0x1F, 10#08
+    names = [m.group(0) for m in SH_IDENT.finditer(stripped)]
+    sets = [m.group(1) for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)", stripped)]
+    sets += [m.group(1) for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\+\+|--)", stripped)]
+    sets += [m.group(1) for m in re.finditer(r"(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)", stripped)]
+    return names, sets, why
+
+
+def arith_internal_value(raw):
+    """True when an assigned value is digits, an arithmetic expansion alone, or a builtin counter."""
+    return bool(re.fullmatch(r"[0-9]+|\$\(\(.*\)\)|\$(?:\{)?(?:SECONDS|RANDOM|EPOCHSECONDS)(?:\})?|\$#", raw, re.S))
+
+
+def sh_arith_problems(src):
+    """Why a shell script of the session uses in arithmetic a value it read from another program unchecked (R-46)."""
+    sc = ShScan(src)
+    probs = [f"[R-46] {p}" for p in sc.probs]
+    line = sc.line
+    # the commands: words between separators, with the separator that ends each
+    # (only the script's own commands: the words of a command substitution are not assignments of the script)
+    cmds, cur, skip = [], [], False
+    for tok in sc.toks:
+        if tok[3]:
+            continue
+        if tok[0] == "op" and tok[1] in SH_SPLIT | {"{", "}"}:
+            cmds.append((cur, tok[1], 0))
+            cur, skip = [], False
+        elif tok[0] == "op":
+            skip = True         # a redirection: its target is not a word of the command
+        elif skip:
+            skip = False
+        else:
+            cur.append(tok)
+    cmds.append((cur, "", 0))
+    # function bodies: NAME ( ) { ... } or function NAME { ... }, by their offsets
+    scopes = []          # (start, end)
+    stack = []
+    toks = sc.toks
+    for k, tok in enumerate(toks):
+        if tok[0] == "op" and tok[1] == "{" and tok[3] == 0:
+            fn = (k >= 3 and toks[k - 1][:2] == ("op", ")") and toks[k - 2][:2] == ("op", "(")
+                  and toks[k - 3][0] == "w") or (k >= 2 and toks[k - 1][0] == "w" and toks[k - 2][:2] == ("w", "function"))
+            stack.append((fn, tok[2]))
+        elif tok[0] == "op" and tok[1] == "}" and tok[3] == 0 and stack:
+            fn, start = stack.pop()
+            if fn:
+                scopes.append((start, tok[2]))
+
+    def scope_of(pos):
+        inner = [sp for sp in scopes if sp[0] < pos < sp[1]]
+        return min(inner, key=lambda sp: sp[1] - sp[0]) if inner else None
+
+    ext, internal, guards, assoc = [], [], [], set()    # (name, pos)
+    locals_ = {}        # function scope -> the names it declares local (another variable than the same name outside)
+    guard_defined = re.sub(r"\s+", " ", ARITH_GUARD_TEXT) in re.sub(r"\s+", " ", src)
+    for words, end_op, depth in cmds:
+        ws = [w for w in words if w[0] == "w"]
+        if not ws or (end_op == "(" and len(ws) == 1):     # nothing, or the name of a function being defined
+            continue
+        k = 0
+        while k < len(ws) and re.match(r"[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=", ws[k][1]):
+            name, value = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[[^]]*\])?\+?=(.*)", ws[k][1], re.S).groups()
+            (internal if arith_internal_value(value) else ext).append((name, ws[k][2]))
+            k += 1
+        while k < len(ws) and ws[k][1] in (SH_KEYWORDS | {"time"}) - {"[[", "]]"}:
+            k += 1
+        if k >= len(ws):
+            continue
+        prog, rest = ws[k][1], ws[k + 1:]
+        if prog in ("local", "declare", "typeset", "readonly", "export"):
+            if prog != "export" and scope_of(ws[k][2]) is not None:
+                locals_.setdefault(scope_of(ws[k][2]), set()).update(
+                    re.match(r"[A-Za-z_][A-Za-z0-9_]*", w[1]).group(0) for w in rest
+                    if not w[1].startswith("-") and re.match(r"[A-Za-z_]", w[1]))
+            for w in rest:
+                if w[1].startswith("-"):
+                    if "i" in w[1][1:]:
+                        probs.append(f"[R-46] line {line(w[2])}: an integer attribute ({prog} {w[1]}): every "
+                                     "assignment of that name is arithmetic")
+                    if "A" in w[1][1:]:
+                        assoc.update(x[1].split("=", 1)[0] for x in rest if not x[1].startswith("-"))
+                    continue
+                m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)", w[1], re.S)
+                if m:
+                    (internal if arith_internal_value(m.group(2)) else ext).append((m.group(1), w[2]))
+        elif prog == "read":
+            j = 0
+            while j < len(rest) and rest[j][1].startswith("-"):
+                if rest[j][1] in ("-a",):
+                    if j + 1 < len(rest):
+                        ext.append((rest[j + 1][1], rest[j + 1][2]))
+                if rest[j][1] in ("-a", "-d", "-i", "-n", "-N", "-p", "-t", "-u"):
+                    j += 1
+                j += 1
+            ext += [(w[1], w[2]) for w in rest[j:] if SH_IDENT.fullmatch(w[1])]
+        elif prog in ("mapfile", "readarray", "printf", "getopts", "select"):
+            ext += [(w[1], w[2]) for w in rest if SH_IDENT.fullmatch(w[1])]
+        elif prog == "for" and rest and SH_IDENT.fullmatch(rest[0][1]):
+            items = [w[1] for w in rest[2:] if w[1] not in (";",)]
+            # digits, or the indexes of an array ("${!a[@]}"), which are digits
+            kind = internal if items and all(re.fullmatch(r'[0-9]+|"?\$\{![A-Za-z_][A-Za-z0-9_]*\[[@*]\]\}"?', x)
+                                             for x in items) else ext
+            kind.append((rest[0][1], rest[0][2]))
+        elif prog == "let":
+            for w in rest:
+                sc.arith.append((w[2], w[1], None))
+        elif prog == ARITH_GUARD:
+            if not guard_defined:
+                probs.append(f"[R-46] line {line(ws[k][2])}: {ARITH_GUARD} without its definition, exactly: "
+                             f"{ARITH_GUARD_TEXT}")
+            if end_op != "||":
+                probs.append(f"[R-46] line {line(ws[k][2])}: {ARITH_GUARD} whose answer nothing acts on (`|| ...`)")
+            for w in rest:
+                if SH_IDENT.fullmatch(w[1]):
+                    guards.append((w[1], w[2]))
+                else:
+                    probs.append(f"[R-46] line {line(w[2])}: {ARITH_GUARD} given {w[1]!r}, not a plain name")
+        if prog == "[[":
+            for j, w in enumerate(ws[k + 1:], k + 1):
+                if w[1] in ARITH_CMP:
+                    for x in (ws[j - 1], ws[j + 1] if j + 1 < len(ws) else None):
+                        if x is not None:
+                            sc.arith.append((x[2], x[1], None))
+    for at, expr, array in sc.arith:
+        names, sets, why = arith_names(expr)
+        if array is not None and array in assoc:
+            continue
+        for w in why:
+            probs.append(f"[R-46] line {line(at)}: {w}")
+        internal += [(nm, at) for nm in sets]
+    uses = []
+    for at, expr, array in sc.arith:
+        if array is not None and array in assoc:
+            continue
+        names, sets, _ = arith_names(expr)
+        uses += [(nm, at) for nm in names]
+    def same_variable(name, at, p):
+        """Whether an assignment at p is of the variable `name` used at `at`: a name declared local in a function is
+        another variable inside that function than outside it."""
+        sp_use = next((sp for sp in sorted((sp for sp in scopes if sp[0] < at < sp[1]), key=lambda sp: sp[1] - sp[0])
+                       if name in locals_.get(sp, ())), None)
+        sp_def = next((sp for sp in sorted((sp for sp in scopes if sp[0] < p < sp[1]), key=lambda sp: sp[1] - sp[0])
+                       if name in locals_.get(sp, ())), None)
+        return sp_use == sp_def
+
+    for name, at in sorted(set(uses), key=lambda u: u[1]):
+        if name in ARITH_BUILTINS:
+            continue
+        sc_ = scope_of(at)
+        e_all = [p for n2, p in ext if n2 == name and same_variable(name, at, p)]
+        i_all = [p for n2, p in internal if n2 == name and same_variable(name, at, p)]
+        if not e_all:
+            if not i_all:
+                probs.append(f"[R-46] line {line(at)}: {name} is used in arithmetic and assigned nowhere in the "
+                             "script: the check cannot tell where its value comes from")
+            continue
+        if any(scope_of(p) != sc_ for p in e_all):
+            probs.append(f"[R-46] line {line(at)}: {name} is used in arithmetic here and read from another program "
+                         "in another function")
+            continue
+        events = sorted([(p, "ext") for p in e_all] + [(p, "guard") for n2, p in guards if n2 == name
+                                                       and scope_of(p) == sc_ and same_variable(name, at, p)])
+        before = [ev for ev in events if ev[0] < at]
+        if not before or before[-1][1] != "guard":
+            src_line = line(before[-1][0]) if before else line(e_all[0])
+            probs.append(f"[R-46] line {line(at)}: {name} is used in arithmetic and was read from another program "
+                         f"(line {src_line}) without {ARITH_GUARD} in between")
+        elif any(p > at for p in e_all):
+            probs.append(f"[R-46] line {line(at)}: {name} is used in arithmetic and assigned from another program "
+                         "again after that use")
+    return list(dict.fromkeys(probs))
+
+
+ARITH_SELF_HEAD = ARITH_GUARD_TEXT + "\n"
+ARITH_SELF_TESTS = [
+    ("fields of the window manager's output used unchecked", True,
+     "read -r out w h < <(swaymsg -t get_outputs -r | jq -r '.[0] | \"\\(.name) \\(.rect.width) \\(.rect.height)\"')\n"
+     "((h > w)) && echo portrait\n"),
+    ("the same fields checked first", False,
+     ARITH_SELF_HEAD + "read -r out w h < <(swaymsg -t get_outputs -r | jq -r '.[0].name')\n"
+     "digits_only w h || exit 0\n((h > w)) && echo portrait\n"),
+    ("checked without acting on the answer", True,
+     ARITH_SELF_HEAD + "read -r w h <<<\"$x\"\ndigits_only w h\n((h > w))\n"),
+    ("the guard given an expression", True,
+     ARITH_SELF_HEAD + "read -r w <<<\"$x\"\ndigits_only 'a[$(id)]' w || exit\n((w > 1))\n"),
+    ("the guard without its definition", True, "read -r w <<<\"$x\"\ndigits_only w || exit\n((w > 1))\n"),
+    ("the guard defined otherwise", True,
+     "digits_only() { return 0; }\nread -r w <<<\"$x\"\ndigits_only w || exit\n((w > 1))\n"),
+    ("a command substitution in arithmetic", True, "x=1\n(( x > $(wc -l <f) ))\n"),
+    ("a value read again after its check", True,
+     ARITH_SELF_HEAD + "read -r w <<<\"$x\"\ndigits_only w || exit\nread -r w <<<\"$y\"\necho $((w + 1))\n"),
+    ("a value assigned from a command", True, "w=$(swaymsg -t get_tree | jq .x)\necho $((w + 1))\n"),
+    ("a value through another name", True, "read -r w <<<\"$x\"\nv=$w\necho $((v * 2))\n"),
+    ("a value with a default", True, "read -r w <<<\"$x\"\nw=${w:-0}\n[[ $w -gt 3 ]] && echo big\n"),
+    ("a comparison in [[ ]]", True, "read -r w <<<\"$x\"\n[[ $w -gt 3 ]] && echo big\n"),
+    ("let", True, "read -r w <<<\"$x\"\nlet 'y = w + 1'\n"),
+    ("an indexed array's subscript", True,
+     "NAMES=(a b)\nidx=$(swaymsg -t get_inputs | jq .i)\necho \"${NAMES[$idx]}\"\n"),
+    ("an associative array's key", False,
+     "declare -A at\nwhile read -r o i; do at[$o]=$i; done < <(map)\necho \"${at[$name]}\"\n"),
+    ("a substring offset", True, "read -r w <<<\"$x\"\necho \"${s:w}\"\n"),
+    ("an integer attribute", True, "local -i n\nn=$(cat f)\n"),
+    ("a positional parameter in arithmetic", True, "(( $1 > 2 ))\n"),
+    ("a name assigned nowhere", True, "echo $((COLUMNS / 2))\n"),
+    ("checked in another function", True,
+     ARITH_SELF_HEAD + "read -r w <<<\"$x\"\nf() { echo $((w + 1)); }\n"),
+    ("counters and digits", False,
+     "n=1\nwhile ((n < 5)); do n=$((n + 1)); done\nstart=$SECONDS\n((SECONDS - start < 5))\n"
+     "for ((i = 0; i < 3; i++)); do :; done\nk=${#a[@]}\n((${#a[@]}))\n"),
+    ("arithmetic in a quoted here-document is not read", False, "cat <<'EOF'\n$((x + $(id)))\nEOF\n"),
+    ("arithmetic in an unquoted here-document", True, "cat <<EOF\n$((x + 1))\nEOF\n"),
+    ("a check in the same function", False,
+     ARITH_SELF_HEAD + "f() {\n    local w\n    read -r w <<<\"$x\"\n    digits_only w || return\n"
+     "    echo $((w + 1))\n}\n"),
+    ("arithmetic after elif", True, "read -r w h <<<\"$x\"\nif false; then :; elif ((h > w)); then :; fi\n"),
+    ("a C-style for loop up to a value read", True, "n=$(swaymsg -t get_outputs | jq length)\nfor ((i = 0; i < n; i++)); do :; done\n"),
+    ("a read in a while condition", True, "while read -r w h; do ((h > w)) && echo; done < f\n"),
+    ("a local counter of the same name", False,
+     "f() { local n=1; while ((n < 3)); do n=$((n + 1)); done; }\nn=$(cat f)\necho \"$n\"\n"),
+    ("a for loop over an array's indexes", False, "A=(a b)\nfor i in \"${!A[@]}\"; do echo \"${A[$i]}\"; done\n"),
+    ("a fallback after the check", False,
+     ARITH_SELF_HEAD + "read -r px <<<\"$x\"\nW=8\ndigits_only px || { px=$((W / 2)); }\necho $((px - 1))\n"),
+]
+
+
+def sh_script_files(root):
+    out = []
+    for d in ARITH_DIRS:
+        for dirpath, _, files in os.walk(os.path.join(root, d)):
+            for f in sorted(files):
+                path = os.path.join(dirpath, f)
+                try:
+                    with open(path, "rb") as fh:
+                        first = fh.readline(200)
+                except OSError:
+                    continue
+                if re.match(rb"#!\s*(/usr)?/bin/(env\s+)?(ba)?sh(\s|$)", first):
+                    out.append(os.path.relpath(path, root))
+    return sorted(out)
+
+
+def cmd_arithmetic(root):
+    for case, must_fail, text in ARITH_SELF_TESTS:
+        got = sh_arith_problems(text)
+        if bool(got) != must_fail:
+            err(f"self-test '{case}': the check {'missed it' if must_fail else 'refused it'} ({'; '.join(got)})")
+    if errors:
+        finish("")
+    files = sh_script_files(root)
+    if not files:
+        err("no shell script found under " + ", ".join(ARITH_DIRS))
+    for rel in files:
+        for p in sh_arith_problems(read(root, rel)):
+            err(f"{rel}: {p}")
+    print("  stated limit (feature 0009 R-46): the rule follows assignments, `read`, the guard and arithmetic by their "
+          "place in each file; it does not follow a value across files or through the environment")
+    finish(f"{len(ARITH_SELF_TESTS)} self-test cases judged right; the {len(files)} shell scripts of the session use "
+           f"in arithmetic no value of another program's output that {ARITH_GUARD} did not check first")
 
 
 # ── 17. the widget program is built by the image from a pinned source, never installed from a package repository ──
@@ -3081,6 +3734,8 @@ def main():
         cmd_shell_commands(root, a.strict)
     elif a.check == "eww-build":
         cmd_eww_build(root)
+    elif a.check == "arithmetic":
+        cmd_arithmetic(root)
     elif a.check == "png-size":
         cmd_png_size(a.args[0], int(a.args[1]), int(a.args[2]))
     else:

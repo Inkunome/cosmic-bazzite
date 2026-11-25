@@ -7,6 +7,8 @@
 #   screen  all outputs                output  the focused output
 #   copy    clipboard only             save    ~/Pictures/Screenshots + clipboard
 #   edit    open in swappy (annotate, then save or copy from there)
+# feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
+digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 set -u
 DIR="${XDG_PICTURES_DIR:-$HOME/Pictures}/Screenshots"
 
@@ -30,6 +32,7 @@ menu() {
 
 mode=${1:-area}; action=${2:-edit}; delay=0
 [[ ${3:-} == --delay ]] && delay=${4:-0}
+digits_only delay || delay=0
 mkdir -p "$DIR"
 file="$DIR/screenshot-$(date +%Y%m%d-%H%M%S).png"
 ((delay > 0)) && { notify-send -t $((delay * 1000)) "Screenshot" "in ${delay} s"; sleep "$delay"; }

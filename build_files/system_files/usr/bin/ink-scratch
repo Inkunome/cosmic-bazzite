@@ -6,6 +6,8 @@
 #   ink-scratch list        hidden windows as JSON (for the eww dock)
 #   ink-scratch watch       print `list` now and on every window/workspace event
 # Windows sent here carry the mark _ink_min so `cycle` can tell which one is shown.
+# feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
+digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 set -u
 MARK=_ink_min
 JQ_LIST='[.. | objects | select(.name? == "__i3_scratch") | .floating_nodes[]?
@@ -25,6 +27,7 @@ case "${1:-}" in
     cycle)
         t=$(tree)
         hidden=$(jq '[.. | objects | select(.name? == "__i3_scratch") | .floating_nodes[]?] | length' <<<"$t")
+        digits_only hidden || hidden=0
         # a shown scratchpad window = marked, but not sitting in the hidden list
         shown=$(jq -r --arg m "$MARK" '
             ([.. | objects | select(.name? == "__i3_scratch") | .floating_nodes[]? | .id]) as $h

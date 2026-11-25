@@ -203,6 +203,9 @@ fi
 step 17 "the widget program is built by the image from its pinned source, never installed from a package repository"
 needs python3 && check eww-build
 
+step 18 "no shell script of the session evaluates in arithmetic a value of another program's output unchecked (R-46)"
+needs python3 && check arithmetic
+
 if ((skipped)); then
     printf '\nall checks that could run passed; %d skipped (run with --strict to require every tool)\n' "$skipped"
 else

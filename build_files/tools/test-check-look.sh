@@ -12,7 +12,9 @@
 #   input-placeholder, unsafe-field, exceptions-are-exact, launcher-shell-string, broken-self-test-fails-the-check,
 #   strict-runs-the-command-rules, audio-cases-refused-by-the-general-rule, no-other-input-program
 # and, for the choices of T-4 that no requirement states: value-text, positional, lexical, pending-list; and the
-# binding lines check 7 accepts as removed (feature 0009 R-6, plan 0009 T-6): enter-binding-removals.
+# binding lines check 7 accepts as removed (feature 0009 R-6, plan 0009 T-6): enter-binding-removals. Added by plan
+# 0009 T-8: launcher-shell-string extended (R-31 as replaced: no shell at all), input-text-only-to-the-launcher (R-42),
+# stated-limit (R-43), ffi-declaration (finding L-4), arithmetic and arithmetic-on-window-manager-output (R-46).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -71,7 +73,7 @@ Y() { printf '%s' "$tmp/r/$EWW/eww.yuck"; }
 S() { printf '%s' "$tmp/r/$EWW/scripts/$1"; }
 # the nine commands as they were before plan 0009 T-3 converted them to "$1" (used by the case pending-list)
 unconvert() {
-    edit "$(Y)" 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ \"5%$1\"' 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}'
+    edit "$(Y)" '~/.config/eww/scripts/audio scroll \"$1\"' 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}'
     edit "$(Y)" 'audio set ${kind} \"$1\"' 'audio set ${kind} {}'
 }
 # the repository's files hold the nine commands converted since plan 0009 T-3
@@ -207,10 +209,24 @@ check exc
 refused "an exception for something else than a workspace or output name" '\[R-30\] the exception .*launcher.* is not a workspace or output name of finding 0008'
 
 case_ launcher-shell-string
+# R-31 as replaced on 2026-11-25: scripts/apps starts no shell at all, not even with a fixed command string
+SAY='[os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps"), "clear-message", text]'
 fresh_converted
-edit "$(S apps)" "'sleep 2.5; [ \"\$(eww get lmsg)\" = \"\$1\" ] && eww update lmsg=\"\"', \"sh\", text]" "'eww update lmsg=' + text]"
+edit "$(S apps)" "$SAY" "[\"sh\", \"-c\", 'sleep 2.5; [ \"\$(eww get lmsg)\" = \"\$1\" ] && eww update lmsg=\"\"', \"sh\", text]"
 check converted
-refused "scripts/apps starts sh -c with a string built at run time" 'scripts/apps: \[R-31\] line [0-9]+: starts a shell with a command string built at run time'
+refused "scripts/apps starts sh -c with a fixed string taking the text as \$1 (allowed before)" 'scripts/apps: \[R-31\] line [0-9]+: starts the shell sh'
+fresh_converted
+edit "$(S apps)" "$SAY" "[\"sh\", \"-c\", 'eww update lmsg=' + text]"
+check converted
+refused "scripts/apps starts sh -c with a string built at run time" 'scripts/apps: \[R-31\] line [0-9]+: starts the shell sh'
+fresh_converted
+edit "$(S apps)" "$SAY" '["/usr/bin/bash", "clear.sh", text]'
+check converted
+refused "scripts/apps starts bash on a script file" 'scripts/apps: \[R-31\] line [0-9]+: starts the shell /usr/bin/bash'
+fresh_converted
+edit "$(S apps)" '"dash"), "close"], timeout=10)' '"dash"), "close", sys.argv[-1]], timeout=10)'
+check converted
+refused "scripts/apps hands the shell script dash a value" 'scripts/apps: \[R-31\] line [0-9]+: hands the shell script dash a value built at run time'
 fresh_converted
 edit "$(S apps)" '["swaymsg", "-q", "mode", "launcher" if text else "launcher-pinned"]' '["swaymsg", "exec", text]'
 check converted
@@ -441,6 +457,136 @@ cp "$root/$SWAY" "$tmp/s/$SWAY"
 edit "$tmp/s/$SWAY" 'bindsym $mod+Shift+Return exec $term' 'bindsym $mod+Shift+Return exec foot'
 sway_check
 refused "the session's terminal binding changed" 'binding gone or changed: bindsym \$mod\+Shift\+Return exec \$term'
+# finding L-6 of the re-check T-7: the two lines are dropped only inside the launcher's two modes; the same line outside
+# them, in the base, is a binding like any other, and its removal is refused
+cp "$tmp/s/$SWAY" "$tmp/s.base"
+git -C "$tmp/s" show HEAD:"$SWAY" >"$tmp/s/$SWAY"
+printf 'bindsym Return exec ~/.config/eww/scripts/apps accept\n' >>"$tmp/s/$SWAY"
+git -C "$tmp/s" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qam 'base with the line outside the modes'
+cp "$root/$SWAY" "$tmp/s/$SWAY"
+sway_check
+refused "the line removed outside the launcher's modes" 'binding gone or changed: bindsym Return exec ~/.config/eww/scripts/apps accept'
+
+case_ input-text-only-to-the-launcher
+# R-42: in the widget files an input's text goes only to the launcher's script, as one word after search or run
+for form in '~/.config/eww/scripts/audio set sink \"$1\"' '~/.config/eww/scripts/apps launch \"$1\"' \
+            '~/.config/eww/scripts/apps search \"x$1\"' '~/.config/eww/scripts/apps search \"$1\" \"$1\"' \
+            '~/.config/eww/scripts/apps search \"$2\"' '~/.config/eww/scripts/dash close'; do
+    fresh_converted
+    edit "$(Y)" "$SEARCH" "$form\"" 1
+    check converted
+    refused "the search field's command: $form" 'eww\.yuck:500: :onchange of \(input\) in widget launcher: \[R-42\]'
+done
+fresh_converted
+edit "$(Y)" ':onaccept "setsid -f ~/.config/eww/scripts/apps run \"$1\"")' ':onaccept "setsid -f ~/.config/eww/scripts/apps search \"$1\"")' 1
+check converted
+accepted "Enter's command handing the text to search (the other allowed word)"
+
+case_ stated-limit
+# R-43: the check prints what it does not read
+fresh_converted
+check converted
+if ((rc == 0)) && grep -q "stated limit (feature 0009 R-43): .*does not read the session's other scripts, which receive no text of an input and no token, nor the programs that produce the fields declared safe" "$tmp/out"
+then ok "the check prints its stated limit"; else no "no stated limit printed (status $rc)"; fi
+
+case_ ffi-declaration
+# finding L-4 of the re-check T-7: the foreign-function exception holds types only in a symbol's declaration
+fresh_converted
+edit "$(S apps)" '        info = new(name.encode("utf-8"))' '        t = ctypes.c_void_p
+        t.from_address(0)
+        info = new(name.encode("utf-8"))'
+check converted
+refused "a ctypes type bound to a name" 'scripts/apps: \[R-31\] line [0-9]+: ctypes\.c_void_p outside the declaration'
+fresh_converted
+edit "$(S apps)" 'get.restype, get.argtypes = ctypes.c_char_p, [ctypes.c_void_p]' 'get.restype, get.argtypes = os.fsdecode, [ctypes.c_void_p]'
+check converted
+refused "a callable restype" 'scripts/apps: \[R-31\] line [0-9]+: get\.restype given something else than a declaration'
+fresh_converted
+edit "$(S apps)" 'new.restype, new.argtypes = ctypes.c_void_p, [ctypes.c_char_p]' 'new.restype, new.argtypes = ctypes.c_void_p, [Unknown]'
+check converted
+refused "a class in argtypes (its from_param would be called)" 'scripts/apps: \[R-31\] line [0-9]+: new\.argtypes given something else than a declaration'
+fresh_converted
+edit "$(S apps)" 'gio = ctypes.CDLL("libgio-2.0.so.0")' 'gio = ctypes.PyDLL("libgio-2.0.so.0")'
+check converted
+refused "another loader of the library" 'scripts/apps: \[R-31\] line [0-9]+: ctypes\.PyDLL, which the check does not allow'
+
+case_ arithmetic
+# R-46: the rule's own run on the repository, then a guard removed from each corrected script
+arith() { rc=0; python3 -I "$here/check-look.py" --root "$tmp/a" arithmetic >"$tmp/out" 2>&1 || rc=$?; }
+SF=build_files/system_files
+rm -rf "$tmp/a" && mkdir -p "$tmp/a/build_files" && cp -r "$root/$SF" "$tmp/a/$SF"
+arith
+accepted "the session's shell scripts as they are"
+if grep -q "stated limit (feature 0009 R-46)" "$tmp/out"; then ok "the rule prints its stated limit"; else no "no stated limit for R-46"; fi
+for spec in "etc/skel/.config/eww/scripts/winpill|    digits_only ox oy tx tw ty tl || { hide; return; }" \
+            "etc/skel/.config/eww/scripts/winpill|    digits_only ux uy || { hide; return; }" \
+            "etc/skel/.config/eww/scripts/wslayout|        digits_only aw ah || exit 0   # no size to place the picker in" \
+            "etc/skel/.config/eww/scripts/dash|    digits_only w h || { w=1; h=0; }   # a size that is not digits: the landscape layout" \
+            "etc/skel/.config/eww/scripts/screens|    digits_only n || n=0" \
+            "etc/skel/.config/eww/scripts/notifs|        digits_only marker || marker=0" \
+            "etc/skel/.config/eww/scripts/ewwguard|    digits_only n || n=0" \
+            "usr/bin/ink-layout|    digits_only idx || { echo \"?\"; return; }" \
+            "usr/bin/ink-scratch|        digits_only hidden || hidden=0" \
+            "usr/bin/ink-screenshot|digits_only delay || delay=0"; do
+    f=${spec%%|*}; line=${spec#*|}
+    rm -rf "$tmp/a" && mkdir -p "$tmp/a/build_files" && cp -r "$root/$SF" "$tmp/a/$SF"
+    edit "$tmp/a/$SF/$f" "$line
+" ""
+    arith
+    refused "the guard taken out of $f" "$SF/$f: \[R-46\] line [0-9]+: .* without digits_only in between"
+done
+rm -rf "$tmp/a" && mkdir -p "$tmp/a/build_files" && cp -r "$root/$SF" "$tmp/a/$SF"
+edit "$tmp/a/$SF/etc/skel/.config/eww/scripts/winpill" 'digits_only() { local v; for v; do case ${!v-} in' 'digits_only() { local v; for v; do case ${v-} in'
+arith
+refused "the guard's definition weakened" 'without its definition, exactly'
+rm -rf "$tmp/a"
+
+case_ arithmetic-on-window-manager-output
+# R-46: the two scripts that split the window manager's output into fields, run with an output whose name holds a space
+# and an arithmetic subscript that would create a marker file; the window manager, eww and the screens script are stubs
+wm_run() {   # wm_run SCRIPT ARG: the script of $2 (a checkout's scripts folder) run on the stubs; rc in $rc
+    local scripts=$1 arg=$2
+    rm -rf "$tmp/w" && mkdir -p "$tmp/w/bin" "$tmp/w/run" "$tmp/w/s"
+    cp "$scripts/winpill" "$scripts/wslayout" "$tmp/w/s/"
+    printf '#!/bin/sh\nexit 0\n' >"$tmp/w/s/screens"
+    printf '#!/bin/sh\nexit 0\n' >"$tmp/w/bin/eww"
+    cat >"$tmp/w/bin/swaymsg" <<EOF
+#!/bin/sh
+case "\$*" in
+    *get_tree*) cat "$tmp/w/tree.json" ;;
+    *get_outputs*) cat "$tmp/w/outputs.json" ;;
+    *get_workspaces*) echo '[]' ;;
+esac
+EOF
+    chmod +x "$tmp/w/bin/eww" "$tmp/w/bin/swaymsg" "$tmp/w/s/screens"
+    name="x 1 2 3 4 a[\$(>$tmp/w/marker)]"
+    python3 -I -c 'import json, sys
+name, d = sys.argv[1], sys.argv[2]
+leaf = {"pid": 1, "focused": True, "name": "t", "app_id": "a", "fullscreen_mode": 0, "layout": "none", "nodes": [],
+        "deco_rect": {"x": 0, "y": 0, "width": 100, "height": 20}, "rect": {"x": 0, "y": 0}}
+ws = {"type": "workspace", "layout": "tabbed", "focused": False, "rect": {"x": 0, "y": 0}, "nodes": [leaf]}
+out = {"type": "output", "name": name, "rect": {"x": 0, "y": 0}, "focused": False, "nodes": [ws]}
+json.dump({"nodes": [out]}, open(d + "/tree.json", "w"))
+json.dump([{"name": "x a[$(>" + d + "/marker)]", "focused": True, "active": True, "rect": {"width": 1920, "height": 1080}}],
+          open(d + "/outputs.json", "w"))' "$name" "$tmp/w"
+    rc=0
+    (cd "$tmp/w" && PATH="$tmp/w/bin:$PATH" XDG_RUNTIME_DIR="$tmp/w/run" timeout 20 bash "$tmp/w/s/$3" "$arg" >/dev/null 2>&1) || rc=$?
+}
+for script in winpill wslayout; do
+    arg=show; [[ $script == wslayout ]] && arg=pop
+    wm_run "$root/$EWW/scripts" "$arg" "$script"
+    if [[ -e $tmp/w/marker ]]; then no "$script $arg ran the subscript of an output name holding a space"
+    else ok "$script $arg: an output name holding a space runs nothing (status $rc)"; fi
+done
+if [[ -n ${OLD_SCRIPTS:-} ]]; then   # the same on the scripts before plan 0009 T-8, to see the test fail there
+    for script in winpill wslayout; do
+        arg=show; [[ $script == wslayout ]] && arg=pop
+        wm_run "$OLD_SCRIPTS" "$arg" "$script"
+        if [[ -e $tmp/w/marker ]]; then ok "before T-8: $script $arg ran the subscript (the defect this case guards)"
+        else no "before T-8: $script $arg did not run the subscript, so this case shows nothing"; fi
+    done
+fi
+rm -rf "$tmp/w"
 
 echo
 if ((failures)); then

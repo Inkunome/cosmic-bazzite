@@ -8,6 +8,8 @@
 #   winpill prev|next   move the focused window to the previous / next workspace of its screen, or to a new one when
 #                       there is none that way (what the buttons run); `winpill new` always makes a new one
 #   winpill close       close the focused window (middle click on a button)
+# feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
+digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 here=$(readlink -f "$0"); dir=$(dirname "$here")
 GAP=12 H=26 CHAR=8 BW=28 SPACE=8   # height of a button, width of a letter, width of a button, space between a button and the title
 LAST="${XDG_RUNTIME_DIR:-/tmp}/ink-winpill.last"
@@ -44,9 +46,11 @@ show_now() {
         | "\($c[0].name) \($c[0].rect.x) \($c[0].rect.y) \($a.rect.x + $t.deco_rect.x) \($t.deco_rect.width) \(if $a.layout == "stacked" then $a.rect.y + $t.deco_rect.y else $a.rect.y end) \(($t | gt | length) * $cw)"')
     [[ -n $info ]] || { hide; return; }   # no title bar: no buttons
     read -r out ox oy tx tw ty tl <<<"$info"
+    digits_only ox oy tx tw ty tl || { hide; return; }
     # a layer surface is laid out inside the area the bar, strip and dock leave free: measure from the corner of that area
     # (the workspace rect starts one gap further in: outer 4 + inner 8 in the sway config)
     read -r ux uy < <(swaymsg -t get_workspaces -r | jq -r --arg o "$out" '[.[] | select(.output == $o and .visible)][0].rect | "\(.x) \(.y)"')
+    digits_only ux uy || { hide; return; }
     ox=$((ux - GAP)); oy=$((uy - GAP))
     y=$((ty - oy + (28 - H) / 2))
     # one button each side of the title shown in that tab, centred on the tab (the window's own title, or the group's)

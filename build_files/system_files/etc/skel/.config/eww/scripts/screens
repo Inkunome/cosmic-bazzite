@@ -4,6 +4,8 @@
 #   screens apply [--changed]   (re)open the right windows on every active output (--changed: only if the screens differ
 #                               from the last layout)
 #   screens watch   re-apply whenever outputs change (plug, unplug, rotate)
+# feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
+digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 here=$(readlink -f "$0")
 SIG="${XDG_RUNTIME_DIR:-/tmp}/ink-screens.sig"
 
@@ -18,6 +20,7 @@ probe() {
     local n i before o
     count() { swaymsg -t get_outputs -r | jq -r '.[] | select(.active) | "\(.name) \([.layer_shell_surfaces[]? | select(.namespace == "ink-dock")] | length)"'; }
     n=$(swaymsg -t get_outputs -r | jq '[.[] | select(.active)] | length')
+    digits_only n || n=0
     for ((i = 0; i < n; i++)); do
         before=$(count)
         eww open clock-big --id probe --arg "mon=$i" >/dev/null 2>&1
@@ -70,6 +73,7 @@ apply() {
     while read -r o i; do at[$o]=$i; done < <(map)
     swaymsg -t get_outputs -r | jq -r '[.[] | select(.active)] | to_entries[] | "\(.key) \(.value.rect.width) \(.value.rect.height) \(.value.name)"' |
     while read -r idx w h name; do
+        digits_only w h || { w=1; h=0; }   # a size that is not digits: the landscape layout
         mon=${at[$name]:-$idx}   # (the probe failed: fall back on the position)
         if ((h > w)); then eww open dock --id "dock-$idx" --arg "mon=$mon"; eww open clock-big --id "clock-$idx" --arg "mon=$mon"; eww open ws-dock --id "wsd-$idx" --arg "mon=$mon" --arg "out=$name"
         else eww open bar --id "bar-$idx" --arg "mon=$mon" --arg "out=$name"; eww open strip --id "strip-$idx" --arg "mon=$mon"; fi

@@ -5,6 +5,8 @@
 #   wslayout win h|v|t|s  the focused window gets its own group with that layout
 #   wslayout pointer OUTPUT MONITOR   print the pointer position (x y) in the coordinates of that screen's free area
 #   wslayout close        close the picker
+# feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
+digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 here=$(readlink -f "$0"); dir=$(dirname "$here")
 
 win_layout() {
@@ -37,9 +39,10 @@ case "${1:-pop}" in
         # the size of the free area (what the bar, strip and dock leave): the workspace rect plus its gaps
         read -r aw ah < <(swaymsg -t get_workspaces -r | jq -r --arg o "$out" '[.[] | select(.output == $o and .visible)][0].rect | "\(.width + 24) \(.height + 24)"')
         aw=${aw:-$w}; ah=${ah:-$h}
+        digits_only aw ah || exit 0   # no size to place the picker in
         PW=600 PH=240
         px=${px%.*}; py=${py%.*}
-        [[ -n $px && -n $py ]] || { px=$((aw / 2)); py=$((ah / 2 - PH / 2)); }
+        digits_only px py || { px=$((aw / 2)); py=$((ah / 2 - PH / 2)); }
         x=$((px - PW / 2)); ((x < 8)) && x=8; ((x > aw - PW - 8)) && x=$((aw - PW - 8))
         y=$((py + 14)); ((y + PH > ah - 8)) && y=$((py - PH - 14)); ((y < 8)) && y=8
         eww open layoutpop-ptr --arg "mon=$mon" --pos "${x}x${y}" >/dev/null 2>&1
