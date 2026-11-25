@@ -36,7 +36,8 @@ open_kind() {
         fi
     fi
     if [[ $kind == launcher ]]; then
-        eww update query="" results="[]" sel=0
+        # a new generation with the reset: `apps run` starts nothing from a list read across a push (feature 0009 R-6)
+        eww update query="" results="[]" sel=0 "qgen=open-$$-$RANDOM$RANDOM"
         "$here/apps" pinned >/dev/null
     fi
     # the focused output, and the eww monitor index that lands on it (GDK does not always list the monitors in sway's order)

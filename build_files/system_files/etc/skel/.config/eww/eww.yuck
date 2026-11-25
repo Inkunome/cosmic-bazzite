@@ -78,7 +78,7 @@
           (image :path "${EWW_CONFIG_DIR}/icons/${bat.icon}.svg" :image-width 24 :image-height 24)))
       (eventbox :timeout "10s" :onhover "~/.config/eww/scripts/popopen volpop vol ${mon} '~/.config/eww/scripts/audio sync'"
                 :onhoverlost "eww update vol_pill=false && ~/.config/eww/scripts/popclose volpop vol"
-                :onscroll "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ \"5%$1\""
+                :onscroll "~/.config/eww/scripts/audio scroll \"$1\""
                 :onclick "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
         (box :class "pill vol ${sink.muted ? 'muted' : ''}" :tooltip {sink.muted ? "muted" : "volume ${sink.vol}%"}
           (image :path {"${EWW_CONFIG_DIR}/icons/" + (sink.muted ? "vol-muted" : sink.vol < 34 ? "vol-low" : "vol-high") + ".svg"}
@@ -463,7 +463,7 @@
   :namespace "ink-pop"
   (calbox))
 
-(defwidget app-tile [id name icon initial selected docked]
+(defwidget app-tile [id name ltext icon initial selected docked]
   (button :timeout "10s" :class "app-tile ${selected ? 'selected' : ''} ${docked ? 'docked' : ''}"
           :tooltip "${name}  (right-click: pin / unpin, middle-click: add to / remove from the dock)"
           :onclick "~/.config/eww/scripts/apps launch ${id}"
@@ -473,9 +473,9 @@
       (box :class "app-icon" :halign "center"
         (image :visible {icon != ""} :path {icon} :image-width 40 :image-height 40)
         (label :visible {icon == ""} :class "app-initial" :text initial))
-      (label :class "dim" :limit-width 10 :text name))))
+      (label :class "dim" :limit-width 10 :text ltext))))
 
-(defwidget result-row [id name icon initial pinned selected docked]
+(defwidget result-row [id name ltext icon initial pinned selected docked]
   (button :timeout "10s" :class "result ${selected ? 'selected' : ''}" :onclick "~/.config/eww/scripts/apps launch ${id}"
           :tooltip "right-click: pin / unpin, middle-click: add to / remove from the dock"
           :onrightclick "~/.config/eww/scripts/apps toggle-pin ${id}"
@@ -484,7 +484,7 @@
       (box :class "app-icon-sm"
         (image :visible {icon != ""} :path {icon} :image-width 28 :image-height 28)
         (label :visible {icon == ""} :class "app-initial" :text initial))
-      (label :halign "start" :hexpand true :limit-width 50 :text name)
+      (label :halign "start" :hexpand true :limit-width 50 :text ltext)
       (label :class "dim" :text {(pinned ? "pinned  " : "") + (docked ? "dock" : "")}))))
 
 
@@ -511,7 +511,7 @@
     (box :orientation "v" :space-evenly false :vexpand true
       (box :orientation "v" :space-evenly false :spacing 4 :visible {query != ""}
         (for r in results
-          (result-row :id {r.q} :name {r.name} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
+          (result-row :id {r.q} :name {r.name} :ltext {r.ltext} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
         (label :class "dim" :halign "start" :visible {arraylength(results) == 0} :text "no application found"))
       (box :orientation "v" :space-evenly false :spacing 12 :visible {query == ""}
         (label :class "pop-title" :halign "start" :text "pinned")
@@ -520,11 +520,11 @@
           (box :spacing 6 :halign "start"
             (for a in pinned
               (box :visible {a.idx < 4}
-                (app-tile :id {a.q} :name {a.name} :icon {a.icon} :initial {a.initial} :docked {a.docked} :selected {a.idx == sel}))))
+                (app-tile :id {a.q} :name {a.name} :ltext {a.ltext} :icon {a.icon} :initial {a.initial} :docked {a.docked} :selected {a.idx == sel}))))
           (box :spacing 6 :halign "start" :visible {arraylength(pinned) > 4}
             (for a in pinned
               (box :visible {a.idx >= 4}
-                (app-tile :id {a.q} :name {a.name} :icon {a.icon} :initial {a.initial} :docked {a.docked} :selected {a.idx == sel})))))
+                (app-tile :id {a.q} :name {a.name} :ltext {a.ltext} :icon {a.icon} :initial {a.initial} :docked {a.docked} :selected {a.idx == sel})))))
         (label :class "dim hint" :halign "start" :text "right-click: pin or unpin   ·   middle-click: add to or remove from the dock")))))
 
 (defwidget launcher-long []
@@ -539,13 +539,13 @@
     (label :class "lmsg" :halign "start" :visible {lmsg != ""} :text lmsg)
     (box :orientation "v" :space-evenly false :spacing 4 :visible {query != ""}
       (for r in results
-        (result-row :id {r.q} :name {r.name} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
+        (result-row :id {r.q} :name {r.name} :ltext {r.ltext} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
       (label :class "dim" :halign "start" :visible {arraylength(results) == 0} :text "no application found"))
     (scroll :vscroll true :hscroll false :vexpand true :visible {query == ""}
       (box :orientation "v" :space-evenly false :spacing 2
         (label :class "pop-title" :halign "start" :text "pinned")
         (for a in pinned
-          (result-row :id {a.q} :name {a.name} :icon {a.icon} :initial {a.initial} :pinned false :docked {a.docked} :selected {a.idx == sel}))))))
+          (result-row :id {a.q} :name {a.name} :ltext {a.ltext} :icon {a.icon} :initial {a.initial} :pinned false :docked {a.docked} :selected {a.idx == sel}))))))
 
 (defwindow launcher-wide [mon]
   :monitor mon
