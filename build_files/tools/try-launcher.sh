@@ -19,6 +19,16 @@
 #            the real terminal chooser (xdg-terminal-exec) from the list the checkout ships for the image
 #   item 5   pinned and dock files holding lines that name no application, bytes that are not UTF-8 and a very long
 #            line: the launcher, the dock and the strip still work, and only the line naming an application is used
+#   item 6   (R-6) two Returns close together, and Return then Escape, with the selection moved: at most the selected
+#            entry starts, once
+#   item 7   (R-44) a pin written to a plain list file replaces it by a rename, its mode kept; a list file that is a link
+#            is not written, and the launcher says the list is managed elsewhere
+#   item 8   (R-45) the bar's volume scroll, its command from the session's eww.yuck run as the widget program runs it
+#            (`/bin/sh -c COMMAND eww up|down`) on a recorder of wpctl: one step of 5 % up, one down, within 100 %; the
+#            scroll event itself is not produced (the headless session has no pointer)
+#   item 9   (R-22) a name holding a backslash followed by a letter: the launcher's labels and its confirmation line are
+#            given it with each backslash doubled (eww's label reads backslash sequences), its tooltip as it is; with
+#            --shot FILE, FILE-names.png shows it drawn
 #
 # Where it may run: only in a session in which no eww daemon runs (it refuses to start otherwise, so that it never adds
 # a daemon beside a desktop's own) and whose HOME is not the account's home (the passwd entry's), because it starts the
@@ -97,6 +107,7 @@ trap cleanup EXIT
 cat >"$dir/rec.sh" <<EOF
 #!/bin/sh
 label=\$1
+printf 'x\n' >>"$dir/rec/\$label.n"
 cat /proc/\$PPID/comm >"$dir/rec/\$label.parent" 2>/dev/null
 printf '%s\0' "\$@" >"$dir/rec/\$label.tmp" && printf '%s' "\$PWD" >"$dir/rec/\$label.pwd" && mv "$dir/rec/\$label.tmp" "$dir/rec/\$label"
 EOF
@@ -387,8 +398,98 @@ done
 [[ $(cat "$INK/pinned" "$INK/dock" | sha256sum) == "$lists_sum" ]] || why+=("a list file was changed")
 result "5 (pinned and dock files with lines naming nothing, bytes that are not UTF-8, a 300,000-character line)" "${why[@]}"
 
+# ── item 6: two Returns close together, Return then Escape ──
+why=()
+entry "qxtry-k1" "${E}Name=Qxk one\nExec=$REC qxk1\n"
+entry "qxtry-k2" "${E}Name=Qxk two\nExec=$REC qxk2\n"
+entry "qxtry-k3" "${E}Name=Qxk three\nExec=$REC qxk3\n"
+sel_is() { [[ $(eww get sel 2>/dev/null) == "$1" ]]; }
+starts() { cat "$dir"/rec/qxk*.n 2>/dev/null | wc -l; }
+started_labels() { for f in "$dir"/rec/qxk*.n; do [[ -e $f ]] && basename "$f" .n; done | tr '\n' ' '; }
+more_than() { (($(starts) > $1)); }
+# press KEYS... with the selection moved DOWN times; EXPECTED is the label of the selected entry
+press_case() {
+    local what=$1 down=$2 expected=$3; shift 3
+    rm -f "$dir"/rec/qxk*
+    search "qxk" "Qxk one" "Qxk three" "Qxk two" || { close_launcher; return; }
+    local k
+    for ((k = 0; k < down; k++)); do keys -k Down; done
+    until_ "$W" sel_is "$down" || { why+=("$what: the selection did not move to $down"); close_launcher; return; }
+    wtype -d 20 -k Shift_L -s 100 "$@"
+    until_ "$W" launcher_closed || why+=("$what: the launcher stayed open")
+    until_ 10 more_than 0 || true
+    # a second start, if one were coming, comes within a few seconds of the first
+    until_ 5 more_than 1 && why+=("$what: $(starts) starts ($(started_labels)), not one")
+    [[ $(started_labels) == "$expected " || $(started_labels) == "" ]] \
+        || why+=("$what: started [$(started_labels)], not the selected $expected")
+    close_launcher
+}
+press_case "two Returns 20 ms apart" 1 qxk3 -k Return -k Return
+[[ $(started_labels) == "qxk3 " ]] || why+=("two Returns: the selected entry did not start")
+press_case "Return then Escape" 2 qxk2 -k Return -k Escape
+result "6 (two Returns close together, and Return then Escape: at most the selected entry, once)" "${why[@]}"
+
+# ── item 7: list files written through a rename, and a list that is a link ──
+why=()
+for l in pinned dock; do [[ -L $INK/$l || -e $INK/$l ]] && rm -f -- "$INK/$l"; done
+printf 'qxtry-k1\n' >"$INK/pinned"
+chmod 0640 "$INK/pinned"
+ino=$(stat -c %i "$INK/pinned")
+"$CFG/scripts/apps" toggle-pin qxtry-k2 >/dev/null 2>&1 || why+=("apps toggle-pin failed on a plain file")
+[[ $(cat "$INK/pinned") == $'qxtry-k1\nqxtry-k2' ]] || why+=("the pinned file holds [$(tr '\n' '|' <"$INK/pinned")]")
+[[ $(stat -c %i "$INK/pinned") != "$ino" ]] || why+=("the pinned file was rewritten in place, not replaced")
+[[ $(stat -c %a "$INK/pinned") == 640 ]] || why+=("the pinned file's mode is $(stat -c %a "$INK/pinned"), not 640")
+others=$(find "$INK" -mindepth 1 -maxdepth 1 ! -name pinned ! -name dock | head -n3)
+[[ -z $others ]] || why+=("files left beside the list: $others")
+printf 'qxtry-k1\n' >"$dir/managed-pinned"
+rm -f -- "$INK/pinned"
+ln -s "$dir/managed-pinned" "$INK/pinned"
+"$CFG/scripts/apps" toggle-pin qxtry-k2 >/dev/null 2>&1 || true
+[[ -L $INK/pinned && $(readlink "$INK/pinned") == "$dir/managed-pinned" ]] || why+=("the link was replaced")
+[[ $(cat "$dir/managed-pinned") == "qxtry-k1" ]] || why+=("the file behind the link was changed")
+lmsg_is() { [[ $(eww get lmsg 2>/dev/null) == "$1" ]]; }
+until_ "$W" lmsg_is "the pinned list is managed elsewhere: it was not changed" \
+    || why+=("the confirmation line says [$(eww get lmsg 2>/dev/null)]")
+rm -f -- "$INK/pinned"
+result "7 (a list file replaced by a rename with its mode; a list file that is a link left alone, and said so)" "${why[@]}"
+
+# ── item 8: the bar's volume scroll ──
+why=()
+mkdir -p "$dir/stub"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/wpctl.log"\n' "$dir" >"$dir/stub/wpctl"
+chmod 0755 "$dir/stub/wpctl"
+scroll_cmd=$(python3 -I -c 'import re, sys
+s = open(sys.argv[1]).read()
+m = re.findall(r":onscroll \"((?:[^\"\\]|\\.)*)\"", s)
+print(re.sub(r"\\(.)", r"\1", m[0]) if len(m) == 1 else "")' "$CFG/eww.yuck")
+[[ -n $scroll_cmd ]] || why+=("no single :onscroll command in eww.yuck")
+for d in up down; do
+    rm -f "$dir/wpctl.log"
+    (cd "$HOME" && PATH="$dir/stub:$PATH" HOME="$HOME" /bin/sh -c "$scroll_cmd" eww "$d") >/dev/null 2>&1 || true
+    want="set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%$([[ $d == up ]] && echo + || echo -)"
+    [[ $(cat "$dir/wpctl.log" 2>/dev/null) == "$want" ]] || why+=("scroll $d: wpctl got [$(tr '\n' '|' <"$dir/wpctl.log" 2>/dev/null)], not [$want]")
+done
+result "8 (the bar's volume scroll: 5 % up, 5 % down, within 100 %; command run as eww runs it, no pointer event)" "${why[@]}"
+
+# ── item 9: a name holding a backslash and a letter ──
+why=()
+BS_NAME='Qxl a\nb \q end'
+entry "qxtry-bs" "${E}Name=Qxl a\\\\nb \\\\q end\nExec=$REC qxl\n"
+search "qxl" "$BS_NAME" || true
+fields=$(eww get results 2>/dev/null | python3 -I -c 'import json, sys
+e = json.load(sys.stdin)[0]
+print(e["name"]); print(e["ltext"]); print(e["initial"])' 2>/dev/null) || fields=""
+[[ $fields == "$BS_NAME"$'\n''Qxl a\\nb \\q end'$'\n''Q' ]] || why+=("pushed [${fields//$'\n'/|}]")
+if [[ -n $shot ]] && command -v grim >/dev/null; then grim "${shot%.png}-names.png" && echo "note item 9: screenshot ${shot%.png}-names.png"; fi
+"$CFG/scripts/apps" toggle-pin qxtry-bs >/dev/null 2>&1 || true
+until_ "$W" lmsg_is 'pinned Qxl a\\nb \\q end to the launcher' || why+=("the confirmation line holds [$(eww get lmsg 2>/dev/null)]")
+if [[ -n $shot ]] && command -v grim >/dev/null; then grim "${shot%.png}-confirm.png"; fi
+close_launcher
+rm -f -- "$INK/pinned"
+result "9 (a name with a backslash and a letter: labels given it with the backslash doubled, so drawn as written)" "${why[@]}"
+
 if ((fails)); then
-    echo "$fails of 5 items failed"
+    echo "$fails of 9 items failed"
     exit 1
 fi
-echo "all 5 items passed"
+echo "all 9 items passed"
