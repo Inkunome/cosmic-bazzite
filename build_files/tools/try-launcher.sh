@@ -98,6 +98,7 @@ cleanup() {
         [[ -e $dir/saved/$l ]] && mv -- "$dir/saved/$l" "$INK/$l"
     done
     wl-copy --clear >/dev/null 2>&1
+    [[ -e $CFG/scripts/apps.qxtry-real ]] && mv -f -- "$CFG/scripts/apps.qxtry-real" "$CFG/scripts/apps"
     rm -rf -- "$dir"
 }
 trap cleanup EXIT
@@ -415,18 +416,25 @@ press_case() {
     local k
     for ((k = 0; k < down; k++)); do keys -k Down; done
     until_ "$W" sel_is "$down" || { why+=("$what: the selection did not move to $down"); close_launcher; return; }
-    wtype -d 20 -k Shift_L -s 100 "$@"
+    rm -f "$dir/calls"
+    wtype -d 20 -k Shift_L -s 100 "$@" -s 150 -k End
     until_ "$W" launcher_closed || why+=("$what: the launcher stayed open")
     until_ 10 more_than 0 || true
     # a second start, if one were coming, comes within a few seconds of the first
     until_ 5 more_than 1 && why+=("$what: $(starts) starts ($(started_labels)), not one")
     [[ $(started_labels) == "$expected " || $(started_labels) == "" ]] \
         || why+=("$what: started [$(started_labels)], not the selected $expected")
+    echo "note item 6: $what: $(grep -c '^run ' "$dir/calls" 2>/dev/null) Enter commands reached the launcher's script, $(starts) start(s): $(started_labels)"
     close_launcher
 }
+# the presses that reach the launcher's script are counted: its file is wrapped for this item, and put back
+mv -- "$CFG/scripts/apps" "$CFG/scripts/apps.qxtry-real"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/calls"\nexec "$(dirname "$0")/apps.qxtry-real" "$@"\n' "$dir" >"$CFG/scripts/apps"
+chmod 0755 "$CFG/scripts/apps"
 press_case "two Returns 20 ms apart" 1 qxk3 -k Return -k Return
 [[ $(started_labels) == "qxk3 " ]] || why+=("two Returns: the selected entry did not start")
 press_case "Return then Escape" 2 qxk2 -k Return -k Escape
+mv -f -- "$CFG/scripts/apps.qxtry-real" "$CFG/scripts/apps"
 result "6 (two Returns close together, and Return then Escape: at most the selected entry, once)" "${why[@]}"
 
 # ── item 7: list files written through a rename, and a list that is a link ──
