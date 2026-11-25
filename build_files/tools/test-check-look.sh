@@ -142,8 +142,8 @@ edit "$(Y)" ':onclick "~/.config/eww/scripts/apps launch ${id}"
 check converted
 refused "an application's name read directly by a command (app-tile)" 'in widget app-tile: \[R-29\] it reads pinned\[\]\.name'
 fresh_converted
-edit "$(Y)" '(result-row :id {r.q} :name {r.name} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
-        (label' '(result-row :id {r.name} :name {r.name} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
+edit "$(Y)" '(result-row :id {r.q} :name {r.name} :ltext {r.ltext} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
+        (label' '(result-row :id {r.name} :name {r.name} :ltext {r.ltext} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
         (label'
 check converted
 refused "an application's name given to the command through a parameter (result-row's id)" 'in widget result-row: \[R-29\] it reads results\[\]\.name'
@@ -239,7 +239,7 @@ refused "scripts/apps' wrapper turns its argument list into a shell string" 'scr
 fresh_converted
 edit "$(S apps)" '    run_quiet(argv)
 ' '    run_quiet(argv, shell=True)
-'
+' 1
 check converted
 refused "scripts/apps passes shell=True" 'scripts/apps: \[R-31\] line [0-9]+: shell= hands the command to a shell'
 fresh_converted
@@ -555,7 +555,7 @@ wm_run() {   # wm_run SCRIPT ARG: the script of $2 (a checkout's scripts folder)
 case "\$*" in
     *get_tree*) cat "$tmp/w/tree.json" ;;
     *get_outputs*) cat "$tmp/w/outputs.json" ;;
-    *get_workspaces*) echo '[]' ;;
+    *get_workspaces*) exit 1 ;;
 esac
 EOF
     chmod +x "$tmp/w/bin/eww" "$tmp/w/bin/swaymsg" "$tmp/w/s/screens"
