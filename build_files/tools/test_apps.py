@@ -844,6 +844,29 @@ class Search(Base):
         self.started_args("zqxtwice1")
         e.nothing_started(self)
 
+    def test_a_start_that_cannot_be_ordered_does_not_happen(self):
+        """R-6: one `run` at a time; a `run` that cannot have the lock that orders it with another one (held longer
+        than it waits) starts nothing, and the next press, once the lock is free, starts the selected entry."""
+        import fcntl
+        e = self.e
+        e.app("zqxlock", "Zqxlock")
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxlock")
+        fd = os.open(os.path.join(e.env["XDG_RUNTIME_DIR"], "ink-apps-run"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            e.clear_log()
+            t0 = time.time()
+            self.assertEqual(e.enter("zqxlock").returncode, 0)
+            self.assertGreaterEqual(time.time() - t0, 9)     # it waited for the lock (RUN_WAIT), then gave up
+            self.assertEqual(e.calls("gtk-launch"), [])
+        finally:
+            os.close(fd)
+        e.clear_log()
+        e.enter("zqxlock")
+        self.started_args("zqxlock")
+        e.nothing_started(self)
+
     def test_a_push_between_two_reads_of_a_start(self):
         """R-6 (finding L-5 of the re-check T-7): a search, or a refresh, that pushes between the reads of one Enter
         makes that Enter start nothing of the earlier list."""
