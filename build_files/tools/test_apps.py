@@ -129,6 +129,8 @@ elif args[:1] == ["get"] and len(args) == 2:
     if h and h["var"] == args[1]:
         os.unlink(hook)
         st["vars"].update(h["set"])
+        if "active" in h:   # the launcher closed (Escape) or opened right after that read
+            st["active"] = h["active"]
         with open(STATE + ".tmp", "w") as f:
             json.dump(st, f)
         os.replace(STATE + ".tmp", STATE)
@@ -264,10 +266,14 @@ class Env:
         with open(self.state, "w") as f:
             json.dump(st, f)
 
-    def on_get(self, var, **values):
-        """Right after the next read of `var`, the stand-in eww sets these variables (a push between two reads)."""
+    def on_get(self, var, launcher_open=None, **values):
+        """Right after the next read of `var`, the stand-in eww sets these variables (a push between two reads), and,
+        when `launcher_open` is given, lists the launcher or not (it was opened or closed between two reads)."""
+        hook = {"var": var, "set": values}
+        if launcher_open is not None:
+            hook["active"] = "launcher: launcher-wide\n" if launcher_open else ""
         with open(self.state + ".onget", "w") as f:
-            json.dump({"var": var, "set": values}, f)
+            json.dump(hook, f)
 
     def var(self, name):
         with open(self.state) as f:
@@ -331,6 +337,13 @@ class Env:
         by a process of its own, left aside)."""
         return [a[1][len("lmsg="):] for a in self.args("eww")
                 if a[:1] == ["update"] and len(a) == 2 and a[1].startswith("lmsg=") and a[1] != "lmsg="]
+
+    def last_said(self):
+        """The last message pushed to the confirmation line since the log was cleared, or None. A test reads this, not
+        the variable: the clearing of an identical earlier message, by its own process 2.5 s later, may already have
+        emptied the variable (feature 0009 R-8: what is checked is that the person was told)."""
+        said = self.said()
+        return said[-1] if said else None
 
     def wait_started(self, count=1, prog="zrec", timeout=8.0):
         end = time.time() + timeout
@@ -412,14 +425,14 @@ class Launch(Base):
                 self.assertEqual(e.run("toggle-pin", q).returncode, 0)
                 self.assertIn(ident.encode(), e.read(e.pins).split(b"\n"))
                 msg = f"pinned {name} to the launcher"
-                self.assertEqual(e.var("lmsg"), msg)
+                self.assertEqual(e.last_said(), msg)
                 # the message is cleared by the script itself, never by a shell (R-31)
                 self.assertEqual(e.calls("sh"), [])
                 self.assertEqual(e.run("toggle-pin", q).returncode, 0)
                 self.assertNotIn(ident.encode(), e.read(e.pins).split(b"\n"))
                 self.assertEqual(e.run("dock-toggle", q).returncode, 0)
                 self.assertIn(ident.encode(), e.read(e.dock).split(b"\n"))
-                self.assertEqual(e.var("lmsg"), f"added {name} to the dock")
+                self.assertEqual(e.last_said(), f"added {name} to the dock")
                 self.assertEqual(e.run("dock-toggle", q).returncode, 0)
                 self.assertNotIn(ident.encode(), e.read(e.dock).split(b"\n"))
                 self.assertEqual(e.calls("gtk-launch"), [])
@@ -570,7 +583,7 @@ class Token(Base):
                 e.clear_log()
                 e.run("launch", tok)
                 self.assertEqual(e.calls("gtk-launch"), [])
-                self.assertEqual(e.var("lmsg"), NOT_FOUND)
+                self.assertEqual(e.last_said(), NOT_FOUND)
                 self.assertNotEqual(e.var("pinned"), "stale")
                 self.assertNotEqual(e.var("dock_apps"), "stale")
 
@@ -591,13 +604,13 @@ class Token(Base):
         e.clear_log()
         e.run("launch", q_one)
         self.assertEqual(e.calls("gtk-launch"), [])
-        self.assertEqual(e.var("lmsg"), NOT_FOUND)
+        self.assertEqual(e.last_said(), NOT_FOUND)
         # Enter on the stale list: the selected place shows `one`, which is gone: nothing starts
         e.set_state({"query": "zqxlist", "results": json.dumps(shown), "sel": "0"}, launcher_open=True)
         e.clear_log()
         e.enter("zqxlist")
         self.assertEqual(e.calls("gtk-launch"), [])
-        self.assertEqual(e.var("lmsg"), NOT_FOUND)
+        self.assertEqual(e.last_said(), NOT_FOUND)
         # the second place still shows `two`, which is also the second match for the text now: it starts
         e.set_state({"query": "zqxlist", "results": json.dumps(shown), "sel": "1"}, launcher_open=True)
         e.clear_log()
@@ -626,7 +639,7 @@ class Token(Base):
                 e.clear_log()
                 e.enter("zqxlist")
                 self.assertEqual(e.calls("gtk-launch"), [])
-                self.assertEqual(e.var("lmsg"), NOT_FOUND)
+                self.assertEqual(e.last_said(), NOT_FOUND)
         e.nothing_started(self)
 
 
@@ -888,6 +901,30 @@ class Search(Base):
                     e.enter("zqxfi")
                     self.assertFalse(os.path.exists(e.state + ".onget"), "the push did not happen")
                     self.assertEqual(e.calls("gtk-launch"), [])
+        e.nothing_started(self)
+
+    def test_escape_while_a_start_reads_the_launcher(self):
+        """R-6: Enter then Escape at once: when the launcher closes while `run` reads what it shows (closing pushes no
+        generation), nothing starts; with the launcher still open after the same reads, the selected entry starts."""
+        e = self.e
+        e.app("zqxesc1", "Zqxesc one")
+        e.app("zqxesc2", "Zqxesc two")
+        for var in ("qgen", "query", "results", "sel"):
+            with self.subTest(closed_after=var):
+                e.set_state({}, launcher_open=True)
+                e.run("search", "zqxesc")
+                e.run("nav", "next")
+                e.on_get(var, launcher_open=False)
+                e.clear_log()
+                e.enter("zqxesc")
+                self.assertFalse(os.path.exists(e.state + ".onget"), "the close did not happen")
+                self.assertEqual(e.calls("gtk-launch"), [])
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxesc")
+        e.run("nav", "next")
+        e.clear_log()
+        e.enter("zqxesc")
+        self.started_args("zqxesc2")
         e.nothing_started(self)
 
     def test_a_refresh_pushes_the_results_with_their_own_text(self):
@@ -1328,7 +1365,7 @@ class Index(Base):
         q = e.search_q("zqxmark")
         self.assertEqual(e.json_var("results")[0]["name"], name)
         e.run("toggle-pin", q)
-        self.assertEqual(e.var("lmsg"), f"pinned {name} to the launcher")
+        self.assertEqual(e.last_said(), f"pinned {name} to the launcher")
         e.run("pinned")
         self.assertIn(name, [p["name"] for p in e.json_var("pinned")])
 
@@ -1351,7 +1388,7 @@ class Index(Base):
                 self.assertEqual(label_drawn(el["ltext"]), name)
                 self.assertEqual(label_drawn(el["initial"]), name[0].upper())
                 e.run("toggle-pin", el["q"])
-                self.assertEqual(label_drawn(e.var("lmsg")), f"pinned {name} to the launcher")
+                self.assertEqual(label_drawn(e.last_said()), f"pinned {name} to the launcher")
         e.run("pinned")
         self.assertEqual(sorted(label_drawn(p["ltext"]) for p in e.json_var("pinned")), sorted(names))
         e.run("dock-sync")
@@ -1379,7 +1416,7 @@ class Index(Base):
         self.assertEqual(e.json_var("results")[0]["name"], name)
         e.set_state({}, launcher_open=True)
         self.assertEqual(e.run("toggle-pin", q).returncode, 0)
-        self.assertEqual(e.var("lmsg"), "pinned Zqxctl ��[31m� end to the launcher")
+        self.assertEqual(e.last_said(), "pinned Zqxctl ��[31m� end to the launcher")
         for i in range(8):
             e.app(f"zqxlong{i}", f"Zqxlong{i} " + "\U0001F600" * 20000)
         r = e.run("search", "zqxlong")
@@ -1466,14 +1503,14 @@ class Lists(Base):
                     e.run(cmd, tok)
                     self.assertEqual(e.read(e.pins), pins)
                     self.assertEqual(e.read(e.dock), dock)
-                    self.assertEqual(e.var("lmsg"), NOT_FOUND)
+                    self.assertEqual(e.last_said(), NOT_FOUND)
         e.run("dock-toggle", "browser")
         self.assertEqual(e.read(e.dock), b"terminal\nbrowser\n")
         e.run("dock-toggle", "terminal")
         self.assertEqual(e.read(e.dock), b"browser\n")
         e.run("toggle-pin", "browser")          # a built-in name is a dock name only
         self.assertEqual(e.read(e.pins), pins)
-        self.assertEqual(e.var("lmsg"), NOT_FOUND)
+        self.assertEqual(e.last_said(), NOT_FOUND)
 
     def test_only_qualifying_lines_are_used(self):
         """R-25: a line is used only when, its spaces removed, it names a listed application (letter case ignored) or,
@@ -1566,15 +1603,16 @@ class Lists(Base):
         e.run("toggle-pin", "zqxtwo", wrap=["/bin/bash", "-c", 'ulimit -f 2 && exec "$@"', "bash"])
         self.assertEqual(e.read(e.pins), pins)
         self.assertEqual(sorted(os.listdir(folder)), ["pinned"])
+        e.clear_log()       # the recorders ran under the same file size limit and may have cut their own log line
         # a folder that cannot be written: the list is as it was, and the person is told
         os.chmod(folder, 0o500)
         try:
             e.run("toggle-pin", "zqxtwo")
             self.assertEqual(e.read(e.pins), pins)
-            self.assertEqual(e.var("lmsg"), "the pinned list could not be written")
+            self.assertEqual(e.last_said(), "the pinned list could not be written")
             e.run("dock-toggle", "zqxtwo")
             self.assertFalse(os.path.exists(e.dock))
-            self.assertEqual(e.var("lmsg"), "the dock list could not be written")
+            self.assertEqual(e.last_said(), "the dock list could not be written")
         finally:
             os.chmod(folder, 0o700)
         self.assertEqual(sorted(os.listdir(folder)), ["pinned"])
@@ -1605,7 +1643,7 @@ class Lists(Base):
                 self.assertTrue(os.path.islink(os.path.join(os.path.dirname(e.pins), which)))
                 self.assertEqual(os.readlink(os.path.join(os.path.dirname(e.pins), which)),
                                  os.path.join(target, which))
-                self.assertEqual(e.var("lmsg"), f"the {which} list is managed elsewhere: it was not changed")
+                self.assertEqual(e.last_said(), f"the {which} list is managed elsewhere: it was not changed")
         self.assertEqual(e.read(os.path.join(target, "pinned")), b"zqxone\n")
         self.assertEqual(e.read(os.path.join(target, "dock")), b"terminal\n")
         # a link that leads nowhere is a link too

@@ -548,6 +548,10 @@ def launcher_view():
     sel = selection(eww_get_exact("sel"))
     if raw is None or sel is None or eww_get_exact("qgen") != gen:
         return None
+    # closing the launcher (Escape) pushes no generation: it is read again once everything else was read, so that a
+    # press followed at once by Escape starts nothing when the close came while the launcher was being read
+    if launcher_state() != OPEN:
+        return None
     try:
         items = json.loads(raw)
     except ValueError:
