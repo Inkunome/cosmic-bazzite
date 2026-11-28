@@ -54,7 +54,7 @@ open_kind() {
     else eww open "$kind-wide" --id "$kind" --arg "mon=$idx"; fi
     # the binding mode only if the panel really opened: a mode without its panel would eat the keyboard
     if ! eww active-windows 2>/dev/null | grep -q "^$kind:"; then swaymsg -q mode default; return 1; fi
-    # the launcher also owns Up, Down, Tab and Return (see the "launcher" mode in the sway config)
+    # the launcher also owns Up, Down and Tab (see the "launcher" mode in the sway config); Return goes to its search field
     if [[ $kind == launcher ]]; then swaymsg -q mode launcher-pinned; else swaymsg -q mode dash; fi
 }
 # which kind is open right now (empty when none)
