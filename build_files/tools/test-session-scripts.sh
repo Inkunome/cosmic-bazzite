@@ -17,7 +17,8 @@
 #                     draws it with no :limit-width of its own, which would cut the written form again
 #   winpill-cleanup   (feature 0009 R-48) the title-bar buttons' watcher signals the children of a process only when the
 #                     number it holds is ASCII digits and greater than zero: its cleanup function, taken from the script,
-#                     is run with each kind of value; and the watcher itself, ended before and after its event loop
+#                     is run with each kind of value, as the number of the event loop and as that of the poll loop; and
+#                     the watcher itself, ended before and after its event loop
 #                     started (an empty value once became `pkill -P 0`, every process whose parent is 0)
 set -euo pipefail
 
@@ -138,6 +139,16 @@ else
         shown=$(printf '%q' "$value")
         if [[ $sent == "$expect" ]]; then ok "process number $shown: ${expect:-no signal}" | tr '\n' ' '; echo
         else no "process number $shown: sent [$(tr '\n' ' ' <<<"$sent")], not [$(tr '\n' ' ' <<<"$expect")]"; fi
+        # the poll loop's number, the same way: the process itself is signalled only for digits greater than zero
+        sent=$(bash -c '
+            kill() { echo "kill $*"; }; pkill() { echo "pkill $*"; }; hide() { :; }
+            source "$1"; poll=$2; sub=""; cleanup' _ "$fn" "$value")
+        case $value in
+            4242 | 007) expect="kill $value" ;;
+            *) expect='' ;;
+        esac
+        if [[ $sent == "$expect" ]]; then ok "poll loop's number $shown: ${expect:-no signal}"
+        else no "poll loop's number $shown: sent [$(tr '\n' ' ' <<<"$sent")], not [$expect]"; fi
     done
 fi
 bin="$tmp/winpill-bin"
