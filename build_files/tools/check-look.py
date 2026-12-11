@@ -3088,6 +3088,14 @@ def cmd_shell_commands(root, strict):
 ARITH_GUARD = "digits_only"
 # the guard, exactly (spaces aside): digits listed one by one, as a range can match other characters in some locales
 ARITH_GUARD_TEXT = ("digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }")
+# R-46 as replaced on 2026-12-11: a value that can be negative by its meaning (a coordinate: a screen left of or above
+# the origin) is checked by a second guard, which accepts ASCII digits with at most one minus sign, in front; a size, a
+# count, an index or a process number stays checked by the first. Refused: empty, a lone minus, a minus anywhere else
+# (--5, 5-), any other character (+5, - 5, -0x1, a line break)
+ARITH_SIGNED_GUARD = "signed_digits_only"
+ARITH_SIGNED_TEXT = ("signed_digits_only() { local v; for v; do case ${!v-} in ''|-|?*-*|*[!-0123456789]*) return 1 ;; "
+                     "esac; done; }")
+ARITH_GUARDS = {ARITH_GUARD: ARITH_GUARD_TEXT, ARITH_SIGNED_GUARD: ARITH_SIGNED_TEXT}
 ARITH_BUILTINS = {"SECONDS", "RANDOM", "LINENO", "EPOCHSECONDS"}
 ARITH_DIRS = ("build_files/system_files",)
 ARITH_CMP = {"-eq", "-ne", "-lt", "-le", "-gt", "-ge"}
@@ -3413,7 +3421,8 @@ def sh_arith_problems(src):
 
     ext, internal, guards, assoc = [], [], [], set()    # (name, pos)
     locals_ = {}        # function scope -> the names it declares local (another variable than the same name outside)
-    guard_defined = re.sub(r"\s+", " ", ARITH_GUARD_TEXT) in re.sub(r"\s+", " ", src)
+    flat = re.sub(r"\s+", " ", src)
+    guard_defined = {g: re.sub(r"\s+", " ", t) in flat for g, t in ARITH_GUARDS.items()}
     compound = None     # the array whose compound assignment `a=( ... )` is being read: its `[i]=v` indexes
     for words, end_op, depth in cmds:
         ws = [w for w in words if w[0] == "w"]
@@ -3493,17 +3502,17 @@ def sh_arith_problems(src):
         elif prog == "let":
             for w in rest:
                 sc.arith.append((w[2], w[1], None))
-        elif prog == ARITH_GUARD:
-            if not guard_defined:
-                probs.append(f"[R-46] line {line(ws[k][2])}: {ARITH_GUARD} without its definition, exactly: "
-                             f"{ARITH_GUARD_TEXT}")
+        elif prog in ARITH_GUARDS:
+            if not guard_defined[prog]:
+                probs.append(f"[R-46] line {line(ws[k][2])}: {prog} without its definition, exactly: "
+                             f"{ARITH_GUARDS[prog]}")
             if end_op != "||":
-                probs.append(f"[R-46] line {line(ws[k][2])}: {ARITH_GUARD} whose answer nothing acts on (`|| ...`)")
+                probs.append(f"[R-46] line {line(ws[k][2])}: {prog} whose answer nothing acts on (`|| ...`)")
             for w in rest:
                 if SH_IDENT.fullmatch(w[1]):
                     guards.append((w[1], w[2]))
                 else:
-                    probs.append(f"[R-46] line {line(w[2])}: {ARITH_GUARD} given {w[1]!r}, not a plain name")
+                    probs.append(f"[R-46] line {line(w[2])}: {prog} given {w[1]!r}, not a plain name")
         if prog == "[[":
             for j, w in enumerate(ws[k + 1:], k + 1):
                 if w[1] in ARITH_CMP:
@@ -3557,7 +3566,8 @@ def sh_arith_problems(src):
         if not before or before[-1][1] != "guard":
             src_line = line(before[-1][0]) if before else line(e_all[0])
             probs.append(f"[R-46] line {line(at)}: {name} is used in arithmetic and was read from another program "
-                         f"(line {src_line}) without {ARITH_GUARD} in between")
+                         f"(line {src_line}) without {ARITH_GUARD} in between (or {ARITH_SIGNED_GUARD}, for a value that "
+                         "can be negative)")
         elif any(p > at for p in e_all):
             probs.append(f"[R-46] line {line(at)}: {name} is used in arithmetic and assigned from another program "
                          "again after that use")
@@ -3565,6 +3575,7 @@ def sh_arith_problems(src):
 
 
 ARITH_SELF_HEAD = ARITH_GUARD_TEXT + "\n"
+ARITH_SIGNED_HEAD = ARITH_SIGNED_TEXT + "\n"
 ARITH_SELF_TESTS = [
     ("fields of the window manager's output used unchecked", True,
      "read -r out w h < <(swaymsg -t get_outputs -r | jq -r '.[0] | \"\\(.name) \\(.rect.width) \\(.rect.height)\"')\n"
@@ -3626,7 +3637,44 @@ ARITH_SELF_TESTS = [
     ("an associative array's element and keys", False,
      "declare -A m\nread -r w <<<\"$x\"\nm[$w]=1\nunset 'm[$w]'\nlocal -A n=([$w]=1)\n"),
     ("a whole array unset or assigned", False, "unset 'a[@]'\na=(x y)\nb=()\n"),
+    # R-46 as replaced on 2026-12-11: a coordinate may be negative, and is checked by the second guard
+    ("a coordinate checked by the signed guard", False,
+     ARITH_SIGNED_HEAD + "read -r x y <<<\"$v\"\nsigned_digits_only x y || exit\necho $((x + y))\n"),
+    ("both guards, each on its own values", False,
+     ARITH_SELF_HEAD + ARITH_SIGNED_HEAD + "read -r x w <<<\"$v\"\nsigned_digits_only x || exit\n"
+     "digits_only w || exit\necho $((x + w))\n"),
+    ("the signed guard without its definition", True,
+     "read -r x <<<\"$v\"\nsigned_digits_only x || exit\necho $((x + 1))\n"),
+    ("the signed guard with a changed definition (a minus anywhere)", True,
+     "signed_digits_only() { local v; for v; do case ${!v-} in ''|-|*[!-0123456789]*) return 1 ;; esac; done; }\n"
+     "read -r x <<<\"$v\"\nsigned_digits_only x || exit\necho $((x + 1))\n"),
+    ("the signed guard whose answer nothing acts on", True,
+     ARITH_SIGNED_HEAD + "read -r x <<<\"$v\"\nsigned_digits_only x\necho $((x + 1))\n"),
+    ("the signed guard given a subscript", True,
+     ARITH_SIGNED_HEAD + "read -r x <<<\"$v\"\nsigned_digits_only 'a[$(id)]' x || exit\necho $((x + 1))\n"),
+    ("the digits guard defined, the signed one used", True,
+     ARITH_SELF_HEAD + "read -r x <<<\"$v\"\nsigned_digits_only x || exit\necho $((x + 1))\n"),
 ]
+# what each guard accepts and refuses when it runs (bash): (guard, value, accepted)
+ARITH_GUARD_RUNS = [(g, v, ok) for g, cases in (
+    ("digits_only", [("0", True), ("42", True), ("007", True), ("-5", False), ("", False), ("5 ", False),
+                     ("+5", False), ("0x1", False), ("1\n2", False), ("a[$(id)]", False), ("٣", False)]),
+    ("signed_digits_only", [("0", True), ("42", True), ("-5", True), ("-0", True), ("-1920", True), ("--5", False),
+                            ("-", False), ("5-", False), ("- 5", False), ("+5", False), ("-0x1", False),
+                            ("1\n2", False), ("-1\n2", False), ("", False), (" -5", False), ("-5 ", False),
+                            ("-a[$(id)]", False), ("-٣", False)]),
+) for v, ok in cases]
+
+
+def arith_guard_runs():
+    """Run each guard, as defined in the check, in bash on each value of ARITH_GUARD_RUNS; the cases judged wrong."""
+    wrong = []
+    for g, v, ok in ARITH_GUARD_RUNS:
+        r = subprocess.run(["bash", "--norc", "--noprofile", "-c", ARITH_GUARDS[g] + '\nx=$1\n' + g + " x", "_", v],
+                           capture_output=True, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}, timeout=10)
+        if (r.returncode == 0) != ok:
+            wrong.append(f"{g} {'refused' if ok else 'accepted'} {v!r}")
+    return wrong
 
 
 def sh_script_files(root):
@@ -3650,6 +3698,8 @@ def cmd_arithmetic(root):
         got = sh_arith_problems(text)
         if bool(got) != must_fail:
             err(f"self-test '{case}': the check {'missed it' if must_fail else 'refused it'} ({'; '.join(got)})")
+    for w in arith_guard_runs():
+        err(f"self-test of a guard run in bash: {w}")
     if errors:
         finish("")
     files = sh_script_files(root)
@@ -3658,10 +3708,12 @@ def cmd_arithmetic(root):
     for rel in files:
         for p in sh_arith_problems(read(root, rel)):
             err(f"{rel}: {p}")
-    print("  stated limit (feature 0009 R-46): the rule follows assignments, `read`, the guard and arithmetic by their "
-          "place in each file; it does not follow a value across files or through the environment")
-    finish(f"{len(ARITH_SELF_TESTS)} self-test cases judged right; the {len(files)} shell scripts of the session use "
-           f"in arithmetic no value of another program's output that {ARITH_GUARD} did not check first")
+    print("  stated limit (feature 0009 R-46): the rule follows assignments, `read`, the guards and arithmetic by their "
+          "place in each file; it does not follow a value across files or through the environment, and it does not "
+          f"tell whether a value checked by {ARITH_SIGNED_GUARD} can be negative by its meaning (a coordinate)")
+    finish(f"{len(ARITH_SELF_TESTS)} self-test cases and {len(ARITH_GUARD_RUNS)} runs of the guards judged right; the "
+           f"{len(files)} shell scripts of the session use in arithmetic no value of another program's output that "
+           f"{ARITH_GUARD} or {ARITH_SIGNED_GUARD} did not check first")
 
 
 # ── 17. the widget program is built by the image from a pinned source, never installed from a package repository ──

@@ -15,6 +15,9 @@
 #                     one label's :text: ink-scratch gives that text (`strip`) cut to 24 characters, `...` added when
 #                     cut, and only then each backslash written twice, so that no cut falls between the two; the strip
 #                     draws it with no :limit-width of its own, which would cut the written form again
+#   winpill-negative  (feature 0009 R-46 as replaced on 2026-12-11) the title-bar buttons are placed for a window on a
+#                     screen left of or above the origin, whose coordinates are negative, as for one at a positive
+#                     place; a size from the window manager's output stays digits only
 #   winpill-cleanup   (feature 0009 R-48) the title-bar buttons' watcher signals the children of a process only when the
 #                     number it holds is ASCII digits and greater than zero: its cleanup function, taken from the script,
 #                     is run with each kind of value, as the number of the event loop and as that of the poll loop; and
@@ -187,6 +190,52 @@ else
     no "ended in its event loop: pkill started with: $(tr '\n' ' ' <"$tmp/pkill.log" 2>/dev/null || true)"
 fi
 sleep 2.5   # the stand-ins left running by the watcher's loops end by themselves
+
+case_ winpill-negative
+# the window pill copied beside a stand-in of the screens script (which maps an output to eww's monitor number), with
+# stand-ins of the window manager (one output at OX,OY holding a tabbed group whose focused window has a title bar) and
+# of the widget program, which records what it is asked
+wp="$tmp/winpill-scripts"
+bin="$tmp/winpill-neg-bin"
+run="$tmp/winpill-neg-run"
+mkdir -p "$wp" "$bin" "$run"
+cp "$WINPILL" "$wp/winpill"
+printf '%s\n' '#!/bin/sh' 'echo "DP-9 0"' >"$wp/screens"
+cat >"$bin/swaymsg" <<'EOF'
+#!/bin/sh
+case "$*" in
+    "-t get_tree -r") cat "$PILL_TREE" ;;
+    "-t get_workspaces -r") cat "$PILL_WS" ;;
+    *) echo '[]' ;;
+esac
+EOF
+# shellcheck disable=SC2016 # written for the stand-in, expanded when it runs
+printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$*" >>"$PILL_LOG"' >"$bin/eww"
+chmod 0755 "$wp/winpill" "$wp/screens" "$bin/swaymsg" "$bin/eww"
+# pill OX OY WIDTH: place the buttons for a window on an output at OX,OY whose tab is WIDTH wide; the eww commands asked
+pill() {
+    local ox=$1 oy=$2 w=$3
+    jq -n --argjson x "$ox" --argjson y "$oy" --argjson w "$w" '{nodes: [{type: "output", name: "DP-9",
+        rect: {x: $x, y: $y}, nodes: [{type: "workspace", layout: "splith", nodes: [{layout: "tabbed",
+        rect: {x: ($x + 12), y: ($y + 40)}, nodes: [{pid: 4242, focused: true, name: "Title", fullscreen_mode: 0,
+        deco_rect: {x: 0, y: 0, width: $w, height: 28}}]}]}]}]}' >"$tmp/pill-tree.json"
+    jq -n --argjson x "$ox" --argjson y "$oy" '[{output: "DP-9", visible: true, rect: {x: ($x + 12), y: ($y + 12)}}]' \
+        >"$tmp/pill-ws.json"
+    rm -f "$tmp/pill.log" "$run/ink-winpill.last"
+    PILL_TREE="$tmp/pill-tree.json" PILL_WS="$tmp/pill-ws.json" PILL_LOG="$tmp/pill.log" PATH="$bin:/usr/bin:/bin" \
+        XDG_RUNTIME_DIR="$run" bash "$wp/winpill" show </dev/null >/dev/null 2>&1 || true
+    { grep -E '^open winpill-(l|r) ' "$tmp/pill.log" 2>/dev/null || true; } | cut -d' ' -f1-2,5-6 | tr '\n' ';'
+}
+want='open winpill-l --pos 356x41;open winpill-r --pos 440x41;'
+for at in '0 0' '2560 1440' '-1920 0' '0 -1080' '-1920 -1080'; do
+    # shellcheck disable=SC2086 # two numbers
+    got=$(pill $at 800)
+    if [[ $got == "$want" ]]; then ok "a screen at $at: the two buttons placed ($got)"
+    else no "a screen at $at: the buttons asked are [$got], not [$want]"; fi
+done
+# a size is never negative: a tab whose width is not digits gets no buttons
+got=$(pill -1920 0 -800)
+if [[ -z $got ]]; then ok "a tab width of -800: no buttons"; else no "a tab width of -800: the buttons asked are [$got]"; fi
 
 echo
 if ((failures)); then

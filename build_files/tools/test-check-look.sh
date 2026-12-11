@@ -527,8 +527,9 @@ rm -rf "$tmp/a" && mkdir -p "$tmp/a/build_files" && cp -r "$root/$SF" "$tmp/a/$S
 arith
 accepted "the session's shell scripts as they are"
 if grep -q "stated limit (feature 0009 R-46)" "$tmp/out"; then ok "the rule prints its stated limit"; else no "no stated limit for R-46"; fi
-for spec in "etc/skel/.config/eww/scripts/winpill|    digits_only ox oy tx tw ty tl || { hide; return; }" \
-            "etc/skel/.config/eww/scripts/winpill|    digits_only ux uy || { hide; return; }" \
+for spec in "etc/skel/.config/eww/scripts/winpill|    signed_digits_only ox oy tx ty || { hide; return; }" \
+            "etc/skel/.config/eww/scripts/winpill|    digits_only tw tl || { hide; return; }" \
+            "etc/skel/.config/eww/scripts/winpill|    signed_digits_only ux uy || { hide; return; }" \
             "etc/skel/.config/eww/scripts/wslayout|        digits_only aw ah || exit 0   # no size to place the picker in" \
             "etc/skel/.config/eww/scripts/dash|    digits_only w h || { w=1; h=0; }   # a size that is not digits: the landscape layout" \
             "etc/skel/.config/eww/scripts/screens|    digits_only n || n=0" \
@@ -545,9 +546,20 @@ for spec in "etc/skel/.config/eww/scripts/winpill|    digits_only ox oy tx tw ty
     refused "the guard taken out of $f" "$SF/$f: \[R-46\] line [0-9]+: .* without digits_only in between"
 done
 rm -rf "$tmp/a" && mkdir -p "$tmp/a/build_files" && cp -r "$root/$SF" "$tmp/a/$SF"
-edit "$tmp/a/$SF/etc/skel/.config/eww/scripts/winpill" 'digits_only() { local v; for v; do case ${!v-} in' 'digits_only() { local v; for v; do case ${v-} in'
+# the first occurrence is digits_only's own definition (signed_digits_only's holds the same text, after it)
+edit "$tmp/a/$SF/etc/skel/.config/eww/scripts/winpill" 'digits_only() { local v; for v; do case ${!v-} in' 'digits_only() { local v; for v; do case ${v-} in' 1
 arith
-refused "the guard's definition weakened" 'without its definition, exactly'
+refused "the guard's definition weakened" 'winpill: \[R-46\] line [0-9]+: digits_only without its definition, exactly'
+rm -rf "$tmp/a" && mkdir -p "$tmp/a/build_files" && cp -r "$root/$SF" "$tmp/a/$SF"
+edit "$tmp/a/$SF/etc/skel/.config/eww/scripts/winpill" "''|-|?*-*|*[!-0123456789]*)" "''|-|*[!-0123456789]*)"
+arith
+refused "the signed guard's definition weakened (a minus anywhere)" 'winpill: \[R-46\] line [0-9]+: signed_digits_only without its definition, exactly'
+rm -rf "$tmp/a" && mkdir -p "$tmp/a/build_files" && cp -r "$root/$SF" "$tmp/a/$SF"
+edit "$tmp/a/$SF/etc/skel/.config/eww/scripts/winpill" '    signed_digits_only ox oy tx ty || { hide; return; }' '    signed_digits_only ox oy tx ty tw tl || { hide; return; }'
+edit "$tmp/a/$SF/etc/skel/.config/eww/scripts/winpill" '    digits_only tw tl || { hide; return; }
+' ''
+arith
+accepted "a size checked by the signed guard (the check cannot tell a size from a coordinate: a stated limit)"
 rm -rf "$tmp/a"
 
 case_ arithmetic-on-window-manager-output
