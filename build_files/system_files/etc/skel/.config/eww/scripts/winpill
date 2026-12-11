@@ -74,8 +74,8 @@ case "${1:-watch}" in
         exec 8>"${XDG_RUNTIME_DIR:-/tmp}/ink-winpill.watch"; flock -n 8 || exit 0
         poll='' sub=''
         # shellcheck disable=SC2329 # run by the trap below
-        # an empty or non-numeric value signals nothing by parent (`pkill -P 0` would reach every process whose parent is 0)
-        cleanup() { [[ -n $poll ]] && kill "$poll" 2>/dev/null; digits_only sub && [[ $sub != 0 ]] && pkill -P "$sub" 2>/dev/null; [[ -n $sub ]] && kill "$sub" 2>/dev/null; hide; }
+        # an empty or non-numeric value signals nothing (`pkill -P 0` would reach every process whose parent is 0)
+        cleanup() { [[ -n $poll ]] && kill "$poll" 2>/dev/null; digits_only sub || sub=''; [[ -n $sub && $sub != 0 ]] && pkill -P "$sub" 2>/dev/null; [[ -n $sub ]] && kill "$sub" 2>/dev/null; hide; }
         trap cleanup EXIT
         trap 'exit 0' TERM INT HUP
         show
