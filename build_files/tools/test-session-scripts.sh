@@ -9,11 +9,15 @@
 #   scratch-initial   the dock's strip draws the initial of a minimised window through a label, which reads backslash
 #                     sequences: ink-scratch writes each backslash of it twice, as the launcher's labels do (feature
 #                     0009 R-22), since the window's application id is text the session did not write
+#   winpill-cleanup   when the title-bar buttons' watcher ends before it has started its event loop, its cleanup signals
+#                     nothing by parent (an empty value once became `pkill -P 0`, every process whose parent is 0, the
+#                     first process of a namespace among them); once the loop runs, it stops the loop's children
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$here/../.." && pwd)
 SCRATCH="$root/build_files/system_files/usr/bin/ink-scratch"
+WINPILL="$root/build_files/system_files/etc/skel/.config/eww/scripts/winpill"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failures=0
@@ -52,6 +56,44 @@ if out=$(PATH="$bin:/usr/bin:/bin" bash "$SCRATCH" list); then
 else
     no "ink-scratch list failed"
 fi
+
+case_ winpill-cleanup
+bin="$tmp/winpill-bin"
+run="$tmp/winpill-run"
+mkdir -p "$bin" "$run"
+# the window manager: its tree is slow to come while $tmp/slow exists (the watcher is still placing the buttons for the
+# first time), and its event subscription ends by itself after two seconds; the widget program and pkill only record
+printf '%s\n' '#!/bin/sh' \
+    'case "$*" in' \
+    "    '-t get_tree -r') [ -e '$tmp/slow' ] && sleep 1.5; echo '{}' ;;" \
+    "    '-t subscribe -m '*) exec sleep 2 ;;" \
+    "    *) echo '[]' ;;" \
+    'esac' >"$bin/swaymsg"
+printf '%s\n' '#!/bin/sh' "printf '%s\\n' \"\$*\" >>'$tmp/eww.log'" >"$bin/eww"
+printf '%s\n' '#!/bin/sh' "printf '%s\\n' \"\$*\" >>'$tmp/pkill.log'" >"$bin/pkill"
+chmod 0755 "$bin/swaymsg" "$bin/eww" "$bin/pkill"
+# start the watcher, signal it after $1 seconds, wait for its end
+watch_then_term() {
+    local pid
+    rm -f "$tmp/pkill.log"
+    PATH="$bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$run" bash "$WINPILL" watch </dev/null >/dev/null 2>&1 &
+    pid=$!
+    sleep "$1"
+    kill -TERM "$pid"
+    wait "$pid" || true
+}
+touch "$tmp/slow"
+watch_then_term 0.5
+if [[ ! -s $tmp/pkill.log ]]; then ok "ended while placing the buttons: pkill not started"
+else no "ended while placing the buttons: pkill started with: $(tr '\n' ' ' <"$tmp/pkill.log")"; fi
+rm -f "$tmp/slow"
+watch_then_term 1
+if [[ $(cat "$tmp/pkill.log" 2>/dev/null) =~ ^-P\ [1-9][0-9]*$ ]]; then
+    ok "ended in its event loop: the loop's children stopped ($(cat "$tmp/pkill.log"))"
+else
+    no "ended in its event loop: pkill started with: $(tr '\n' ' ' <"$tmp/pkill.log" 2>/dev/null || true)"
+fi
+sleep 2.5   # the stand-ins left running by the watcher's loops end by themselves
 
 echo
 if ((failures)); then
