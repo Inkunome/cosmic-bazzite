@@ -10,11 +10,12 @@
 digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 set -u
 MARK=_ink_min
-# `initial` is drawn by a label of the dock, which reads backslash sequences: each backslash is written twice so that it
-# is drawn as it is (feature 0009 R-22; the application id is text the session did not write). `name` goes to a tooltip.
+# `initial` is the character the window's title begins with (feature 0009 R-47; "?" for a window with no title), drawn by
+# a label of the dock, which reads backslash sequences and no markup: each backslash is written twice so that it is drawn
+# as it is (as the launcher's labels, R-22; a title is text the session did not write). `name` goes to a tooltip.
 JQ_LIST='[.. | objects | select(.name? == "__i3_scratch") | .floating_nodes[]?
   | {id, name: (.name // ""), app: (.app_id // .window_properties.class // "?"),
-     initial: ((.app_id // .window_properties.class // "?") | .[:1] | ascii_upcase | split("\\") | join("\\\\"))}]'
+     initial: ((.name // "") | if . == "" then "?" else .[:1] end | split("\\") | join("\\\\"))}]'
 
 tree() { swaymsg -t get_tree; }
 list() { tree | jq -c "$JQ_LIST"; }

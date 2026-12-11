@@ -6,9 +6,10 @@
 #   bash build_files/tools/test-session-scripts.sh      prints one line per assertion, exits 1 when any fails
 #
 # Cases:
-#   scratch-initial   the dock's strip draws the initial of a minimised window through a label, which reads backslash
-#                     sequences: ink-scratch writes each backslash of it twice, as the launcher's labels do (feature
-#                     0009 R-22), since the window's application id is text the session did not write
+#   scratch-initial   (feature 0009 R-47) the initial of a minimised window is the character its title begins with; the
+#                     dock draws it through a label's :text, which reads backslash sequences and no markup: ink-scratch
+#                     writes each backslash of it twice (as the launcher's labels do, R-22) and leaves any other
+#                     character as it is
 #   winpill-cleanup   when the title-bar buttons' watcher ends before it has started its event loop, its cleanup signals
 #                     nothing by parent (an empty value once became `pkill -P 0`, every process whose parent is 0, the
 #                     first process of a namespace among them); once the loop runs, it stops the loop's children
@@ -31,30 +32,44 @@ command -v jq >/dev/null || { echo "FAIL: jq not found (ink-scratch relies on it
 case_ scratch-initial
 bin="$tmp/scratch-bin"
 mkdir -p "$bin"
-# the window manager's tree: four minimised windows whose application ids begin with a backslash, a letter after a
-# backslash, a quote and a plain letter (the class of an X11 window stands for a missing application id)
+# the window manager's tree: minimised windows whose titles begin with a backslash before a letter, a backslash before
+# `u{41}`, the markup characters <, & and a quote, a lower-case letter and a letter of another script; their application
+# ids (or the class of an X11 window) begin otherwise, so that an initial taken from them is told apart
 cat >"$bin/swaymsg" <<'EOF'
 #!/bin/sh
 [ "$1 $2" = "-t get_tree" ] || exit 1
 cat <<'TREE'
 {"nodes":[{"name":"__i3","nodes":[{"name":"__i3_scratch","floating_nodes":[
- {"id":11,"name":"one","app_id":"\\nfoo"},
- {"id":12,"name":"two","app_id":null,"window_properties":{"class":"\\\\u{41}"}},
- {"id":13,"name":"three","app_id":"\"q"},
- {"id":14,"name":"four","app_id":"zed"}]}]}]}
+ {"id":11,"name":"\\nfoo","app_id":"alpha"},
+ {"id":12,"name":"\\u{41} two","app_id":null,"window_properties":{"class":"Beta"}},
+ {"id":13,"name":"<b>three</b>","app_id":"gamma"},
+ {"id":14,"name":"&amp; four","app_id":"delta"},
+ {"id":15,"name":"\"q","app_id":"eps"},
+ {"id":16,"name":"zed","app_id":"Zeta"},
+ {"id":17,"name":"été","app_id":"eta"}]}]}]}
 TREE
 EOF
 chmod 0755 "$bin/swaymsg"
 if out=$(PATH="$bin:/usr/bin:/bin" bash "$SCRATCH" list); then
-    want='["\\\\","\\\\","\"","Z"]'
+    want='["\\\\","\\\\","<","&","\"","z","é"]'
+    want=$(jq -c . <<<"$want")
     got=$(jq -c '[.[].initial]' <<<"$out")
-    if [[ $got == "$want" ]]; then ok "each backslash of an initial is written twice, nothing else changes ($got)"
-    else no "the initials are $got, not $want"; fi
-    got=$(jq -c '[.[].name]' <<<"$out")
-    if [[ $got == '["one","two","three","four"]' ]]; then ok "the names, drawn by tooltips, are unchanged"
-    else no "the names are $got"; fi
+    if [[ $got == "$want" ]]; then
+        ok "each initial is the first character of the title, a backslash written twice, nothing else changed ($got)"
+    else
+        no "the initials are $got, not $want"
+    fi
+    got=$(jq -c '[.[].id]' <<<"$out")
+    if [[ $got == '[11,12,13,14,15,16,17]' ]]; then ok "every window listed"; else no "the windows listed are $got"; fi
 else
     no "ink-scratch list failed"
+fi
+# the dock and the strip draw the initial through :text (which reads backslash sequences, never markup), not :markup
+yuck="$root/build_files/system_files/etc/skel/.config/eww/eww.yuck"
+if grep -q '(label :text {w.initial})' "$yuck" && ! grep -n 'initial' "$yuck" | grep -q ':markup'; then
+    ok "the dock draws the initial through a label's :text, with no :markup"
+else
+    no "the dock does not draw the initial through (label :text {w.initial}), or a :markup reads it"
 fi
 
 case_ winpill-cleanup
