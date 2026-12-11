@@ -953,6 +953,50 @@ class Search(Base):
         self.assertEqual((e.var("query"), e.var("results"), e.var("qgen")), ("zqxfir", later, "later"))
         e.nothing_started(self)
 
+    def test_every_push_of_a_list_carries_a_new_generation(self):
+        """R-6: every push of a list the launcher draws (a search's results, the pinned list, a refresh after a pin)
+        carries a new generation in the same update, so that a start never takes a list read across a push."""
+        e = self.e
+        e.app("zqxgen", "Zqxgen")
+        e.write(e.pins, b"zqxgen\n")
+        e.set_state({}, launcher_open=True)
+        for args in (["search", "zqxgen"], ["pinned"], ["toggle-pin", "zqxgen"], ["search", ""]):
+            with self.subTest(args=args):
+                gen = e.var("qgen")
+                e.clear_log()
+                self.assertEqual(e.run(*args).returncode, 0)
+                updates = [c["args"][1:] for c in e.calls("eww") if c["args"][:1] == ["update"]]
+                lists = [u for u in updates if any(a.startswith(("results=", "pinned=")) for a in u)]
+                self.assertTrue(lists, updates)
+                for u in lists:
+                    self.assertTrue(any(a.startswith("qgen=") for a in u), u)
+                self.assertNotEqual(e.var("qgen"), gen)
+        e.nothing_started(self)
+
+    def test_enter_starts_nothing_when_the_places_are_not_the_drawn_ones(self):
+        """R-6: the entry drawn as selected is the one whose place (`idx`) is the selection; when the places of the list
+        shown are not its order (a list the launcher's script did not push), Enter starts nothing, never the entry at
+        the selection's position."""
+        e = self.e
+        e.app("zqxidx1", "Zqxidx one")
+        e.app("zqxidx2", "Zqxidx two")
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxidx")
+        res = e.json_var("results")
+        self.assertEqual([r["name"] for r in res], ["Zqxidx one", "Zqxidx two"])
+        swapped = [dict(res[0], idx=1), dict(res[1], idx=0)]
+        for sel in ("0", "1"):
+            with self.subTest(sel=sel):
+                e.set_state({"query": "zqxidx", "results": json.dumps(swapped), "sel": sel}, launcher_open=True)
+                e.clear_log()
+                e.enter("zqxidx")
+                self.assertEqual(e.calls("gtk-launch"), [])
+        e.set_state({"query": "zqxidx", "results": json.dumps(res), "sel": "1"}, launcher_open=True)
+        e.clear_log()
+        e.enter("zqxidx")
+        self.started_args("zqxidx2")
+        e.nothing_started(self)
+
 
 def shown_like(env, text):
     """The results the launcher's script pushes for `text`, without changing the state of the test's eww."""
