@@ -14,13 +14,17 @@ MARK=_ink_min
 # class), in upper case, or "?" when it has neither (feature 0009 R-47). A label of the dock draws it, and a label reads
 # backslash sequences and no markup: each backslash is written twice so that it is drawn as it is (as the launcher's
 # labels, R-22; an identifier is text the session did not write). `name` goes to a tooltip, which draws it as it is.
+# `strip` is what the strip of minimised windows draws through a label: the initial and the title as written (R-49),
+# cut to 24 characters with `...` added when cut, and only then escaped, so that no cut falls inside an escape.
 # shellcheck disable=SC2016 # $id and $app are variables of jq, not of the shell
 JQ_LIST='def esc: split("\\") | join("\\\\");
+  def cut($n): if length > $n then .[:$n] + "..." else . end;
   [.. | objects | select(.name? == "__i3_scratch") | .floating_nodes[]?
   | (.app_id // "") as $id
   | (if $id != "" then $id else (.window_properties.class // "") end) as $app
   | {id, name: (.name // ""), app: (.app_id // .window_properties.class // "?"),
-     initial: (if $app == "" then "?" else ($app | .[:1] | ascii_upcase | esc) end)}]'
+     initial: (if $app == "" then "?" else ($app | .[:1] | ascii_upcase | esc) end),
+     strip: ((if $app == "" then "?" else ($app | .[:1] | ascii_upcase) end) + "  " + (.name // "") | cut(24) | esc)}]'
 
 tree() { swaymsg -t get_tree; }
 list() { tree | jq -c "$JQ_LIST"; }
