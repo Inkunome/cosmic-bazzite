@@ -19,8 +19,8 @@
 #            the real terminal chooser (xdg-terminal-exec) from the list the checkout ships for the image
 #   item 5   pinned and dock files holding lines that name no application, bytes that are not UTF-8 and a very long
 #            line: the launcher, the dock and the strip still work, and only the line naming an application is used
-#   item 6   (R-6) two Returns close together, and Return then Escape, with the selection moved: at most the selected
-#            entry starts, once
+#   item 6   (R-6) two Returns close together (20, 60 and 120 ms apart), and Return then Escape, with the selection
+#            moved: the selected entry starts once after two Returns, and at most once after Return then Escape
 #   item 7   (R-44) a pin written to a plain list file replaces it by a rename, its mode kept; a list file that is a link
 #            is not written, and the launcher says the list is managed elsewhere
 #   item 8   (R-45) the bar's volume scroll, its command from the session's eww.yuck run as the widget program runs it
@@ -408,9 +408,10 @@ sel_is() { [[ $(eww get sel 2>/dev/null) == "$1" ]]; }
 starts() { cat "$dir"/rec/qxk*.n 2>/dev/null | wc -l; }
 started_labels() { for f in "$dir"/rec/qxk*.n; do [[ -e $f ]] && basename "$f" .n; done | tr '\n' ' '; }
 more_than() { (($(starts) > $1)); }
-# press KEYS... with the selection moved DOWN times; EXPECTED is the label of the selected entry
+# press_case WHAT DOWN EXPECTED MUST KEYS...: press KEYS with the selection moved DOWN times; EXPECTED is the label of
+# the selected entry, which must start (once) when MUST is 1, and may start or not when it is 0
 press_case() {
-    local what=$1 down=$2 expected=$3; shift 3
+    local what=$1 down=$2 expected=$3 must=$4; shift 4
     rm -f "$dir"/rec/qxk*
     search "qxk" "Qxk one" "Qxk three" "Qxk two" || { close_launcher; return; }
     local k
@@ -422,7 +423,7 @@ press_case() {
     until_ 10 more_than 0 || true
     # a second start, if one were coming, comes within a few seconds of the first
     until_ 5 more_than 1 && why+=("$what: $(starts) starts ($(started_labels)), not one")
-    [[ $(started_labels) == "$expected " || $(started_labels) == "" ]] \
+    [[ $(started_labels) == "$expected " || ($must == 0 && $(started_labels) == "") ]] \
         || why+=("$what: started [$(started_labels)], not the selected $expected")
     echo "note item 6: $what: $(grep -c '^run ' "$dir/calls" 2>/dev/null) Enter commands reached the launcher's script, $(starts) start(s): $(started_labels)"
     close_launcher
@@ -432,9 +433,12 @@ mv -- "$CFG/scripts/apps" "$CFG/scripts/apps.qxtry-real"
 # shellcheck disable=SC2016 # $* and $0 are the wrapper's own, expanded when it runs
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/calls"\nexec "$(dirname "$0")/apps.qxtry-real" "$@"\n' "$dir" >"$CFG/scripts/apps"
 chmod 0755 "$CFG/scripts/apps"
-press_case "two Returns 20 ms apart" 1 qxk3 -k Return -k Return
-[[ $(started_labels) == "qxk3 " ]] || why+=("two Returns: the selected entry did not start")
-press_case "Return then Escape" 2 qxk2 -k Return -k Escape
+# the gaps: wtype's own 20 ms between keys, plus a pause; the re-check T-7 saw, before T-8, two starts of the selected
+# entry at 60 ms and the best match, never selected, started second at 120 ms
+press_case "two Returns 20 ms apart" 1 qxk3 1 -k Return -k Return
+press_case "two Returns 60 ms apart" 1 qxk3 1 -k Return -s 40 -k Return
+press_case "two Returns 120 ms apart" 2 qxk2 1 -k Return -s 100 -k Return
+press_case "Return then Escape" 2 qxk2 0 -k Return -k Escape
 mv -f -- "$CFG/scripts/apps.qxtry-real" "$CFG/scripts/apps"
 result "6 (two Returns close together, and Return then Escape: at most the selected entry, once)" "${why[@]}"
 
