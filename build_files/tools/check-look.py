@@ -3277,9 +3277,31 @@ def arith_internal_value(raw):
     return bool(re.fullmatch(r"[0-9]+|\$\(\(.*\)\)|\$(?:\{)?(?:SECONDS|RANDOM|EPOCHSECONDS)(?:\})?|\$#", raw, re.S))
 
 
+ARITH_ELEMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\[([^]]*)\]")
+
+
+def arith_element(raw):
+    """(array, subscript) when a word names one element of an array, as the target of an assignment (`a[i]=v`) or as
+    the name given to unset, read, printf -v or a test's -v (quotes around the word removed): bash evaluates the
+    subscript of an indexed array as arithmetic there. None otherwise, and for the subscripts @ and *."""
+    w = raw[1:-1] if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"" else raw
+    m = ARITH_ELEMENT.match(w)
+    if not m or m.group(2) in ("@", "*") or (w[m.end():] and not re.match(r"\+?=", w[m.end():])):
+        return None
+    return m.group(1), m.group(2)
+
+
 def sh_arith_problems(src):
     """Why a shell script of the session uses in arithmetic a value it read from another program unchecked (R-46)."""
     sc = ShScan(src)
+
+    def element(w):
+        """The subscript of an element named by the word `w`, recorded as arithmetic of its array (feature 0009 R-46:
+        `a[$w]=1`, `unset 'a[$w]'` and `read 'a[$w]'` evaluate the subscript of an indexed array)."""
+        e = arith_element(w[1])
+        if e:
+            sc.arith.append((w[2], e[1], e[0]))
+        return e
     probs = [f"[R-46] {p}" for p in sc.probs]
     line = sc.line
     # the commands: words between separators, with the separator that ends each
@@ -3319,14 +3341,29 @@ def sh_arith_problems(src):
     ext, internal, guards, assoc = [], [], [], set()    # (name, pos)
     locals_ = {}        # function scope -> the names it declares local (another variable than the same name outside)
     guard_defined = re.sub(r"\s+", " ", ARITH_GUARD_TEXT) in re.sub(r"\s+", " ", src)
+    compound = None     # the array whose compound assignment `a=( ... )` is being read: its `[i]=v` indexes
     for words, end_op, depth in cmds:
         ws = [w for w in words if w[0] == "w"]
-        if not ws or (end_op == "(" and len(ws) == 1):     # nothing, or the name of a function being defined
+        if compound is not None:
+            for w in ws:
+                m = re.match(r"\[([^]]*)\]\+?=", w[1])
+                if m:
+                    sc.arith.append((w[2], m.group(1), compound))
+            if end_op != ")":
+                continue
+            compound = None
+            continue
+        if ws and end_op == "(":
+            m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\+?=", ws[-1][1])
+            if m:
+                compound = m.group(1)
+        if not ws or (end_op == "(" and len(ws) == 1 and compound is None):   # nothing, or a function's name
             continue
         k = 0
         while k < len(ws) and re.match(r"[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=", ws[k][1]):
             name, value = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[[^]]*\])?\+?=(.*)", ws[k][1], re.S).groups()
             (internal if arith_internal_value(value) else ext).append((name, ws[k][2]))
+            element(ws[k])
             k += 1
         while k < len(ws) and ws[k][1] in (SH_KEYWORDS | {"time"}) - {"[[", "]]"}:
             k += 1
@@ -3346,9 +3383,10 @@ def sh_arith_problems(src):
                     if "A" in w[1][1:]:
                         assoc.update(x[1].split("=", 1)[0] for x in rest if not x[1].startswith("-"))
                     continue
-                m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)", w[1], re.S)
+                m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[[^]]*\])?\+?=(.*)", w[1], re.S)
                 if m:
                     (internal if arith_internal_value(m.group(2)) else ext).append((m.group(1), w[2]))
+                    element(w)
         elif prog == "read":
             j = 0
             while j < len(rest) and rest[j][1].startswith("-"):
@@ -3359,8 +3397,20 @@ def sh_arith_problems(src):
                     j += 1
                 j += 1
             ext += [(w[1], w[2]) for w in rest[j:] if SH_IDENT.fullmatch(w[1])]
+            for w in rest[j:]:
+                e = element(w)
+                if e:
+                    ext.append((e[0], w[2]))
+        elif prog == "unset":
+            for w in rest:
+                if not w[1].startswith("-"):
+                    element(w)
         elif prog in ("mapfile", "readarray", "printf", "getopts", "select"):
             ext += [(w[1], w[2]) for w in rest if SH_IDENT.fullmatch(w[1])]
+            if prog == "printf":
+                for j, w in enumerate(rest[:-1]):
+                    if w[1] == "-v" and element(rest[j + 1]):
+                        ext.append((arith_element(rest[j + 1][1])[0], rest[j + 1][2]))
         elif prog == "for" and rest and SH_IDENT.fullmatch(rest[0][1]):
             items = [w[1] for w in rest[2:] if w[1] not in (";",)]
             # digits, or the indexes of an array ("${!a[@]}"), which are digits
@@ -3387,6 +3437,10 @@ def sh_arith_problems(src):
                     for x in (ws[j - 1], ws[j + 1] if j + 1 < len(ws) else None):
                         if x is not None:
                             sc.arith.append((x[2], x[1], None))
+        if prog in ("[[", "test", "["):
+            for j, w in enumerate(ws[k + 1:-1], k + 1):
+                if w[1] == "-v":
+                    element(ws[j + 1])
     for at, expr, array in sc.arith:
         names, sets, why = arith_names(expr)
         if array is not None and array in assoc:
@@ -3486,6 +3540,19 @@ ARITH_SELF_TESTS = [
     ("a for loop over an array's indexes", False, "A=(a b)\nfor i in \"${!A[@]}\"; do echo \"${A[$i]}\"; done\n"),
     ("a fallback after the check", False,
      ARITH_SELF_HEAD + "read -r px <<<\"$x\"\nW=8\ndigits_only px || { px=$((W / 2)); }\necho $((px - 1))\n"),
+    # the subscript of an indexed array's element is arithmetic wherever the element is named (plan 0009 T-8)
+    ("an element assigned at a value read", True, "read -r w <<<\"$x\"\na[$w]=1\n"),
+    ("an element assigned at a bare name read", True, "read -r w <<<\"$x\"\na[w]=1\n"),
+    ("an element declared at a value read", True, "f() {\n    read -r w <<<\"$x\"\n    local a[$w]=1\n}\n"),
+    ("an element unset at a value read", True, "read -r w <<<\"$x\"\nunset 'a[$w]'\n"),
+    ("an element read into at a value read", True, "read -r w <<<\"$x\"\nread -r \"a[$w]\" <<<1\n"),
+    ("an element given to printf -v at a value read", True, "read -r w <<<\"$x\"\nprintf -v \"a[$w]\" %s 1\n"),
+    ("an element tested with -v at a value read", True, "read -r w <<<\"$x\"\n[[ -v a[$w] ]]\n"),
+    ("an index of a compound assignment read", True, "read -r w <<<\"$x\"\na=([$w]=1 [2]=2)\n"),
+    ("an element assigned once checked", False, ARITH_SELF_HEAD + "read -r w <<<\"$x\"\ndigits_only w || exit\na[$w]=1\n"),
+    ("an associative array's element and keys", False,
+     "declare -A m\nread -r w <<<\"$x\"\nm[$w]=1\nunset 'm[$w]'\nlocal -A n=([$w]=1)\n"),
+    ("a whole array unset or assigned", False, "unset 'a[@]'\na=(x y)\nb=()\n"),
 ]
 
 
