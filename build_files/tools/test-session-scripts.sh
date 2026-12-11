@@ -10,9 +10,10 @@
 #                     dock draws it through a label's :text, which reads backslash sequences and no markup: ink-scratch
 #                     writes each backslash of it twice (as the launcher's labels do, R-22) and leaves any other
 #                     character as it is
-#   winpill-cleanup   when the title-bar buttons' watcher ends before it has started its event loop, its cleanup signals
-#                     nothing by parent (an empty value once became `pkill -P 0`, every process whose parent is 0, the
-#                     first process of a namespace among them); once the loop runs, it stops the loop's children
+#   winpill-cleanup   (feature 0009 R-48) the title-bar buttons' watcher signals the children of a process only when the
+#                     number it holds is ASCII digits and greater than zero: its cleanup function, taken from the script,
+#                     is run with each kind of value; and the watcher itself, ended before and after its event loop
+#                     started (an empty value once became `pkill -P 0`, every process whose parent is 0)
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -73,6 +74,29 @@ else
 fi
 
 case_ winpill-cleanup
+# the cleanup function as written in the script, run with each value; kill, pkill and hide are stand-ins that record
+fn="$tmp/winpill-cleanup.bash"
+{
+    grep -E '^digits_only\(\) ' "$WINPILL"
+    grep -E '^\s*cleanup\(\) ' "$WINPILL"
+} >"$fn"
+if [[ $(wc -l <"$fn") -ne 2 ]]; then
+    no "digits_only and cleanup are not each one line of $WINPILL"
+else
+    for value in '' x 12a -1 ' 5' '5 ' 0 00 0x10 '1;2' $'1\n2' '+3' 4242 007; do
+        sent=$(bash -c '
+            kill() { echo "kill $*"; }; pkill() { echo "pkill $*"; }; hide() { :; }
+            source "$1"; poll=""; sub=$2; cleanup' _ "$fn" "$value")
+        case $value in
+            4242) expect=$'pkill -P 4242\nkill 4242' ;;
+            007) expect=$'pkill -P 007\nkill 007' ;;
+            *) expect='' ;;
+        esac
+        shown=$(printf '%q' "$value")
+        if [[ $sent == "$expect" ]]; then ok "process number $shown: ${expect:-no signal}" | tr '\n' ' '; echo
+        else no "process number $shown: sent [$(tr '\n' ' ' <<<"$sent")], not [$(tr '\n' ' ' <<<"$expect")]"; fi
+    done
+fi
 bin="$tmp/winpill-bin"
 run="$tmp/winpill-run"
 mkdir -p "$bin" "$run"
