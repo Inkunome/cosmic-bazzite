@@ -125,7 +125,6 @@
         (label :class "dim strip-hint" :visible {arraylength(scratch) == 0} :text "Alt+Esc minimises a window here")
         (for w in scratch
           (button :timeout "10s" :class "strip-win" :tooltip {w.name} :onclick "ink-scratch show ${w.id}"
-            ;; the initial and the title as written, cut to 24 characters by ink-scratch before it escapes them (R-49)
             (label :text {w.strip}))))
       (box :orientation "h" :space-evenly false :halign "end" :spacing 8
         ;; the dock of a landscape screen: the same apps as on a portrait screen, small, next to the player
