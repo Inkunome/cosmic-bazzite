@@ -6,10 +6,11 @@
 #   bash build_files/tools/test-session-scripts.sh      prints one line per assertion, exits 1 when any fails
 #
 # Cases:
-#   scratch-initial   (feature 0009 R-47) the initial of a minimised window is the character its title begins with; the
-#                     dock draws it through a label's :text, which reads backslash sequences and no markup: ink-scratch
-#                     writes each backslash of it twice (as the launcher's labels do, R-22) and leaves any other
-#                     character as it is
+#   scratch-initial   (feature 0009 R-47) the initial of a minimised window is the first character of its application
+#                     identifier (or of its class, for a window that has only a class), in upper case, or `?` when it
+#                     has neither; the title never decides. The dock draws it through a label's :text, which reads
+#                     backslash sequences and no markup: ink-scratch writes each backslash of it twice and leaves any
+#                     other character as it is
 #   winpill-cleanup   (feature 0009 R-48) the title-bar buttons' watcher signals the children of a process only when the
 #                     number it holds is ASCII digits and greater than zero: its cleanup function, taken from the script,
 #                     is run with each kind of value; and the watcher itself, ended before and after its event loop
@@ -33,30 +34,29 @@ command -v jq >/dev/null || { echo "FAIL: jq not found (ink-scratch relies on it
 case_ scratch-initial
 bin="$tmp/scratch-bin"
 mkdir -p "$bin"
-# the window manager's tree: minimised windows whose titles begin with a backslash before a letter, a backslash before
-# `u{41}`, the markup characters <, & and a quote, a lower-case letter and a letter of another script; their application
-# ids (or the class of an X11 window) begin otherwise, so that an initial taken from them is told apart
+# the window manager's tree: minimised windows whose application identifiers begin with a backslash before a letter,
+# with <, with &, with a lower-case letter; one with only a class; one with no identifier and no class; one with an
+# empty identifier; their titles begin otherwise, so that an initial taken from a title is told apart
 cat >"$bin/swaymsg" <<'EOF'
 #!/bin/sh
 [ "$1 $2" = "-t get_tree" ] || exit 1
 cat <<'TREE'
 {"nodes":[{"name":"__i3","nodes":[{"name":"__i3_scratch","floating_nodes":[
- {"id":11,"name":"\\nfoo","app_id":"alpha"},
- {"id":12,"name":"\\u{41} two","app_id":null,"window_properties":{"class":"Beta"}},
- {"id":13,"name":"<b>three</b>","app_id":"gamma"},
- {"id":14,"name":"&amp; four","app_id":"delta"},
- {"id":15,"name":"\"q","app_id":"eps"},
- {"id":16,"name":"zed","app_id":"Zeta"},
- {"id":17,"name":"été","app_id":"eta"}]}]}]}
+ {"id":11,"name":"one","app_id":"\\nfoo"},
+ {"id":12,"name":"two","app_id":"<b>app"},
+ {"id":13,"name":"three","app_id":"&amp;app"},
+ {"id":14,"name":"\\four","app_id":"zed"},
+ {"id":15,"name":"five","app_id":null,"window_properties":{"class":"beta"}},
+ {"id":16,"name":"six","app_id":null},
+ {"id":17,"name":"seven","app_id":""}]}]}]}
 TREE
 EOF
 chmod 0755 "$bin/swaymsg"
 if out=$(PATH="$bin:/usr/bin:/bin" bash "$SCRATCH" list); then
-    want='["\\\\","\\\\","<","&","\"","z","é"]'
-    want=$(jq -c . <<<"$want")
+    want='["\\\\","<","&","Z","B","?","?"]'
     got=$(jq -c '[.[].initial]' <<<"$out")
     if [[ $got == "$want" ]]; then
-        ok "each initial is the first character of the title, a backslash written twice, nothing else changed ($got)"
+        ok "each initial is the identifier's first character in upper case, or ?, a backslash written twice ($got)"
     else
         no "the initials are $got, not $want"
     fi

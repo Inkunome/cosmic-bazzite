@@ -10,12 +10,17 @@
 digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 set -u
 MARK=_ink_min
-# `initial` is the character the window's title begins with (feature 0009 R-47; "?" for a window with no title), drawn by
-# a label of the dock, which reads backslash sequences and no markup: each backslash is written twice so that it is drawn
-# as it is (as the launcher's labels, R-22; a title is text the session did not write). `name` goes to a tooltip.
-JQ_LIST='[.. | objects | select(.name? == "__i3_scratch") | .floating_nodes[]?
+# `initial` is the first character of the window's application identifier (of its class, for a window that has only a
+# class), in upper case, or "?" when it has neither (feature 0009 R-47). A label of the dock draws it, and a label reads
+# backslash sequences and no markup: each backslash is written twice so that it is drawn as it is (as the launcher's
+# labels, R-22; an identifier is text the session did not write). `name` goes to a tooltip, which draws it as it is.
+# shellcheck disable=SC2016 # $id and $app are variables of jq, not of the shell
+JQ_LIST='def esc: split("\\") | join("\\\\");
+  [.. | objects | select(.name? == "__i3_scratch") | .floating_nodes[]?
+  | (.app_id // "") as $id
+  | (if $id != "" then $id else (.window_properties.class // "") end) as $app
   | {id, name: (.name // ""), app: (.app_id // .window_properties.class // "?"),
-     initial: ((.name // "") | if . == "" then "?" else .[:1] end | split("\\") | join("\\\\"))}]'
+     initial: (if $app == "" then "?" else ($app | .[:1] | ascii_upcase | esc) end)}]'
 
 tree() { swaymsg -t get_tree; }
 list() { tree | jq -c "$JQ_LIST"; }
