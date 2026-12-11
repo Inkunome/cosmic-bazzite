@@ -5,8 +5,9 @@
 
 Standard library only. Every test runs the script as a program of its own, in a throwaway home with a throwaway data
 folder and runtime folder, with an environment built from nothing: no display, no window manager socket, no session
-bus (one test starts a private bus of its own). The programs the script calls (eww, swaymsg, notify-send, sh, the dash
-script, gtk-launch, gtk4-launch) are replaced by recorders that write their arguments to a log and exit. In the entry
+bus (one test starts a private bus of its own). The programs the script calls (eww-wayland, swaymsg, notify-send,
+gtk-launch, gtk4-launch) are replaced by recorders that write their arguments to a log and exit, and so are the programs
+it must never start (sh, the image's eww, which is a shell script, and every other script of the session). In the entry
 tests and the resolution tests gtk-launch is a stand-in that does what gtk-launch does, short of opening a display: it
 finds the entry by its identifier with GLib's own lookup (g_desktop_app_info_new on the identifier, with `.desktop` added
 unless it ends with it) and hands the file found to the system's GLib (`gio launch`), which interprets its command; the
@@ -65,6 +66,11 @@ def enter_command(text):
     # detached with setsid -f (eww 0.6 cuts an input's Enter command at 200 ms): the script receives the same arguments
     assert accepts[0] == "setsid -f " + APPS_CMD + ' run \\"$1\\"', accepts[0]
     return ["run", text]
+# the session's other scripts, beside the launcher's script in the checkout it is from (and the four the launcher once
+# started, should that folder be incomplete)
+SESSION_SCRIPTS = sorted({f for f in os.listdir(os.path.dirname(SCRIPT))
+                          if f != os.path.basename(SCRIPT) and os.path.isfile(os.path.join(os.path.dirname(SCRIPT), f))}
+                         | {"dash", "launch", "panic", "screens"})
 TOKEN_RE = re.compile(r"[A-Za-z0-9%._][A-Za-z0-9%._-]{0,1023}", re.ASCII)
 NOT_FOUND = "application not found"
 
@@ -85,10 +91,10 @@ sys.exit(code)
 
 FAKE_EWW = r'''#!/usr/bin/python3 -I
 import json, os, sys
-LOG, STATE = %r, %r
+NAME, LOG, STATE = %r, %r, %r
 args = sys.argv[1:]
 with open(LOG, "a") as f:
-    f.write(json.dumps({"prog": "eww", "argv": [os.fsencode(a).hex() for a in args]}) + "\n")
+    f.write(json.dumps({"prog": NAME, "argv": [os.fsencode(a).hex() for a in args]}) + "\n")
 try:
     with open(STATE) as f:
         st = json.load(f)
@@ -131,6 +137,18 @@ elif args[:1] == ["get"] and len(args) == 2:
         st["vars"].update(h["set"])
         if "active" in h:   # the launcher closed (Escape) or opened right after that read
             st["active"] = h["active"]
+        with open(STATE + ".tmp", "w") as f:
+            json.dump(st, f)
+        os.replace(STATE + ".tmp", STATE)
+elif args[:1] == ["close"]:
+    # a close that fails (close_fail="exit") or does not answer ("hang") leaves the launcher listed
+    if st.get("close_fail") == "exit":
+        sys.exit(1)
+    if st.get("close_fail") == "hang":
+        import time
+        time.sleep(30)
+    if "launcher" in args[1:]:
+        st["active"] = ""
         with open(STATE + ".tmp", "w") as f:
             json.dump(st, f)
         os.replace(STATE + ".tmp", STATE)
@@ -215,14 +233,20 @@ class Env:
         self.script = os.path.join(self.scripts, "apps")
         shutil.copyfile(SCRIPT, self.script)
         os.chmod(self.script, 0o755)
-        self._exe(os.path.join(self.scripts, "dash"), RECORDER % ("dash", self.log, self.exits))
+        # every other script of the session, recorded as "script:<name>": the launcher's script starts none of them
+        for name in SESSION_SCRIPTS:
+            self._exe(os.path.join(self.scripts, name), RECORDER % ("script:" + name, self.log, self.exits))
         for name in ("swaymsg", "notify-send", "sh", "gtk4-launch", "zrec", "zsvc"):
             self.recorder(name)
         if glib:
             self._exe(os.path.join(self.bin, "gtk-launch"), GLIB_LAUNCH % self.log)
         else:
             self.recorder("gtk-launch")
-        self._exe(os.path.join(self.bin, "eww"), FAKE_EWW % (self.log, self.state))
+        # the widget program, eww-wayland, recorded as "eww"; the image's /usr/bin/eww is a shell script in front of it
+        # (build_files/build-eww.sh), recorded as "eww-script", which works the same so that a script starting it is
+        # told apart only by that record
+        self._exe(os.path.join(self.bin, "eww-wayland"), FAKE_EWW % ("eww", self.log, self.state))
+        self._exe(os.path.join(self.bin, "eww"), FAKE_EWW % ("eww-script", self.log, self.state))
         self.set_state({}, launcher_open=False)
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": self.home, "LANG": "C.UTF-8",
                     "XDG_DATA_HOME": os.path.join(self.home, ".local", "share"),
@@ -420,7 +444,8 @@ class Launch(Base):
                 self.assertEqual(e.run("launch", q).returncode, 0)
                 self.started_args(ident)
                 self.assertEqual(e.calls("zrec"), [])       # the recorder gtk-launch starts nothing
-                self.assertEqual(e.args("dash"), [["close"]])
+                self.assertEqual([a for a in e.args("eww") if a[:1] == ["close"]],
+                                 [["close", "dashboard", "launcher", "expose"]])
                 e.clear_log()
                 self.assertEqual(e.run("toggle-pin", q).returncode, 0)
                 self.assertIn(ident.encode(), e.read(e.pins).split(b"\n"))
@@ -697,15 +722,18 @@ class Search(Base):
         e.clear_log()
         e.enter("zqxbest")
         self.started_args("zqxbest")
+        e.set_flags(launcher_open=True)     # a start closes the launcher: the person opens it again
         e.run("search", "zqxbest")
         e.run("nav", "next")
         e.clear_log()
         e.enter("zqxbest")
         self.started_args("zqxother")
+        e.set_flags(launcher_open=True)
         e.run("search", "other zqx")
         e.clear_log()
         e.enter("other zqx")
         self.started_args("zqxother")
+        e.set_flags(launcher_open=True)     # open, so that what is judged below is the empty list
         for text in ("zqxnomatch", "zqx'best", "   ", "$(touch M)"):
             with self.subTest(text=text):
                 e.run("search", text)
@@ -825,7 +853,8 @@ class Search(Base):
         e.clear_log()
         e.enter("zqxsel")
         self.started_args("zqxsel2")
-        # and with nothing moved, the first entry
+        # and with nothing moved, the first entry (the launcher opened again after the start closed it)
+        e.set_flags(launcher_open=True)
         e.run("search", "zqxsel")
         e.clear_log()
         e.enter("zqxsel")
@@ -848,6 +877,8 @@ class Search(Base):
         for p in procs:
             p.wait(timeout=60)
         self.assertEqual(e.args("gtk-launch"), [["--", "zqxtwice2"]])
+        # a press after the start, while the launcher still shows the same list (its close not done yet, or failed)
+        e.set_flags(launcher_open=True)
         e.clear_log()
         e.enter("zqxtwice")
         self.assertEqual(e.calls("gtk-launch"), [])
@@ -1717,6 +1748,127 @@ class Lists(Base):
         time.sleep(1.6)
         self.assertEqual(e.var("lmsg"), "added Zqxone to the dock")
         self.assertEqual(e.calls("sh"), [])
+
+ALLOWED_PROGRAMS = {"eww", "swaymsg", "notify-send", "gtk-launch", "gtk4-launch"}
+CLOSE_ARGS = ["close", "dashboard", "launcher", "expose"]
+
+
+class Close(Base):
+    """Q-19 of feature 0009 (R-31 as written): the launcher closes itself by starting the widget program and the window
+    manager by argument lists, as `dash close` did; it starts no shell and no script of the session."""
+
+    def assert_closed_directly(self):
+        e = self.e
+        self.assertEqual([c["prog"] for c in e.calls() if c["prog"] not in ALLOWED_PROGRAMS], [])
+        mode = ("swaymsg", ["-q", "mode", "default"])
+        close = ("eww", CLOSE_ARGS)
+        seen = [(c["prog"], c["args"]) for c in e.calls()]
+        self.assertEqual(seen.count(close), 1, seen)
+        self.assertEqual(seen.count(mode), 1, seen)
+        # the window manager leaves the launcher's mode, then the windows close, in the order of `dash close`
+        self.assertLess(seen.index(mode), seen.index(close))
+
+    def test_closing_starts_no_shell_and_no_session_script(self):
+        e = self.e
+        e.app("zqxclose", "Zqxclose")
+        e.app("zqxgone", "Zqxgone", exec_line="zqx-no-such-program")
+        with self.subTest(way="Enter"):
+            e.set_state({}, launcher_open=True)
+            e.run("search", "zqxclose")
+            e.clear_log()
+            self.assertEqual(e.enter("zqxclose").returncode, 0)
+            self.started_args("zqxclose")
+            self.assert_closed_directly()
+        with self.subTest(way="a click on a result"):
+            q = e.search_q("zqxclose")
+            e.clear_log()
+            self.assertEqual(e.run("launch", q).returncode, 0)
+            self.started_args("zqxclose")
+            self.assert_closed_directly()
+        with self.subTest(way="a start that fails"):
+            e.recorder("gtk-launch", exit_code=1)
+            e.clear_log()
+            self.assertNotEqual(e.run("launch", q).returncode, 0)
+            self.assertEqual([a[2] for a in e.args("notify-send")], ["Could not start"])
+            self.assert_closed_directly()
+            e.recorder("gtk-launch", exit_code=0)
+        with self.subTest(way="an entry whose program cannot be found"):
+            q = e.search_q("zqxgone")
+            e.clear_log()
+            self.assertNotEqual(e.run("launch", q).returncode, 0)
+            self.assertEqual(e.calls("gtk-launch"), [])
+            self.assertEqual([a[2:] for a in e.args("notify-send")], [["Could not start", "Zqxgone"]])
+            self.assert_closed_directly()
+        e.nothing_started(self)
+
+    def test_a_failed_close_leaves_nothing_the_next_enter_starts(self):
+        """A failure of the window manager or of the widget program while closing (an error, or no answer) ends the
+        start in a bounded time, and the next Enter on the same field starts nothing: the launcher is either closed or
+        still shows the list that was used."""
+        e = self.e
+        e.app("zqxclose", "Zqxclose")
+        for failure in ("swaymsg fails", "eww fails", "eww does not answer"):
+            with self.subTest(failure=failure):
+                flags = {"close_fail": {"eww fails": "exit", "eww does not answer": "hang"}.get(failure)}
+                e.recorder("swaymsg", exit_code=1 if failure == "swaymsg fails" else 0)
+                e.set_state({}, launcher_open=True, **flags)
+                e.run("search", "zqxclose")
+                e.clear_log()
+                t0 = time.monotonic()
+                self.assertEqual(e.enter("zqxclose").returncode, 0)
+                self.assertLess(time.monotonic() - t0, 15)
+                self.started_args("zqxclose")
+                # both steps of the close were tried, whichever failed
+                self.assertIn(["-q", "mode", "default"], e.args("swaymsg"))
+                self.assertIn(CLOSE_ARGS, e.args("eww"))
+                e.clear_log()
+                self.assertEqual(e.enter("zqxclose").returncode, 0)
+                self.assertEqual(e.calls("gtk-launch"), [])
+                self.assertEqual(e.calls("gtk4-launch"), [])
+                e.nothing_started(self)
+        e.recorder("swaymsg", exit_code=0)
+
+    def test_closing_keeps_the_lock_of_the_session_commands(self):
+        """As `dash close`: the close waits up to 2 s for the lock that orders the session's open and close commands,
+        closes without it when it stays held (and leaves it to its holder), removes one left over for more than 10 s,
+        and releases the lock it took."""
+        e = self.e
+        e.app("zqxclose", "Zqxclose")
+        lock = os.path.join(e.env["XDG_RUNTIME_DIR"], "ink-dash.lock.d")
+        for held in ("free", "held", "left over"):
+            with self.subTest(lock=held):
+                if held != "free":
+                    os.mkdir(lock)
+                if held == "left over":
+                    t = time.time() - 20
+                    os.utime(lock, (t, t))
+                e.set_state({}, launcher_open=True)
+                e.run("search", "zqxclose")
+                e.clear_log()
+                t0 = time.monotonic()
+                self.assertEqual(e.enter("zqxclose").returncode, 0)
+                took = time.monotonic() - t0
+                self.started_args("zqxclose")
+                self.assertIn(CLOSE_ARGS, e.args("eww"))
+                self.assertEqual(os.path.isdir(lock), held == "held")
+                if held == "held":
+                    self.assertGreaterEqual(took, 1.9)
+                    os.rmdir(lock)
+
+    def test_the_widget_program_is_started_without_its_shell_wrapper(self):
+        """The image's /usr/bin/eww is a shell script in front of eww-wayland: the launcher's script starts eww-wayland
+        itself, in every command."""
+        e = self.e
+        e.app("zqxclose", "Zqxclose")
+        e.set_state({}, launcher_open=True)
+        for args in (("search", "zqxclose"), ("nav", "next"), ("pinned",), ("toggle-pin", "zqxclose"),
+                     ("dock-toggle", "zqxclose")):
+            e.run(*args)
+        e.enter("zqxclose")
+        time.sleep(3)   # the clearing of the confirmation line, by the script itself, 2.5 s later
+        self.assertNotEqual(e.calls("eww"), [])
+        self.assertEqual(e.calls("eww-script"), [])
+
 
 if __name__ == "__main__":
     for var in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):

@@ -224,9 +224,18 @@ edit "$(S apps)" "$SAY" '["/usr/bin/bash", "clear.sh", text]'
 check converted
 refused "scripts/apps starts bash on a script file" 'scripts/apps: \[R-31\] line [0-9]+: starts the shell /usr/bin/bash'
 fresh_converted
-edit "$(S apps)" '"dash"), "close"], timeout=10)' '"dash"), "close", sys.argv[-1]], timeout=10)'
+# Q-19 of feature 0009: no script of the session, even with arguments written in the script, and not the image's eww
+edit "$(S apps)" '["eww-wayland", "close", "dashboard", "launcher", "expose"]' '[os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash"), "close"]'
 check converted
-refused "scripts/apps hands the shell script dash a value" 'scripts/apps: \[R-31\] line [0-9]+: hands the shell script dash a value built at run time'
+refused "scripts/apps closes the launcher through dash, with literal arguments" 'scripts/apps: \[R-31\] line [0-9]+: starts the session.s script dash'
+fresh_converted
+edit "$(S apps)" '["eww-wayland", "close", "dashboard", "launcher", "expose"]' '["/etc/skel/.config/eww/scripts/launch", "terminal"]'
+check converted
+refused "scripts/apps starts the session's script launch by its absolute path" 'scripts/apps: \[R-31\] line [0-9]+: starts the program /etc/skel/.config/eww/scripts/launch by a path'
+fresh_converted
+edit "$(S apps)" '["eww-wayland", "close", "dashboard", "launcher", "expose"]' '["eww", "close", "dashboard", "launcher", "expose"]'
+check converted
+refused "scripts/apps starts the image's eww, a shell script" 'scripts/apps: \[R-31\] line [0-9]+: starts eww, a script a shell interprets'
 fresh_converted
 edit "$(S apps)" '["swaymsg", "-q", "mode", "launcher" if text else "launcher-pinned"]' '["swaymsg", "exec", text]'
 check converted

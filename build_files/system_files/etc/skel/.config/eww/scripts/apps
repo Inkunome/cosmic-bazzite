@@ -28,7 +28,9 @@ beginning with `-`, 1024 characters at most. A token is accepted only in that ex
 designates an application of the index held at that moment. An application is started by handing its identifier, as
 one argument after `--`, to the system's desktop-entry launcher (gtk-launch), as a process of its own, and only when the
 file that launcher will start for that identifier is the file of the entry the index holds: this script never reads an
-entry's command, never builds a command line, starts no shell and never hands text to the window manager.
+entry's command, never builds a command line, starts no shell and never hands text to the window manager. It
+starts only compiled programs: eww-wayland (the image's `eww` is a shell script in front of it), swaymsg,
+notify-send, gtk-launch or gtk4-launch, and itself; it closes the launcher itself, as `dash close` does.
 """
 import configparser
 import fcntl
@@ -493,7 +495,7 @@ def run_quiet(argv, timeout=5, **kw):
 def eww(**kv):
     ok = True
     for k, v in kv.items():
-        r = run_quiet(["eww", "update", f"{k}={v}"])
+        r = run_quiet(["eww-wayland", "update", f"{k}={v}"])
         ok = ok and r is not None
     return ok
 
@@ -505,7 +507,7 @@ def launcher_state():
     """OPEN when eww lists the launcher's window, CLOSED when it answers and does not list it, UNKNOWN when the list
     cannot be read (eww failed, did not answer within its time, or answered something that is not UTF-8): a read that
     fails is never taken for a closed launcher (feature 0009 R-6)."""
-    r = run_quiet(["eww", "active-windows"], capture_output=True)
+    r = run_quiet(["eww-wayland", "active-windows"], capture_output=True)
     if r is None or r.returncode != 0:
         return UNKNOWN
     try:
@@ -521,7 +523,7 @@ def launcher_open():
 
 def eww_get_exact(var):
     """The value of an eww variable exactly as held (eww get adds one line feed); None when it cannot be read."""
-    r = run_quiet(["eww", "get", var], capture_output=True)
+    r = run_quiet(["eww-wayland", "get", var], capture_output=True)
     if r is None or r.returncode != 0:
         return None
     out = r.stdout.decode("utf-8", "replace")
@@ -628,7 +630,7 @@ def refresh_lists(apps):
     gen, query = eww_get_exact("qgen"), eww_get_exact("query")
     if gen is None or query is None:
         return
-    argv = ["eww", "update", f"pinned={dumps(shown(apps, pinned_apps(apps), False))}"]
+    argv = ["eww-wayland", "update", f"pinned={dumps(shown(apps, pinned_apps(apps), False))}"]
     if query:
         argv.append(f"query={query}")
         argv.append(f"results={dumps(shown(apps, matches(apps, query), True))}")
@@ -638,8 +640,43 @@ def refresh_lists(apps):
     run_quiet(argv)
 
 
+DASH_LOCK = "ink-dash.lock.d"
+
+
 def close_dash():
-    run_quiet([os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash"), "close"], timeout=10)
+    """Close the launcher as `dash close` does, without starting that script: starting a script that a shell interprets
+    starts a shell (feature 0009 R-31, Q-19). Wait up to 2 s for the lock that orders the session's open and close
+    commands (removing one left over for more than 10 s, and closing without it when it stays held), leave the window
+    manager's launcher mode, then close the three windows within 3 s. The mode and the window names are literals of
+    this script. A step that fails is passed over and `dash close`'s last resort (the `panic` script, a shell script) is
+    not run: the next Enter starts nothing from a launcher left open, since the list it shows was used, nor from one
+    whose state cannot be read."""
+    lock = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", DASH_LOCK)
+    got = False
+    for _ in range(20):
+        try:
+            os.mkdir(lock)
+            got = True
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.lstat(lock).st_mtime > 10.2:
+                    os.rmdir(lock)
+            except OSError:
+                pass
+        except OSError:
+            pass
+        time.sleep(0.1)
+    try:
+        run_quiet(["swaymsg", "-q", "mode", "default"])
+        run_quiet(["eww-wayland", "close", "dashboard", "launcher", "expose"], timeout=3,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        if got:
+            try:
+                os.rmdir(lock)
+            except OSError:
+                pass
 
 
 class Unknown(Exception):
@@ -778,7 +815,7 @@ def push_search(apps, text):
     res = dumps(shown(apps, found, True))
     gen = os.urandom(8).hex()
     for query in (text, text[:16384]):
-        r = run_quiet(["eww", "update", f"query={query}", f"results={res}", "sel=0", f"qgen={gen}"])
+        r = run_quiet(["eww-wayland", "update", f"query={query}", f"results={res}", "sel=0", f"qgen={gen}"])
         if r is not None:
             break
     return found
@@ -947,7 +984,7 @@ def main(argv):
         apps = load()
         if cmd == "pinned":
             res = dumps(shown(apps, pinned_apps(apps), False))
-            run_quiet(["eww", "update", f"pinned={res}", f"qgen={new_gen()}"])
+            run_quiet(["eww-wayland", "update", f"pinned={res}", f"qgen={new_gen()}"])
             if sys.stdout.isatty():
                 print(res)
         elif cmd == "dock":

@@ -1292,7 +1292,8 @@ INPUT_COMMAND = re.compile(r'(?:setsid -f )?~/\.config/eww/scripts/apps (?:searc
 STATED_LIMIT = ("stated limit (feature 0009 R-43): this check reads eww.yuck and the launcher's scripts "
                 f"({', '.join(('apps', 'dash', 'launch'))}); it does not read the session's other scripts, which "
                 "receive no text of an input and no token, nor the programs that produce the fields declared safe "
-                "(SAFE_FIELDS), whose word for what they put there is taken")
+                "(SAFE_FIELDS), whose word for what they put there is taken; nor the programs of the launcher's allow "
+                "list (PY_PROGRAMS), whose being compiled in the image is taken from where each is built or packaged")
 # expression functions whose result is made of their arguments (so the arguments are followed); any other is refused
 PURE_FUNCTIONS = EWW_FUNCTIONS - {"get_env"}
 
@@ -1306,11 +1307,24 @@ INPUT_PROGRAMS = {"fuzzel", "wofi", "rofi", "rofi-wayland", "dmenu", "dmenu_run"
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "yash", "posh", "fish", "csh", "tcsh", "busybox", "rbash",
           "oksh", "loksh", "pdksh", "nu", "elvish", "xonsh"}
 WM_COMMANDS = {"swaymsg", "i3-msg"}
-# programs scripts/apps may start, each checked below; adding one means checking that it never runs an argument as code.
-# No shell, whatever its command (feature 0009 R-31 as replaced on 2026-11-25): every name of SHELLS is refused.
-PY_PROGRAMS = {"eww", "swaymsg", "notify-send", "gtk-launch", "gtk4-launch"}
-# the launcher's scripts that are shell scripts: started by the Python script only with arguments written in it
-SH_SIBLINGS = {"dash", "launch"}
+# The allow list of the programs the launcher's Python script may start (feature 0009 R-31, Q-19: starting a script
+# that a shell interprets starts a shell, so the script starts no shell and no script of the session, by any path). Each
+# is a compiled program started by its bare name, and each is checked below; adding one means checking that it is
+# compiled in the image and never runs an argument as code. Besides these, the script may start only itself (its own
+# path, for `apps clear-message`): it is Python run with -I, read by this same check, never a shell script.
+PY_PROGRAMS = {
+    "eww-wayland": "the widget program, compiled by the image (build_files/build-eww.sh); only the commands of "
+                   "EWW_SUBCOMMANDS, none of which runs an argument",
+    "swaymsg": "the window manager's compiled client; only arguments written in the script, since the window manager "
+               "runs a command it is given",
+    "notify-send": "the compiled client of the notification service, which shows its arguments as text",
+    "gtk-launch": "GTK 3's compiled launcher, which starts a desktop entry by its identifier through GLib",
+    "gtk4-launch": "GTK 4's compiled launcher, which starts a desktop entry by its identifier through GLib",
+}
+# programs that are scripts a shell interprets although their names do not say so, with where that is decided
+PY_SHELL_SCRIPTS = {
+    "eww": "the image's /usr/bin/eww is a shell script in front of eww-wayland (build_files/build-eww.sh)",
+}
 EWW_SUBCOMMANDS = {"update", "get", "active-windows", "open", "close", "ping", "poll"}
 PY_SPAWN = {"run", "Popen", "call", "check_call", "check_output"}
 PY_SUBPROCESS_NAMES = PY_SPAWN | {"DEVNULL", "PIPE", "STDOUT", "TimeoutExpired", "SubprocessError",
@@ -2022,9 +2036,10 @@ def ffi_problems(tree, parents, func_of, ffi_import):
     return probs
 
 
-def py_launcher_problems(src, siblings):
-    """Why a Python script of the launcher could hand a value built at run time to a shell or to the window manager,
-    or start an input program. `siblings` are the launcher's scripts it may start by their path."""
+def py_launcher_problems(src, own):
+    """Why a Python script of the launcher could start a shell or a program not in PY_PROGRAMS, hand a value built at
+    run time to the window manager, or start an input program. `own` is the script's own name: the one file it may
+    start by its path."""
     try:
         tree = ast.parse(src)
     except SyntaxError as e:
@@ -2274,11 +2289,9 @@ def py_launcher_problems(src, siblings):
             continue
         for p in sorted(progs):
             if p.startswith("sibling:"):
-                if p[8:] not in siblings:
-                    probs.append(f"[R-31] {ln(c)}: starts the script {p[8:]}, which is not one of the launcher's "
-                                 "scripts")
-                elif p[8:] in SH_SIBLINGS and not all(fixed(e) for e in elts[1:]):
-                    probs.append(f"[R-31] {ln(c)}: hands the shell script {p[8:]} a value built at run time")
+                if p[8:] != own:
+                    probs.append(f"[R-31] {ln(c)}: starts the session's script {p[8:]}: the launcher's script starts "
+                                 "no script of the session but itself (a script a shell interprets starts a shell)")
                 continue
             name = p.rsplit("/", 1)[-1]
             if name in INPUT_PROGRAMS:
@@ -2286,13 +2299,18 @@ def py_launcher_problems(src, siblings):
             elif name in SHELLS:
                 probs.append(f"[R-31] {ln(c)}: starts the shell {p}: the launcher's script starts no shell, whatever "
                              "its command")
+            elif "/" in p:
+                probs.append(f"[R-31] {ln(c)}: starts the program {p} by a path: the launcher's script starts the "
+                             "programs of PY_PROGRAMS by their names, and no other file but itself")
+            elif name in PY_SHELL_SCRIPTS:
+                probs.append(f"[R-31] {ln(c)}: starts {p}, a script a shell interprets ({PY_SHELL_SCRIPTS[name]})")
             elif name not in PY_PROGRAMS:
-                probs.append(f"[R-31] {ln(c)}: starts {p}, which the check does not know: check that it never runs "
-                             "an argument as code, then add it to PY_PROGRAMS")
+                probs.append(f"[R-31] {ln(c)}: starts {p}, which is not in the allow list PY_PROGRAMS: check that "
+                             "it is compiled in the image and never runs an argument as code, then add it there")
             elif name in WM_COMMANDS:
                 if not all(fixed(e) for e in elts[1:]):
                     probs.append(f"[R-31] {ln(c)}: hands the window manager a value built at run time")
-            elif name == "eww":
+            elif name == "eww-wayland":
                 if len(elts) < 2 or not (isinstance(elts[1], ast.Constant) and elts[1].value in EWW_SUBCOMMANDS):
                     probs.append(f"[R-31] {ln(c)}: eww with a command that is not one of {sorted(EWW_SUBCOMMANDS)}")
     return probs
@@ -2534,10 +2552,10 @@ def sh_launcher_problems(src):
     return list(dict.fromkeys(probs))
 
 
-def launcher_script_problems(src, siblings):
+def launcher_script_problems(src, own):
     first = src.split("\n", 1)[0]
     if re.match(r"#!\s*/\S*python3?(\s|$)", first):
-        return py_launcher_problems(src, siblings)
+        return py_launcher_problems(src, own)
     if re.match(r"#!\s*(/bin/(ba)?sh|/usr/bin/(ba)?sh|/usr/bin/env\s+(ba)?sh)(\s|$)", first):
         return sh_launcher_problems(src)
     return [f"[R-31] the script starts with {first!r}: neither Python nor a POSIX shell, so the check cannot read it"]
@@ -2582,9 +2600,10 @@ def notify(title, body=""):
 def start(app, text):
     for prog in ("gtk-launch", "gtk4-launch"):
         subprocess.Popen([prog, "--", app])
-    run_quiet([os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash"), "close"], timeout=10)
+    run_quiet(["swaymsg", "-q", "mode", "default"])
+    run_quiet(["eww-wayland", "close", "dashboard", "launcher", "expose"], timeout=3)
     run_quiet(["swaymsg", "-q", "mode", "launcher" if text else "launcher-pinned"])
-    run_quiet(["eww", "update", f"query={text}"], capture_output=True)
+    run_quiet(["eww-wayland", "update", f"query={text}"], capture_output=True)
 
 
 def glib_entry_file(ident):
@@ -2619,6 +2638,24 @@ trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 
 
 SELF_TEST_SAY = '''[os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps"), "clear-message", text]'''
+SELF_TEST_CLOSE = '''    run_quiet(["eww-wayland", "close", "dashboard", "launcher", "expose"], timeout=3)
+'''
+SELF_TEST_HERE = "os.path.join(os.path.dirname(os.path.abspath(__file__)), "
+
+
+def close_case(new):
+    """The launcher's script, its close done by `new` (lines of the function start) instead."""
+    return py_case(SELF_TEST_CLOSE, new)
+
+
+# an argument list that each program of PY_PROGRAMS is started with in the self-tests (all of it written in the script)
+SELF_TEST_ALLOWED = {
+    "eww-wayland": '["eww-wayland", "close", "launcher"]',
+    "swaymsg": '["swaymsg", "-q", "mode", "default"]',
+    "notify-send": '["notify-send", "--", "Could not start"]',
+    "gtk-launch": '["gtk-launch", "--", "org.example.App"]',
+    "gtk4-launch": '["gtk4-launch", "--", "org.example.App"]',
+}
 
 
 def py_case(old, new):
@@ -2823,7 +2860,40 @@ SHELL_SELF_TESTS = [
     ("the shell named dash", True, "python", py_case(SELF_TEST_SAY, '["dash", "-c", "x"]')),
     ("a shell held in a name", True, "python",
      py_case("    subprocess.Popen(" + SELF_TEST_SAY + ")\n", "    shell = 'sh'\n    subprocess.Popen([shell, 'x'])\n")),
-    ("the launcher's shell script given a value", True, "python", py_case('"dash"), "close"]', '"dash"), "close", app]')),
+    # Q-19 of feature 0009: no script of the session either, by whatever path, with whatever arguments
+    ("the launcher closed through dash, with literal arguments", True, "python",
+     close_case("    run_quiet([" + SELF_TEST_HERE + '"dash"), "close"], timeout=10)\n')),
+    ("the session's script launch, with literal arguments", True, "python",
+     close_case("    run_quiet([" + SELF_TEST_HERE + '"launch"), "terminal"])\n')),
+    ("the session's script dash given a value", True, "python",
+     close_case("    run_quiet([" + SELF_TEST_HERE + '"dash"), "close", app])\n')),
+    ("the session's script by its absolute path", True, "python",
+     close_case('    run_quiet(["/etc/skel/.config/eww/scripts/launch", "terminal"])\n')),
+    ("the session's script by a path under the home", True, "python",
+     close_case('    run_quiet([os.path.expanduser("~/.config/eww/scripts/dash"), "close"])\n')),
+    ("an allowed name by an absolute path", True, "python",
+     close_case('    run_quiet(["/usr/bin/eww-wayland", "close", "launcher"])\n')),
+    ("an allowed name by a relative path", True, "python",
+     close_case('    run_quiet(["./swaymsg", "-q", "mode", "default"])\n')),
+    ("the session's script held in a variable", True, "python",
+     close_case("    script = " + SELF_TEST_HERE + '"dash")\n    run_quiet([script, "close"])\n')),
+    ("the session's script's name held in a variable", True, "python",
+     close_case('    name = "dash"\n    run_quiet([' + SELF_TEST_HERE + 'name), "close"])\n')),
+    ("the session's script through env", True, "python",
+     close_case('    run_quiet(["env", ' + SELF_TEST_HERE + '"dash"), "close"])\n')),
+    ("the session's script through /usr/bin/env", True, "python",
+     close_case('    run_quiet(["/usr/bin/env", "dash", "close"])\n')),
+    ("the session's script through exec -a", True, "python",
+     close_case('    run_quiet(["exec", "-a", "apps", ' + SELF_TEST_HERE + '"dash"), "close"])\n')),
+    ("the session's script under the name of an allowed program", True, "python",
+     close_case('    run_quiet(["swaymsg", "-q", "mode", "default"], executable=' + SELF_TEST_HERE + '"dash"))\n')),
+    ("the image's eww, a shell script", True, "python", close_case('    run_quiet(["eww", "close", "launcher"])\n')),
+    ("the launcher's own script restarting itself", False, "python",
+     close_case("    run_quiet([" + SELF_TEST_HERE + '"apps"), "clear-message", text])\n')),
+] + [
+    (f"the allowed program {name}", False, "python", close_case(f"    run_quiet({argv})\n"))
+    for name, argv in sorted(SELF_TEST_ALLOWED.items())
+] + [
     ("shell=True at the wrapper's caller", True, "python",
      py_case("run_quiet(argv)", "run_quiet(argv, shell=True)")),
     ("shell=True directly", True, "python",
@@ -2851,8 +2921,9 @@ SHELL_SELF_TESTS = [
      py_case('["notify-send", "--", title]', '["xdg-open", "--", title]')),
     ("a program through env", True, "python", py_case('["notify-send", "--", title]', '["env", "sh", "-c", title]')),
     ("an input program", True, "python", py_case('["notify-send", "--", title]', '["fuzzel", "--dmenu"]')),
-    ("a sibling that is not a launcher script", True, "python", py_case('"dash"), "close"]', '"panic"), "close"]')),
-    ("eww with an unknown command", True, "python", py_case('["eww", "update",', '["eww", text,')),
+    ("a sibling that is not a launcher script", True, "python",
+     close_case("    run_quiet([" + SELF_TEST_HERE + '"panic")])\n')),
+    ("eww with an unknown command", True, "python", py_case('["eww-wayland", "update",', '["eww-wayland", text,')),
     ("subprocess imported under another name", True, "python",
      py_case("import subprocess\n", "import subprocess as sp\n")),
     ("a function imported from subprocess", True, "python",
@@ -2960,12 +3031,15 @@ def shell_self_test(kind, text):
         exc = SELF_TEST_EXCEPTIONS if kind == "yuck-exc" else ()
         reasons, _, _ = yuck_shell_reasons(SELF_TEST_HEAD + text, SELF_TEST_SCRIPTS, exc)
         return reasons
-    return launcher_script_problems(text, {"dash", "apps"})
+    return launcher_script_problems(text, "apps")
 
 
 def cmd_shell_commands(root, strict):
     for p in declaration_problems():
         err(p)
+    if set(SELF_TEST_ALLOWED) != set(PY_PROGRAMS):
+        err(f"self-tests: the allowed programs tried ({sorted(SELF_TEST_ALLOWED)}) are not the allow list PY_PROGRAMS "
+            f"({sorted(PY_PROGRAMS)})")
     for case, must_fail, kind, text in SHELL_SELF_TESTS:
         try:
             got = shell_self_test(kind, text)
@@ -2986,12 +3060,11 @@ def cmd_shell_commands(root, strict):
         reasons, notices, count = [f"eww.yuck: {e}"], [], 0
     for r in reasons:
         err(r)
-    siblings = {s for s in LAUNCHER_SCRIPTS if s in scripts}
     for s in LAUNCHER_SCRIPTS:
         if s not in scripts:
             err(f"scripts/{s}: [R-31] a script of the launcher is missing")
             continue
-        for p in launcher_script_problems(read(root, f"{SCRIPTS_DIR}/{s}"), siblings):
+        for p in launcher_script_problems(read(root, f"{SCRIPTS_DIR}/{s}"), s):
             err(f"scripts/{s}: {p}")
     for n in notices:
         print(f"  PENDING (plan 0009 T-3, refused with --strict): {n}")
