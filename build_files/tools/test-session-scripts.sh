@@ -22,6 +22,12 @@
 #                     (an empty regular file of the session's user), removing it first; it ignores and reports a mark
 #                     that is a link, a folder or a file of another user (seen through a bind mount in a user
 #                     namespace); it never starts a recovery while one runs; its check of two daemons still works
+#   panic-keeps-its-watcher  (feature 0009 R-52) a recovery started by the session's watcher stops neither the watcher nor
+#                     itself, whether the watcher's parent is the first process (started with `setsid -f`, as the
+#                     re-check T-12 played it) or another process, still stops an orphaned script of eww, removes the
+#                     lock of the session's commands and shows the bar again (`screens apply`); run in a process
+#                     namespace of its own, so that the recovery lists and signals only the processes of the case
+#                     (PANIC=<file> runs the case with another copy of the recovery, to see it fail on the old one)
 #   winpill-cleanup   (feature 0009 R-48) the title-bar buttons' watcher signals the children of a process only when the
 #                     number it holds is ASCII digits and greater than zero: its cleanup function, taken from the script,
 #                     is run with each kind of value, as the number of the event loop and as that of the poll loop; and
@@ -34,6 +40,7 @@ root=$(cd "$here/../.." && pwd)
 SCRATCH="$root/build_files/system_files/usr/bin/ink-scratch"
 WINPILL="$root/build_files/system_files/etc/skel/.config/eww/scripts/winpill"
 GUARD="$root/build_files/system_files/etc/skel/.config/eww/scripts/ewwguard"
+PANIC=${PANIC:-$root/build_files/system_files/etc/skel/.config/eww/scripts/panic}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failures=0
@@ -336,6 +343,69 @@ guard_on
 if wait_for 10 one_start; then ok "two daemons: the recovery ran"; else no "two daemons: $(started) recoveries"; fi
 guard_off
 rm -f "$tmp/ss.out"
+
+case_ panic-keeps-its-watcher
+# The recovery lists every process (ps -eo) and signals the orphaned scripts of eww: it runs here only inside a user and
+# process namespace of its own (the first process is the case's own shell), where it can list and signal nothing else.
+# Its folder is named like the session's (…/eww/scripts/), beside the real watcher and stand-ins of `screens` (records
+# `apply`) and of an orphaned script of eww; the widget program and the window manager are stand-ins that record.
+if unshare --user --map-current-user --pid --fork --mount-proc true 2>/dev/null; then
+    pk="$tmp/pk"
+    mkdir -p "$pk/eww/scripts" "$pk/bin"
+    cp "$PANIC" "$pk/eww/scripts/panic"
+    cp "$GUARD" "$pk/eww/scripts/ewwguard"
+    printf '%s\n' '#!/bin/bash' "echo apply >>'$pk/screens.log'" >"$pk/eww/scripts/screens"
+    printf '%s\n' '#!/bin/bash' 'exec sleep 60' >"$pk/eww/scripts/media"
+    printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>'$pk/eww.log'" >"$pk/bin/eww"
+    printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>'$pk/swaymsg.log'" >"$pk/bin/swaymsg"
+    printf '%s\n' '#!/bin/sh' ':' >"$pk/bin/ss"
+    chmod 0755 "$pk/eww/scripts/"* "$pk/bin/"*
+    # the case, run as the first process of the namespace; prints one result line per assertion
+    cat >"$pk/inner.sh" <<'INNER'
+pk=$1 how=$2
+export PATH="$pk/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$pk/run-$how"
+mkdir -p "$XDG_RUNTIME_DIR/ink-dash.lock.d"
+rm -f "$pk/screens.log"
+S="$pk/eww/scripts"
+setsid -f "$S/media" </dev/null >/dev/null 2>&1          # an orphaned script of eww: its parent is the first process
+if [[ $how == orphan ]]; then
+    setsid -f "$S/ewwguard" </dev/null >/dev/null 2>"$pk/guard-$how.err"
+else
+    # its parent stands for the window manager: a shell whose command line does not name a script of eww
+    G="$S/ewwguard" bash -c '"$G" & wait' </dev/null >/dev/null 2>"$pk/guard-$how.err" &
+fi
+for _ in $(seq 1 50); do g=$(pgrep -x ewwguard) && m=$(pgrep -f "$S/media") && break; sleep 0.1; done
+gp=$(ps -o ppid= -p "$g" | tr -d ' ')
+echo "parent $gp"
+: >"$XDG_RUNTIME_DIR/ink-eww-stuck"
+for _ in $(seq 1 100); do [[ -s $pk/screens.log ]] && ! pgrep -x panic >/dev/null && break; sleep 0.1; done
+sleep 0.5
+alive() { [[ -n $(ps -o stat= -p "$1" 2>/dev/null | grep -v Z) ]]; }
+alive "$g" && echo "watcher alive" || echo "watcher gone"
+[[ -s $pk/screens.log ]] && echo "bar asked" || echo "bar not asked"
+[[ -d $XDG_RUNTIME_DIR/ink-dash.lock.d ]] && echo "lock kept" || echo "lock removed"
+alive "$m" && echo "orphan alive" || echo "orphan stopped"
+pgrep -x panic >/dev/null && echo "recovery running" || echo "recovery ended"
+[[ -e $XDG_RUNTIME_DIR/ink-eww-stuck ]] && echo "mark kept" || echo "mark removed"
+INNER
+    for how in orphan child; do
+        out=$(timeout 30 unshare --user --map-current-user --pid --fork --mount-proc bash "$pk/inner.sh" "$pk" "$how" 2>&1 || true)
+        parent=$(sed -n 's/^parent //p' <<<"$out")
+        if [[ $how == orphan ]]; then
+            what="a watcher whose parent is the first process"
+            [[ $parent == 1 ]] || no "$what: its parent is [$parent], not 1 (the case does not set up what it tests)"
+        else
+            what="a watcher whose parent is another process"
+            [[ $parent =~ ^[0-9]+$ && $parent != 1 ]] || no "$what: its parent is [$parent]"
+        fi
+        for want in "watcher alive" "bar asked" "lock removed" "orphan stopped" "recovery ended" "mark removed"; do
+            if grep -qx "$want" <<<"$out"; then ok "$what: $want"
+            else no "$what: not [$want] ($(grep -v '^parent' <<<"$out" | tr '\n' ';'))"; fi
+        done
+    done
+else
+    no "no user and process namespace here: the case of the recovery cannot run"
+fi
 
 echo
 if ((failures)); then
