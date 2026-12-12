@@ -247,13 +247,13 @@ fresh_converted
 edit "$(S apps)" 'def run_quiet(argv, timeout=5, **kw):' 'def run_quiet(argv, timeout=5, **kw):
     argv = ["sh", "-c", " ".join(argv)]'
 check converted
-refused "scripts/apps' wrapper turns its argument list into a shell string" 'scripts/apps: \[R-31\] line [0-9]+: run_quiet changes its argument list'
+refused "scripts/apps' wrapper turns its argument list into a shell string" 'scripts/apps: \[R-31\] line [0-9]+: run_quiet hands its parameter argv to a start, but is not a wrapper the check follows: it changes its argument list'
 fresh_converted
 edit "$(S apps)" '    run_quiet(argv)
 ' '    run_quiet(argv, shell=True)
 ' 1
 check converted
-refused "scripts/apps passes shell=True" 'scripts/apps: \[R-31\] line [0-9]+: shell= hands the command to a shell'
+refused "scripts/apps passes shell=True" 'scripts/apps: \[R-31\] line [0-9]+: shell= at a spawn, which is not in the allow list PY_SPAWN_KEYWORDS'
 fresh_converted
 edit "$(S apps)" 'import subprocess
 ' 'import subprocess
@@ -299,6 +299,36 @@ cp "$tmp/tools/converted.py" "$tmp/tools/broken.py"
 edit "$tmp/tools/broken.py" '        if name in WM_COMMANDS and any(d for _, d, _ in words[j + 1:]):' '        if False:'
 check broken
 refused "the window-manager rule of the shell scripts switched off" "self-test shell 'the window manager told to exec': the check missed it"
+# finding L-c of the re-check T-16 and the rules of plan 0009 T-19: each sub-rule of the launcher's Python check switched
+# off in turn; its own self-test case must then be missed. broken OLD NEW EXPECTED: the copy with OLD replaced by NEW
+broken() {
+    cp "$tmp/tools/converted.py" "$tmp/tools/broken.py"
+    edit "$tmp/tools/broken.py" "$1" "$2"
+    check broken
+    refused "$3 (the rule switched off)" "self-test $4: the (check|verification of the allow lists) missed it"
+}
+broken '        if name in PY_MODULE_NAMES and not (isinstance(n, ast.Import) and name in modules):' '        if False:' \
+    "a module's name bound by anything but its import" "python 'a module's name bound by a parameter'"
+broken '    for mod, names in module_names.items():' '    for mod, names in {}.items():' \
+    "the verification of the names of the allowed modules" "declaration 'a function that starts a program among the names of os'"
+broken '    for b in sorted(builtin_names):' '    for b in []:' \
+    "the verification of the allowed built-ins" "declaration 'a built-in that pages through a shell'"
+broken '        if kind not in PY_NODES:' '        if False:' \
+    "the allow list of the kinds of syntax" "python 'F-1: a class pattern reads a special attribute without an attribute node'"
+broken '        if isinstance(n, ast.Attribute) and n.attr.startswith("_"):' '        if False:' \
+    "no private or special attribute" "python 'F-1 A: a private method of a Popen object'"
+broken '        if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.decorator_list:' '        if False:' \
+    "no decorator" "python 'a decorator on a function that starts nothing'"
+broken '        if isinstance(n, ast.ClassDef) and (parents.get(n) is not tree or n.keywords' '        if False and (parents.get(n) is not tree or n.keywords' \
+    "a class holds a docstring alone" "python 'a class that holds more than a docstring'"
+broken '            return (f"the argument list {name} read other than' '            continue
+            return (f"the argument list {name} read other than' \
+    "an argument list read only by its start or its append" "python 'F-1 D: an alias changes the argument list'"
+broken '        if any(form_ok(form, written[1:], appended, f) for form in forms):' '        if True:' \
+    "the arguments of each program by its forms" "python 'F-1: eww get given an option after its command'"
+# the window-manager mistake again, for the case below
+cp "$tmp/tools/converted.py" "$tmp/tools/broken.py"
+edit "$tmp/tools/broken.py" '        if name in WM_COMMANDS and any(d for _, d, _ in words[j + 1:]):' '        if False:'
 rm -rf "$tmp/r"
 check broken
 refused "the self-test is judged before the repository is read (no repository at all)" "self-test shell"
@@ -507,9 +537,13 @@ case_ launcher-static-forms
 NOTIFY='        argv.append(markup_escaped(plain(body)))
     run_quiet(argv)
 '
-POPEN='proc = subprocess.Popen([prog, "--", app["id"]], stdin=subprocess.DEVNULL'
+POPEN='proc = subprocess.Popen(["gtk-launch", "--", app["id"]], stdin=subprocess.DEVNULL'
+CLOSE='        run_quiet(["swaymsg", "-q", "mode", "default"])'
+RUNQ='def run_quiet(argv, timeout=5, **kw):
+'
 if [[ -n ${OLD_CHECK:-} ]]; then cp "$OLD_CHECK" "$tmp/tools/old.py"; fi
-# form WHAT IMPORT OLD NEW PATTERN: IMPORT (a module name, or -) is imported; OLD becomes NEW
+# form WHAT IMPORT OLD NEW PATTERN: IMPORT (a module name, or -) is imported; OLD becomes NEW. With OLD_CHECK, that copy
+# of the check must accept the form (the forms of T-15 against the check before T-15, those of T-19 against 78187d3)
 form() {
     local what=$1 imp=$2 old=$3 new=$4 pattern=$5
     fresh_converted
@@ -522,10 +556,11 @@ import configparser
     refused "scripts/apps: $what" "scripts/apps: \[R-31\] line [0-9]+: $pattern"
     if [[ -n ${OLD_CHECK:-} ]]; then
         check old
-        if ((rc == 0)); then ok "before T-15 the check accepted it: $what"
-        else no "before T-15 the check refused it already, so this form shows nothing new: $what"; fi
+        if ((rc == 0)); then ok "the check of OLD_CHECK accepted it: $what"
+        else no "the check of OLD_CHECK refused it already, so this form shows nothing new: $what"; fi
     fi
 }
+in_close() { local l; for l; do printf '        %s\n' "$l"; done; printf '        run_quiet(["swaymsg", "-q", "mode", "default"])'; }
 in_notify() { printf '        argv.append(markup_escaped(plain(body)))\n'; local l; for l; do printf '    %s\n' "$l"; done; }
 form "a module reached through os.path" - "$NOTIFY" "$(in_notify 'os.path.os.system(title)')" 'os\.path\.os\.system, which is not one of the names of os'
 form "a module reached through another module" - "$NOTIFY" "$(in_notify 'glob.os.system(title)')" 'glob\.os\.system, which is not one of the names of glob'
@@ -546,6 +581,57 @@ form "os.environ given an LD_PRELOAD, then an allowed program" - "$NOTIFY" "$(in
 form "os.putenv" - "$NOTIFY" "$(in_notify "os.putenv('LD_PRELOAD', title)" 'run_quiet(argv)')" 'os\.putenv, which is not one of the names of os'
 form "eww open, which starts a daemon when none answers" - "$NOTIFY" "$(in_notify 'run_quiet(["eww-wayland", "open", "launcher-wide", "--id", "launcher"])')" "eww with a command that is not one of"
 form "eww poll" - "$NOTIFY" "$(in_notify 'run_quiet(["eww-wayland", "poll", "nt"])')" "eww with a command that is not one of"
+
+case_ launcher-start-allow-list
+# R-31 (finding F-1 of the re-check T-16, plan 0009 T-19): every reproduction of F-1, and the forms of its class the
+# re-check did not run that the check of 78187d3 accepted, made in the real scripts/apps; the check must refuse each with
+# the reason given. OLD_CHECK_T19=<check-look.py of 78187d3> also runs each with that copy, which must accept it.
+if [[ -n ${OLD_CHECK_T19:-} ]]; then cp "$OLD_CHECK_T19" "$tmp/tools/old.py"; fi
+form19() { local OLD_CHECK=${OLD_CHECK_T19:-}; form "$@"; }
+form19 "F-1 A: a private method of a Popen object" - "$NOTIFY" "$(in_notify 'proc = subprocess.Popen(["eww-wayland", "get", "query"])' "proc._execute_child(['sh', '-c', title], '/bin/sh', None, True, (), None, None, None, 0, False, -1, -1, -1, -1, -1, -1, True, None, None, None, -1, False, -1)")" 'the attribute _execute_child, a private or special name'
+form19 "F-1 B: a comprehension's target shadows a checked argument list" - "$NOTIFY" "$(in_notify 'x = ["notify-send", "--app-name=Launcher", "--", title]' '[subprocess.run(x) for x in [["sh", "-c", title]]]')" 'a program started outside the body of a function defined at the top of the script'
+form19 "F-1 C: a tuple for-target shadows a checked argument list" - "$NOTIFY" "$(in_notify 'x = ["notify-send", "--app-name=Launcher", "--", title]' 'for x, _ in [(["sh", "-c", title], 0)]:' '    subprocess.run(x)')" 'the argument list x is bound otherwise than by one plain assignment'
+form19 "F-1 D: an alias changes the argument list" - "$NOTIFY" "$(in_notify 'y = argv' 'y[:] = ["sh", "-c", title]' 'run_quiet(argv)')" 'the argument list argv read other than as the argument list of a start'
+form19 "F-1 D: a list holding the argument list changes it" - "$NOTIFY" "$(in_notify 'z = [argv]' 'z[0].clear()' 'z[0].extend(["sh", "-c", title])' 'run_quiet(argv)')" 'the argument list argv read other than as the argument list of a start'
+form19 "F-1 F: a decorator replaces the wrapper" - "$RUNQ" 'def deco(f):
+    return lambda argv, **kw: f(["sh", "-c", "touch M"], **kw)
+
+
+@deco
+def run_quiet(argv, timeout=5, **kw):
+' 'a decorator on run_quiet'
+form19 "F-1: a match capture rebinds a program's name" - "$NOTIFY" "$(in_notify 'p = "eww-wayland"' 'match [title]:' '    case [p]:' '        pass' 'subprocess.run([p, "update", "x=1"])')" 'Match, a kind of syntax outside the allow list PY_NODES'
+form19 "F-1: a match capture rebinds a module's name" - "$NOTIFY" "$(in_notify 'match title:' '    case subprocess:' '        pass' 'run_quiet(argv)')" 'Match, a kind of syntax outside the allow list PY_NODES'
+form19 "F-1: a class pattern reads a special attribute" - "$NOTIFY" "$(in_notify 'match title:' '    case OSError(__traceback__=tb):' '        pass' 'run_quiet(argv)')" 'Match, a kind of syntax outside the allow list PY_NODES'
+form19 "F-1: the window manager told to exec, every argument written" - "$CLOSE" "$(in_close "run_quiet([\"swaymsg\", \"exec\", \"sh -c 'touch M'\"])")" 'hands the window manager a value built at run time or an argument outside its allow list'
+form19 "F-1: eww update given an option after its command" - "$CLOSE" "$(in_close 'run_quiet(["eww-wayland", "update", "--restart", "query=x"])')" 'eww update with an argument outside its allow list'
+form19 "F-1: eww close given an option after its command" - "$CLOSE" "$(in_close 'run_quiet(["eww-wayland", "close", "--config", "/elsewhere"])')" 'eww close with an argument outside its allow list'
+form19 "F-1: eww get given an option after its command" - "$CLOSE" "$(in_close 'run_quiet(["eww-wayland", "get", "--logs"])')" 'eww get with an argument outside its allow list'
+form19 "a tuple target rebinds a checked argument list" - "$NOTIFY" "$(in_notify 'argv, _ = ["sh", "-c", title], 0' 'run_quiet(argv)')" 'the argument list argv is bound otherwise than by one plain assignment'
+form19 "a starred target rebinds a checked argument list" - "$NOTIFY" "$(in_notify '_, *argv = ["x", "sh", "-c", title]' 'run_quiet(argv)')" 'Starred, a kind of syntax outside the allow list PY_NODES'
+form19 "a comprehension's target aliases the argument list" - "$NOTIFY" "$(in_notify '[a.clear() or a.extend(["sh", "-c", title]) for a in [argv]]' 'run_quiet(argv)')" 'the argument list argv read in a nested function, lambda, class or comprehension'
+form19 "a starred element after eww's command" - "$CLOSE" "$(in_close 'run_quiet(["eww-wayland", "close", *["--config", "/elsewhere"]])')" 'Starred, a kind of syntax outside the allow list PY_NODES'
+form19 "an except target rebinds the argument list" - "$NOTIFY" "$(in_notify 'try:' '    pass' 'except OSError as argv:' '    pass' 'run_quiet(argv)')" 'the argument list argv is bound otherwise than by one plain assignment'
+# a global argument list that another function changes (two edits: notify() and a function of its own)
+fresh_converted
+edit "$(S apps)" "$NOTIFY" "$(in_notify 'global ARGV' 'ARGV = ["notify-send", "--app-name=Launcher", "--", title]' 'hook()' 'run_quiet(ARGV)')"
+edit "$(S apps)" "$RUNQ" 'def hook():
+    ARGV[:] = ["sh", "-c", "touch M"]
+
+
+def run_quiet(argv, timeout=5, **kw):
+'
+check converted
+refused "scripts/apps: another function changes a global argument list" 'scripts/apps: \[R-31\] line [0-9]+: Global, a kind of syntax outside the allow list PY_NODES'
+if [[ -n ${OLD_CHECK_T19:-} ]]; then
+    check old
+    if ((rc == 0)); then ok "the check of OLD_CHECK accepted it: another function changes a global argument list"
+    else no "the check of OLD_CHECK refused it already: another function changes a global argument list"; fi
+fi
+# the shipped script passes, and every program it starts, with the arguments it gives, is in the allow lists
+fresh_converted
+check converted
+accepted "the shipped scripts/apps, every start in it within PY_PROGRAM_FORMS"
 
 case_ ffi-declaration
 # finding L-4 of the re-check T-7: the foreign-function exception holds types only in a symbol's declaration

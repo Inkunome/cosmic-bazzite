@@ -527,19 +527,14 @@ def dumps(value):
 
 # ── eww, the window manager and notifications: values only ever as separate arguments ──────────────────────────────
 
+# Every program is started with its argument list written where it is started, its program and every option written
+# there, so that the static check can hold each to its allow list (feature 0009 R-31, plan 0009 T-19): an eww variable
+# is set by `eww-wayland update NAME=value`, NAME written in the script.
 def run_quiet(argv, timeout=5, **kw):
     try:
         return subprocess.run(argv, stdin=subprocess.DEVNULL, timeout=timeout, check=False, **kw)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-
-
-def eww(**kv):
-    ok = True
-    for k, v in kv.items():
-        r = run_quiet(["eww-wayland", "update", f"{k}={v}"])
-        ok = ok and r is not None
-    return ok
 
 
 OPEN, CLOSED, UNKNOWN = "open", "closed", "unknown"
@@ -662,7 +657,7 @@ def say(text):
     seconds unless a newer message replaced it: this script started again as a process of its own (`clear-message`),
     with the text as one argument. No shell (feature 0009 R-31)."""
     text = label_text(plain(text, 4 * TEXT_MAX))
-    eww(lmsg=text)
+    run_quiet(["eww-wayland", "update", f"lmsg={text}"])
     try:
         subprocess.Popen([os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps"), "clear-message", text],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -674,7 +669,7 @@ def say(text):
 def cmd_clear_message(text):
     time.sleep(MESSAGE_SECONDS)
     if eww_get_exact("lmsg") == text:
-        eww(lmsg="")
+        run_quiet(["eww-wayland", "update", "lmsg="])
     return 0
 
 
@@ -709,7 +704,7 @@ def refresh_lists(apps):
     """Re-push what the launcher and the dock list, so marks follow a change and a stale entry disappears. The
     launcher's lists are pushed only together with a new generation, and only when the search text is still the text
     that was read; the results go with that text, in the same update (feature 0009 R-6)."""
-    eww(dock_apps=dumps(dock_items(apps)))
+    run_quiet(["eww-wayland", "update", f"dock_apps={dumps(dock_items(apps))}"])
     gen, query = eww_get_exact("qgen"), eww_get_exact("query")
     if gen is None or query is None:
         return
@@ -976,16 +971,19 @@ def start(apps, app):
         return 1
     if not same_file(target, app["path"]):
         return refuse(apps, True)
+    # GTK 3's launcher, or GTK 4's when GTK 3's is not installed; each written where it is started (R-31)
     proc = None
-    for prog in ("gtk-launch", "gtk4-launch"):
+    try:
+        proc = subprocess.Popen(["gtk-launch", "--", app["id"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except FileNotFoundError:
         try:
-            proc = subprocess.Popen([prog, "--", app["id"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, start_new_session=True)
-            break
-        except FileNotFoundError:
-            continue
+            proc = subprocess.Popen(["gtk4-launch", "--", app["id"]], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError:
-            break
+            pass
+    except OSError:
+        pass
     close_dash()
     ok = False
     if proc is not None:
@@ -1182,14 +1180,14 @@ def main(argv):
         elif cmd == "dock":
             print(dumps(dock_items(apps)))
         elif cmd == "dock-sync":
-            eww(dock_apps=dumps(dock_items(apps)))
+            run_quiet(["eww-wayland", "update", f"dock_apps={dumps(dock_items(apps))}"])
         else:
             items = launcher_items()
             sel = selected()
             if not items:
                 return 0
             step = 1 if args and args[0] in ("next", "right") else -1 if args and args[0] in ("prev", "left") else 0
-            eww(sel=((sel or 0) + step) % len(items))
+            run_quiet(["eww-wayland", "update", f"sel={((sel or 0) + step) % len(items)}"])
         return 0
     if cmd == "clear-message" and len(args) == 1:
         return cmd_clear_message(args[0])
