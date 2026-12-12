@@ -29,8 +29,8 @@ in_runtime() (
     while [[ $d == */ ]]; do d=${d%/}; done
     [[ $d == /* && ${d##*/} != . && ${d##*/} != .. ]] || exit 1
     cd -P -- "$d" 2>/dev/null || exit 1
-    [[ ! -L $d && . -ef $d && -O . ]] || exit 1
-    case $(stat -c %a . 2>/dev/null) in '' | *[2367][0-7] | *[2367]) exit 1 ;; esac
+    [[ ! -L $d && ./ -ef $d && -O ./ ]] || exit 1
+    case $(stat -c %a ./ 2>/dev/null) in '' | *[2367][0-7] | *[2367]) exit 1 ;; esac
     "$@"
 )
 # a lock older than 10 s is left over from a command that was killed: it is removed only while holding the flock of
@@ -38,12 +38,16 @@ in_runtime() (
 # that judge the same left-over lock cannot both remove it and then both hold it (finding L-3 of plan 0009's re-check
 # T-12); the flock is tried, never waited for, and its descriptor is closed before anything else runs (the file is used
 # only when it is not a link, as in the launcher's script). find reads the fraction of a minute by the locale's decimal
-# sign, and refuses `0.17` under a locale that writes `0,17`: it runs in the C locale.
+# sign, and refuses `0.17` under a locale that writes `0,17`: it runs in the C locale. These three functions run only
+# through in_runtime, inside the folder it entered, so their paths are relative to it.
+# shellcheck disable=SC2329 # run through in_runtime
 remove_left_over() {
     [[ -L ink-dash.lock.reap ]] && return 1
     { flock -n 9 && [[ -n $(LC_ALL=C find "$LOCK" -maxdepth 0 -mmin +0.17 2>/dev/null) ]] && rmdir "$LOCK"; } 9>>ink-dash.lock.reap 2>/dev/null
 }
+# shellcheck disable=SC2329 # run through in_runtime
 take_lock() { mkdir "$LOCK" 2>/dev/null; }
+# shellcheck disable=SC2329 # run through in_runtime
 release_lock() { rmdir "$LOCK" 2>/dev/null; }
 got=0
 if in_runtime true; then
