@@ -35,6 +35,21 @@
 #                     for more than 10 s only while holding the flock of ink-dash.lock.reap in the runtime folder, as
 #                     the launcher's script does: while the test holds it the left-over lock stays; once free, it is
 #                     removed (DASH=<file> runs the case with another copy of dash)
+#   dash-lock-runtime (feature 0009 R-53) `dash` creates the lock of the session's commands only in the runtime folder,
+#                     entered without following a link, owned by the user and writable by nobody else: with no runtime
+#                     folder, an empty or a relative one, a link (also written with a trailing slash), a folder others
+#                     can write, /tmp (another user's, writable by all) and a folder of another user, `dash close` and
+#                     `dash open launcher` each still do their work, and no lock (nor the file of its removal) is
+#                     created anywhere: creations in /tmp and in every folder named are watched with inotify while
+#                     each runs; with the user's own folder (also written with a trailing slash) the lock is held
+#                     while the close is asked and released after (DASH=<file> runs the case with another copy of dash)
+#   recovery-upright  (feature 0009 R-50 as replaced on 2026-12-12) the recovery shows again the layout the screens ask,
+#                     the real recovery (panic) running the real screens script on stand-ins of the window manager
+#                     and of a widget program that keeps its open windows: the dock and no bar on a session whose
+#                     screens are all upright, the bar on a landscape one, both on one of each; after it, a close of
+#                     the launcher by the launcher's script (its own functions, on the same stand-in) is carried out and
+#                     leaves no mark, so no second recovery follows; run in a process namespace of its own, like
+#                     panic-keeps-its-watcher (APPS=<file> runs the close with another copy of the launcher's script)
 #   winpill-cleanup   (feature 0009 R-48) the title-bar buttons' watcher signals the children of a process only when the
 #                     number it holds is ASCII digits and greater than zero: its cleanup function, taken from the script,
 #                     is run with each kind of value, as the number of the event loop and as that of the poll loop; and
@@ -49,6 +64,8 @@ WINPILL="$root/build_files/system_files/etc/skel/.config/eww/scripts/winpill"
 GUARD=${GUARD:-$root/build_files/system_files/etc/skel/.config/eww/scripts/ewwguard}
 PANIC=${PANIC:-$root/build_files/system_files/etc/skel/.config/eww/scripts/panic}
 DASH=${DASH:-$root/build_files/system_files/etc/skel/.config/eww/scripts/dash}
+SCREENS="$root/build_files/system_files/etc/skel/.config/eww/scripts/screens"
+APPS=${APPS:-$root/build_files/system_files/etc/skel/.config/eww/scripts/apps}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failures=0
@@ -512,6 +529,211 @@ INNER
             if grep -qx "$want" <<<"$out"; then ok "$what: $want"
             else no "$what: not [$want] ($(grep -v '^parent' <<<"$out" | tr '\n' ';'))"; fi
         done
+    done
+else
+    no "no user and process namespace here: the case of the recovery cannot run"
+fi
+
+case_ dash-lock-runtime
+# dash copied beside stand-ins of the scripts it starts (apps, screens, expose: they record), with stand-ins of the
+# widget program (records; answers ping; lists the launcher; at each open and close, writes which of the lock folders
+# named in DR_LOCKS exist) and of the window manager (one landscape output). The creations of the lock and of the file
+# of its removal are watched with inotify in /tmp and in every folder the case names, while dash runs. (A creation in
+# /tmp by another program at that moment, under the same name, would fail the case: none of the session's commands
+# makes one any more.)
+dr="$tmp/dr"
+mkdir -p "$dr/s" "$dr/bin" "$dr/run" "$dr/run-shared" "$dr/cwd/relative/run"
+chmod 0700 "$dr/run" "$dr/cwd/relative/run"
+chmod 0777 "$dr/run-shared"
+ln -s "$dr/run" "$dr/run-link"
+cp "$DASH" "$dr/s/dash"
+for f in apps screens expose; do printf '%s\n' '#!/bin/sh' "echo \"$f \$*\" >>'$dr/scripts.log'" >"$dr/s/$f"; done
+cat >"$dr/bin/eww" <<EOF
+#!/bin/bash
+echo "\$*" >>'$dr/eww.log'
+case \$1 in
+    ping) echo pong ;;
+    active-windows) echo 'launcher: launcher-wide' ;;
+    open | close) { printf '%s:' "\$1"; for p in \${DR_LOCKS//:/ }; do [[ -d \$p ]] && printf ' %s' "\$p"; done; echo; } >>'$dr/locks.log' ;;
+esac
+exit 0
+EOF
+cat >"$dr/bin/swaymsg" <<EOF
+#!/bin/sh
+if [ "\$1 \$2" = "-t get_outputs" ]; then
+    echo '[{"name":"HEADLESS-1","model":"h","active":true,"focused":true,"rect":{"x":0,"y":0,"width":1920,"height":1080}}]'
+else
+    echo "\$*" >>'$dr/swaymsg.log'
+fi
+EOF
+chmod 0755 "$dr/s/"* "$dr/bin/"*
+# creations of the lock (ink-dash.lock.d) and of the file of its removal (ink-dash.lock.reap) in the folders given, seen
+# by inotify (IN_CREATE, IN_MOVED_TO) until the stop file appears: one path per line in the output file
+cat >"$tmp/creates.py" <<'PY'
+import ctypes, os, select, struct, sys
+stop, out, ready, folders = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.inotify_init1(0o4000)
+watches = {}
+for d in folders:
+    w = libc.inotify_add_watch(fd, os.fsencode(d), 0x100 | 0x80)
+    if w < 0:
+        sys.exit(f"inotify on {d}: " + os.strerror(ctypes.get_errno()))
+    watches[w] = d
+open(ready, "w").close()
+seen, last = [], False
+while True:
+    if select.select([fd], [], [], 0.1)[0]:
+        data, i = os.read(fd, 65536), 0
+        while i < len(data):
+            w, mask, _, size = struct.unpack_from("iIII", data, i)
+            name = data[i + 16:i + 16 + size].rstrip(b"\0").decode("utf-8", "replace")
+            if name in ("ink-dash.lock.d", "ink-dash.lock.reap"):
+                seen.append(os.path.join(watches.get(w, "?"), name))
+            i += 16 + size
+    elif last:
+        break
+    last = last or os.path.exists(stop)
+with open(out, "w") as f:
+    f.write("".join(p + "\n" for p in seen))
+PY
+DR_LOCKS="/tmp/ink-dash.lock.d:$dr/run/ink-dash.lock.d:$dr/run-shared/ink-dash.lock.d:$dr/cwd/relative/run/ink-dash.lock.d:$dr/cwd/ink-dash.lock.d:$dr/ink-dash.lock.d"
+# a folder of another user that this user cannot write (the old fallback could not create the lock there either: what
+# tells is that the command still does its work)
+other_ro=""
+for d in /var/empty /usr/share/empty /usr; do [[ -d $d && ! -O $d ]] && { other_ro=$d; break; }; done
+# dash_in RUNTIME SUBCOMMAND...: the copy of dash run with that runtime folder (`-`: none), from $dr/cwd, while the
+# creations are watched
+dash_in() {
+    local rt=$1 wp
+    shift
+    rm -f "$dr/eww.log" "$dr/locks.log" "$dr/w.stop" "$dr/w.ready" "$dr/w.out"
+    python3 -I "$tmp/creates.py" "$dr/w.stop" "$dr/w.out" "$dr/w.ready" /tmp "$dr" "$dr/run" "$dr/run-shared" "$dr/cwd" \
+        "$dr/cwd/relative/run" &
+    wp=$!
+    wait_for 5 test -e "$dr/w.ready" || no "the watch of creations did not start"
+    if [[ $rt == - ]]; then
+        (cd "$dr/cwd" && env -u XDG_RUNTIME_DIR PATH="$dr/bin:/usr/bin:/bin" DR_LOCKS="$DR_LOCKS" timeout 20 bash "$dr/s/dash" "$@" </dev/null >/dev/null 2>&1) || true
+    else
+        (cd "$dr/cwd" && PATH="$dr/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$rt" DR_LOCKS="$DR_LOCKS" timeout 20 bash "$dr/s/dash" "$@" </dev/null >/dev/null 2>&1) || true
+    fi
+    touch "$dr/w.stop"
+    wait "$wp" || no "the watch of creations failed"
+}
+did_work() {   # did_work SUBCOMMAND: the eww command that subcommand exists for was asked
+    case $1 in
+        close) grep -qx 'close dashboard launcher expose' "$dr/eww.log" 2>/dev/null ;;
+        open) grep -qx 'open launcher-wide --id launcher --arg mon=0' "$dr/eww.log" 2>/dev/null ;;
+    esac
+}
+if [[ -e /tmp/ink-dash.lock.d || -L /tmp/ink-dash.lock.d ]]; then
+    no "/tmp/ink-dash.lock.d exists already: the case cannot tell"
+else
+    for rt in - "" relative/run "$dr/run-link" "$dr/run-link/" "$dr/run-link/." "$dr/run/.." "$dr/run-shared" /tmp ${other_ro:+"$other_ro"}; do
+        shown=${rt/#$dr/<case>}; [[ $rt == - ]] && shown="none"; [[ -z $rt ]] && shown="empty"
+        for sub in close open; do
+            if [[ $sub == open ]]; then dash_in "$rt" open launcher; else dash_in "$rt" close; fi
+            why=()
+            did_work "$sub" || why+=("the $sub was not asked")
+            [[ -s $dr/w.out ]] && why+=("created: $(tr '\n' ' ' <"$dr/w.out")")
+            grep -q ': ' "$dr/locks.log" 2>/dev/null && why+=("a lock was held: $(grep ': ' "$dr/locks.log" | head -n1)")
+            [[ -e /tmp/ink-dash.lock.d || -e $dr/run/ink-dash.lock.d || -e $dr/ink-dash.lock.d ]] && why+=("a lock was left")
+            if ((${#why[@]} == 0)); then ok "runtime folder $shown: dash $sub did its work, no lock created anywhere"
+            else no "runtime folder $shown: dash $sub: $(IFS=';'; echo "${why[*]}")"; fi
+        done
+    done
+    [[ -n $other_ro ]] || no "no folder of another user found here: that runtime folder was not tried"
+    # the user's own folder, also written with a trailing slash: the lock is there while the close is asked, then released
+    for rt in "$dr/run" "$dr/run/"; do
+        dash_in "$rt" close
+        if did_work close && [[ $(cat "$dr/locks.log" 2>/dev/null) == "close: $dr/run/ink-dash.lock.d" ]] \
+            && [[ ! -e $dr/run/ink-dash.lock.d ]] && ! grep -qv "^$dr/run/ink-dash.lock.d\$" "$dr/w.out"; then
+            ok "runtime folder ${rt/#$dr/<case>}: the lock held in it while the close was asked, then released"
+        else
+            no "runtime folder ${rt/#$dr/<case>}: locks [$(tr '\n' ';' <"$dr/locks.log" 2>/dev/null)], created [$(tr '\n' ' ' <"$dr/w.out")]"
+        fi
+    done
+fi
+
+case_ recovery-upright
+# The real recovery (panic) and the real screens script, copied into a folder named like the session's, with stand-ins of
+# the window manager (its outputs from a file; it records the rest), of the launcher's script for `dock-sync` (records)
+# and of the widget program (eww and eww-wayland: it keeps the windows opened and closed by id in a file, answers ping,
+# and `kill` closes them all). The recovery lists and signals processes: it runs only inside a user and process namespace
+# of its own, as in panic-keeps-its-watcher. After it, the launcher is listed again and closed by the launcher's script's
+# own close (close_dash, loaded from $APPS): whether that close leaves the mark that would make the guard recover again.
+if unshare --user --map-current-user --pid --fork --mount-proc true 2>/dev/null; then
+    ru="$tmp/ru"
+    mkdir -p "$ru/eww/scripts" "$ru/bin"
+    cp "$PANIC" "$ru/eww/scripts/panic"
+    cp "$SCREENS" "$ru/eww/scripts/screens"
+    printf '%s\n' '#!/bin/sh' "echo \"apps \$*\" >>'$ru/apps.log'" >"$ru/eww/scripts/apps"
+    cat >"$ru/bin/eww" <<'EOF'
+#!/bin/bash
+echo "$*" >>"$EWW_LOG"
+touch "$STATE"
+case $1 in
+    ping) echo pong ;;
+    kill) : >"$STATE" ;;
+    open) win=$2 id=$2; shift 2
+          while (($#)); do [[ $1 == --id ]] && { id=$2; shift; }; shift; done
+          echo "$id: $win" >>"$STATE" ;;
+    close) shift
+           awk -F': ' -v ids=" $* " 'index(ids, " " $1 " ") == 0' "$STATE" >"$STATE.tmp" && mv "$STATE.tmp" "$STATE" ;;
+    active-windows) cat "$STATE" ;;
+esac
+exit 0
+EOF
+    cp "$ru/bin/eww" "$ru/bin/eww-wayland"
+    cat >"$ru/bin/swaymsg" <<'EOF'
+#!/bin/sh
+if [ "$1 $2" = "-t get_outputs" ]; then cat "$OUTPUTS"; else echo "$*" >>"$EWW_LOG.sway"; fi
+EOF
+    chmod 0755 "$ru/eww/scripts/"* "$ru/bin/"*
+    out_json() { printf '{"name":"%s","model":"h","active":true,"focused":%s,"rect":{"x":0,"y":0,"width":%s,"height":%s}}' "$@"; }
+    echo "[$(out_json HEADLESS-1 true 1080 1920)]" >"$ru/outputs-upright.json"
+    echo "[$(out_json HEADLESS-1 true 1920 1080)]" >"$ru/outputs-landscape.json"
+    echo "[$(out_json HEADLESS-1 true 1920 1080),$(out_json HEADLESS-2 false 1080 1920)]" >"$ru/outputs-both.json"
+    cat >"$ru/inner.sh" <<'INNER'
+ru=$1 layout=$2 apps=$3
+export PATH="$ru/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$ru/run-$layout" STATE="$ru/state-$layout" \
+    EWW_LOG="$ru/eww-$layout.log" OUTPUTS="$ru/outputs-$layout.json"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 0700 "$XDG_RUNTIME_DIR"
+# what the recovery finds: the launcher left open, the layout gone
+echo 'launcher: launcher-long' >"$STATE"
+"$ru/eww/scripts/panic" </dev/null >/dev/null 2>&1
+echo "after the recovery: $(tr '\n' ';' <"$STATE")"
+echo 'launcher: launcher-long' >>"$STATE"
+python3 -I - "$apps" <<'PY'
+import importlib.machinery, importlib.util, os, sys, time
+sys.dont_write_bytecode = True     # nothing written beside the script
+loader = importlib.machinery.SourceFileLoader("apps_under_test", sys.argv[1])
+spec = importlib.util.spec_from_loader("apps_under_test", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+t0 = time.monotonic()
+mod.close_dash()
+mark = os.path.lexists(os.path.join(os.environ["XDG_RUNTIME_DIR"], "ink-eww-stuck"))
+print("close: " + ("mark left" if mark else "no mark") + f" after {time.monotonic() - t0:.1f} s")
+PY
+echo "after the close: $(tr '\n' ';' <"$STATE")"
+INNER
+    for layout in upright landscape both; do
+        out=$(timeout 60 unshare --user --map-current-user --pid --fork --mount-proc bash "$ru/inner.sh" "$ru" "$layout" "$APPS" 2>&1 || true)
+        after=$(sed -n 's/^after the recovery: //p' <<<"$out")
+        case $layout in
+            upright) want='dock-0: dock;clock-0: clock-big;wsd-0: ws-dock;' what="screens all upright" ;;
+            landscape) want='bar-0: bar;strip-0: strip;' what="a landscape screen" ;;
+            both) want='bar-0: bar;strip-0: strip;dock-1: dock;clock-1: clock-big;wsd-1: ws-dock;' what="a landscape and an upright screen" ;;
+        esac
+        if [[ $after == "$want" ]]; then ok "$what: the recovery shows the layout the screens ask ($after)"
+        else no "$what: after the recovery eww holds [$after], not [$want] ($(tr '\n' '|' <<<"$out"))"; fi
+        if grep -q '^close: no mark' <<<"$out" && [[ $(sed -n 's/^after the close: //p' <<<"$out") == "$want" ]]; then
+            ok "$what: the launcher's next close is carried out, no mark, no second recovery ($(sed -n 's/^close: //p' <<<"$out"))"
+        else
+            no "$what: the launcher's next close: [$(sed -n 's/^close: //p' <<<"$out")], eww then holds [$(sed -n 's/^after the close: //p' <<<"$out")]"
+        fi
     done
 else
     no "no user and process namespace here: the case of the recovery cannot run"

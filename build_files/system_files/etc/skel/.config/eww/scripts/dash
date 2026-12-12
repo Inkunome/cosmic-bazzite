@@ -14,28 +14,47 @@ here=$(dirname "$(readlink -f "$0")")
 # the daemon was busy opening the first made eww start a second daemon
 # (a mkdir lock, not flock: a file descriptor is inherited by the eww daemon that `eww open` may start, which then holds the
 # lock for as long as it lives and nothing opens any more)
-LOCK="${XDG_RUNTIME_DIR:-/tmp}/ink-dash.lock.d"
+LOCK=ink-dash.lock.d
+# feature 0009 R-53: the lock is created only in the session's runtime folder, entered without following a link, owned
+# by this user and writable by nobody else, and relative to the folder entered; with no such folder, dash runs without
+# the lock and creates none anywhere (it never falls back on /tmp, where another user could create the lock first and
+# hold every open and close of the session). Threat model: another local user who can write a folder named by
+# XDG_RUNTIME_DIR, or /tmp. in_runtime CMD... runs CMD in a subshell whose working folder is that folder, or returns 1
+# without running it: the path's trailing slashes are dropped and a last part `.` or `..` is refused (either would make
+# the path follow a link), the folder is entered with `cd -P`, and only then is it checked that the path is not a link
+# and names the folder entered (`-ef`), and that the folder entered is this user's (`-O`) with no write bit for its group
+# or for others; what CMD creates is then in the folder checked, even if the path is changed after the check.
+in_runtime() (
+    d=${XDG_RUNTIME_DIR:-}
+    while [[ $d == */ ]]; do d=${d%/}; done
+    [[ $d == /* && ${d##*/} != . && ${d##*/} != .. ]] || exit 1
+    cd -P -- "$d" 2>/dev/null || exit 1
+    [[ ! -L $d && . -ef $d && -O . ]] || exit 1
+    case $(stat -c %a . 2>/dev/null) in '' | *[2367][0-7] | *[2367]) exit 1 ;; esac
+    "$@"
+)
 # a lock older than 10 s is left over from a command that was killed: it is removed only while holding the flock of
 # ink-dash.lock.reap in the runtime folder, which the launcher's script takes for the same removal, so that two commands
 # that judge the same left-over lock cannot both remove it and then both hold it (finding L-3 of plan 0009's re-check
-# T-12); the flock is tried, never waited for, and its descriptor is closed before anything else runs. find reads the
-# fraction of a minute by the locale's decimal sign, and refuses `0.17` under a locale that writes `0,17`: it runs in
-# the C locale.
+# T-12); the flock is tried, never waited for, and its descriptor is closed before anything else runs (the file is used
+# only when it is not a link, as in the launcher's script). find reads the fraction of a minute by the locale's decimal
+# sign, and refuses `0.17` under a locale that writes `0,17`: it runs in the C locale.
 remove_left_over() {
-    if [[ ${XDG_RUNTIME_DIR:-} == /* ]]; then
-        { flock -n 9 && [[ -n $(LC_ALL=C find "$LOCK" -maxdepth 0 -mmin +0.17 2>/dev/null) ]] && rmdir "$LOCK"; } 9>>"$XDG_RUNTIME_DIR/ink-dash.lock.reap" 2>/dev/null
-    else
-        [[ -n $(LC_ALL=C find "$LOCK" -maxdepth 0 -mmin +0.17 2>/dev/null) ]] && rmdir "$LOCK" 2>/dev/null
-    fi
+    [[ -L ink-dash.lock.reap ]] && return 1
+    { flock -n 9 && [[ -n $(LC_ALL=C find "$LOCK" -maxdepth 0 -mmin +0.17 2>/dev/null) ]] && rmdir "$LOCK"; } 9>>ink-dash.lock.reap 2>/dev/null
 }
+take_lock() { mkdir "$LOCK" 2>/dev/null; }
+release_lock() { rmdir "$LOCK" 2>/dev/null; }
 got=0
-for _ in $(seq 1 20); do
-    if mkdir "$LOCK" 2>/dev/null; then got=1; break; fi
-    remove_left_over
-    sleep 0.1
-done
-((got)) || [[ ${1:-} == close ]] || exit 0
-((got)) && trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+if in_runtime true; then
+    for _ in $(seq 1 20); do
+        if in_runtime take_lock; then got=1; break; fi
+        in_runtime remove_left_over
+        sleep 0.1
+    done
+    ((got)) || [[ ${1:-} == close ]] || exit 0
+    ((got)) && trap 'in_runtime release_lock' EXIT
+fi
 open_kind() {
     local kind=$1 idx w h
     [[ $kind == launcher || $kind == dashboard || $kind == expose ]] || { echo "usage: dash open launcher|dashboard|expose" >&2; return 1; }
@@ -74,7 +93,7 @@ current() { eww active-windows 2>/dev/null | sed -n 's/^\(dashboard\|launcher\|e
 case "${1:-toggle}" in
     open) open_kind "${2:-launcher}" ;;
     close) swaymsg -q mode default
-           timeout 3 eww close dashboard launcher expose >/dev/null 2>&1; [[ $? == 124 ]] && { rmdir "$LOCK" 2>/dev/null; exec "$here/panic"; } ;;
+           timeout 3 eww close dashboard launcher expose >/dev/null 2>&1; [[ $? == 124 ]] && { in_runtime release_lock; exec "$here/panic"; } ;;
     toggle)
         kind=${2:-launcher}
         if [[ $(current) == "$kind" ]]; then "$here/dash" close; else open_kind "$kind"; fi ;;
