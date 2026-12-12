@@ -543,7 +543,13 @@ def eww(**kv):
 
 
 OPEN, CLOSED, UNKNOWN = "open", "closed", "unknown"
-BAR_WINDOW = "bar"                                      # the bar's window, as eww.yuck defines it and screens opens it
+# The windows of the session's layout that show a close was carried out (R-50 as replaced on 2026-12-12): the bar and
+# the dock, as eww.yuck defines them (defwindow bar, defwindow dock) and scripts/screens opens them, one per screen: on a
+# landscape screen of index N the window `bar` with the id `bar-N`, on an upright one the window `dock` with the id
+# `dock-N` (N is the screen's place in the window manager's list, ASCII digits). A window counts only when its name is
+# one of these exactly and its id is that name, a hyphen and ASCII digits: a window whose name only holds `bar` or `dock`
+# (ws-dock, opened beside the dock), the launcher, the overview, the strip and the clocks never count.
+LAYOUT_WINDOW_ID = re.compile(r"(bar|dock)-[0-9]+", re.ASCII)
 LAUNCHER_ID, LAUNCHER_WINDOWS = "launcher", ("launcher-wide", "launcher-long")
 
 
@@ -574,6 +580,13 @@ def open_windows(timeout=5):
 
 def lists_launcher(wins):
     return any(ident == LAUNCHER_ID or name in LAUNCHER_WINDOWS for ident, name in wins)
+
+
+def lists_layout(wins):
+    """True when the list names a bar or a dock of the session's layout (LAYOUT_WINDOW_ID): its id is the window's name,
+    a hyphen and digits, and its name is `bar` or `dock` exactly."""
+    return any(LAYOUT_WINDOW_ID.fullmatch(ident) is not None and ident.partition("-")[0] == name
+               for ident, name in wins)
 
 
 def launcher_state():
@@ -723,8 +736,11 @@ def runtime_folder():
     """A descriptor of the session's runtime folder ($XDG_RUNTIME_DIR) when it is usable: an absolute path, not a link,
     a folder owned by this user that nobody else may write to; None otherwise. What this script leaves for the session
     (the mark, the lock of the session's commands) goes there only, never into /tmp."""
-    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-    if not os.path.isabs(runtime):
+    # a trailing slash, or a last part `.` or `..`, would make the open follow a link that O_NOFOLLOW does not see
+    # ("link/" opens the folder the link points to): trailing slashes are dropped and such a last part is refused
+    # (feature 0009 R-53)
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "").rstrip("/")
+    if not os.path.isabs(runtime) or os.path.basename(runtime) in (".", ".."):
         return None
     try:
         dfd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -763,13 +779,14 @@ CLOSE_RETRY = 0.1  # seconds between two questions about the open windows
 
 def close_carried_out():
     """Ask eww to close the three windows; True only when, within CLOSE_WAIT seconds of asking, eww's main loop answers
-    a question about its open windows (open_windows) with a list that names the bar and does not name the launcher
-    (R-50 as replaced on 2026-12-12). The close's own exit status proves nothing: eww 0.6's client reports status 0
-    with no answer when the main loop does not answer within 100 ms, and status 1 both for a close the daemon refused
-    and for a daemon that does not answer at all. eww handles one request after the other, so a list given after the
-    close was sent shows what the close did; a list that is not given, empty, without the bar, or with the launcher, is
-    asked again until the time is up (a main loop that is only slow answers in time). A close that does not end within
-    CLOSE_WAIT, and a client that could not be started, are not carried out."""
+    a question about its open windows (open_windows) with a list that names the bar or the dock (lists_layout) and
+    does not name the launcher (R-50 as replaced on 2026-12-12: a session whose screens are all upright opens the dock
+    and no bar). The close's own exit status proves nothing: eww 0.6's client reports status 0 with no answer when the
+    main loop does not answer within 100 ms, and status 1 both for a close the daemon refused and for a daemon that does
+    not answer at all. eww handles one request after the other, so a list given after the close was sent shows what the
+    close did; a list that is not given, empty, without the bar and the dock, or with the launcher, is asked again until
+    the time is up (a main loop that is only slow answers in time). A close that does not end within CLOSE_WAIT, and a
+    client that could not be started, are not carried out."""
     deadline = time.monotonic() + CLOSE_WAIT
     try:
         subprocess.run(["eww-wayland", "close", "dashboard", "launcher", "expose"], stdin=subprocess.DEVNULL,
@@ -781,7 +798,7 @@ def close_carried_out():
         if left <= 0:
             return False
         wins = open_windows(timeout=left)
-        if wins is not None and any(name == BAR_WINDOW for _, name in wins) and not lists_launcher(wins):
+        if wins is not None and lists_layout(wins) and not lists_launcher(wins):
             return True
         if deadline - time.monotonic() <= CLOSE_RETRY:
             return False

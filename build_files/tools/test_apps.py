@@ -2099,9 +2099,12 @@ class Close(Base):
         os.makedirs(os.path.join(e.cwd, "relative", "run"))
         tmp_lock = "/tmp/ink-dash.lock.d"
         candidates = [tmp_lock] + [os.path.join(d, "ink-dash.lock.d")
-                                   for d in (real, link, shared, os.path.join(e.cwd, "relative", "run"))]
+                                   for d in (real, link, shared, os.path.join(e.cwd, "relative", "run"), e.root)]
         e.env["TEST_LOCK_PATHS"] = ":".join(candidates)
-        for runtime in (None, "", "relative/run", link, shared):
+        # R-53: a link written with a trailing slash or a last part `.` (the open would follow it), and a last part
+        # `..` (the folder above, here the test's own, 0700), are refused as well
+        for runtime in (None, "", "relative/run", link, shared, link + "/", link + "//", link + "/.",
+                        os.path.join(real, "..")):
             with self.subTest(runtime=runtime):
                 self.assertFalse(os.path.lexists(tmp_lock), f"{tmp_lock} exists already: this case cannot tell")
                 if runtime is None:
@@ -2119,6 +2122,15 @@ class Close(Base):
                 self.assertIn(CLOSE_ARGS, e.args("eww"))
                 with open(e.state + ".locks") as f:
                     self.assertEqual([json.loads(line) for line in f], [[]])
+        # the session's own folder written with a trailing slash is that folder: the lock is taken there
+        e.env["XDG_RUNTIME_DIR"] = real + "/"
+        e.set_state({}, launcher_open=True)
+        os.unlink(e.state + ".locks")
+        e.run("launch", q)
+        with open(e.state + ".locks") as f:     # (the link of the test names the same folder)
+            self.assertEqual([json.loads(line) for line in f],
+                             [[os.path.join(real, "ink-dash.lock.d"), os.path.join(link, "ink-dash.lock.d")]])
+        self.assertFalse(os.path.lexists(os.path.join(real, "ink-dash.lock.d")), "the lock was not released")
         e.env["XDG_RUNTIME_DIR"] = real
         del e.env["TEST_LOCK_PATHS"]
 
@@ -2139,13 +2151,13 @@ class Close(Base):
 
     def test_an_unanswered_close_leaves_an_empty_mark_and_starts_nothing(self):
         """R-50 as replaced on 2026-12-12: the close counts as carried out only when, within its 3 s, eww's main loop
-        answers a question about its open windows with a list that names the bar and not the launcher; otherwise the
-        script leaves the fixed mark in the runtime folder, empty and its own, and starts no program to that end. Not
-        carried out: a close that does not end, a close refused with the launcher still listed, a main loop that does
-        not answer (eww 0.6's client then reports success with nothing: the reviewer's H-1 of the re-check T-12), a list
-        without the bar. A main loop that is only slow answers in time and leaves none. The mark is left within about
-        3 s of the close, and the request that asks whether eww runs (ping, answered without the main loop) is never
-        asked."""
+        answers a question about its open windows with a list that names the bar or the dock and not the launcher;
+        otherwise the script leaves the fixed mark in the runtime folder, empty and its own, and starts no program to
+        that end. Not carried out: a close that does not end, a close refused with the launcher still listed, a main
+        loop that does not answer (eww 0.6's client then reports success with nothing: the reviewer's H-1 of the
+        re-check T-12), a list without the bar and the dock. A main loop that is only slow answers in time and leaves
+        none; so do the windows of an upright screen, the dock and no bar (Q-25). The mark is left within about 3 s of
+        the close, and the request that asks whether eww runs (ping, answered without the main loop) is never asked."""
         e = self.e
         e.app("zqxclose", "Zqxclose <b>x</b> \\n")
         for case, flags, marked in (
@@ -2153,8 +2165,9 @@ class Close(Base):
                 ("refused, the launcher still listed", {"close_fail": "exit"}, True),
                 ("does not end", {"close_fail": "hang"}, True),
                 ("the main loop does not answer: success with nothing", {"blocked": True}, True),
-                ("a list without the bar (the strip only)", {"bar": "strip-0: strip\n"}, True),
-                ("the windows of a portrait screen, no bar (a question of the report)", {"bar": "dock-0: dock\nclock-0: clock-big\n"}, True),
+                ("a list without the bar and the dock (the strip only)", {"bar": "strip-0: strip\n"}, True),
+                ("the windows of an upright screen: the dock, no bar (Q-25)",
+                 {"bar": "dock-0: dock\nclock-0: clock-big\nwsd-0: ws-dock\n"}, False),
                 ("a slow main loop, answering within 3 s", {"active_empty": 6}, False)):
             with self.subTest(case=case):
                 if os.path.lexists(self.mark()):
@@ -2179,6 +2192,100 @@ class Close(Base):
                 self.assert_closed_directly()
                 self.assert_mark(marked)
         e.nothing_started(self)
+
+    def test_a_close_counts_when_the_answer_names_the_dock(self):
+        """R-50 as replaced on 2026-12-12 (Q-25): a session whose screens are all upright opens the dock and no bar. A
+        close whose answer names the dock and not the launcher is carried out: no mark is left, so the session's guard
+        asks no recovery, and the script starts nothing else. An answer that names the dock and the launcher, one that
+        names neither the bar nor the dock, one whose windows only hold `bar` or `dock` in their names, and one that
+        names them under ids the session's layout never gives, are not carried out: the mark is left."""
+        e = self.e
+        e.app("zqxclose", "Zqxclose")
+        for case, flags, marked in (
+                ("the dock, its clock and its workspace cells, no bar",
+                 {"bar": "dock-0: dock\nclock-0: clock-big\nwsd-0: ws-dock\n"}, False),
+                ("a landscape screen and an upright one",
+                 {"bar": "bar-0: bar\nstrip-0: strip\ndock-1: dock\nclock-1: clock-big\nwsd-1: ws-dock\n"}, False),
+                ("the dock and the launcher (the close refused)", {"bar": "dock-0: dock\n", "close_fail": "exit"}, True),
+                ("the dock and the launcher's window under another id", {"bar": "dock-0: dock\nqx: launcher-long\n"}, True),
+                ("neither the bar nor the dock",
+                 {"bar": "strip-0: strip\nclock-0: clock-big\nwsd-0: ws-dock\nexpose: expose\n"}, True),
+                ("windows whose names only hold bar or dock",
+                 {"bar": "wsd-0: ws-dock\ntoolbar-0: toolbar\ndock-0: docker\nbar-0: bars\nbar-1: sidebar\n"}, True),
+                ("the bar and the dock under ids the layout does not give",
+                 {"bar": "bar: bar\ndock: dock\nbar-x: bar\ndock-0: bar\nbar-1: dock\nqxtry-dock: dock\n"}, True)):
+            with self.subTest(case=case):
+                if os.path.lexists(self.mark()):
+                    os.unlink(self.mark())
+                e.set_state({}, launcher_open=True, **flags)
+                e.run("search", "zqxclose")
+                e.clear_log()
+                self.assertEqual(e.enter("zqxclose").returncode, 0)
+                self.assertIn(["active-windows"], e.args("eww"))
+                self.started_args("zqxclose")
+                self.assert_closed_directly()
+                self.assert_mark(marked)
+        e.nothing_started(self)
+
+    def test_which_windows_show_a_carried_out_close(self):
+        """R-50 as replaced on 2026-12-12: the windows that show a close was carried out are the bar and the dock of the
+        session's layout as scripts/screens opens them, one per screen (the window `bar` with the id bar-N, the window
+        `dock` with the id dock-N, N in ASCII digits), each matched as a whole name, never as a part of one; the
+        launcher's window in the answer, under any id, makes it not carried out. The judgement itself, on the answers
+        given to it (the close and the questions are stand-ins in the process, its 3 s cut to 0.3 s)."""
+        mod = load_module()
+        mod.CLOSE_WAIT = 0.3
+
+        class Spawn:
+            DEVNULL, SubprocessError, TimeoutExpired = subprocess.DEVNULL, subprocess.SubprocessError, subprocess.TimeoutExpired
+
+            @staticmethod
+            def run(argv, **kw):
+                return subprocess.CompletedProcess(argv, 0)
+
+        mod.subprocess = Spawn
+        cases = [
+            (b"bar-0: bar\n", 0, True),
+            (b"bar-0: bar\nstrip-0: strip\n", 0, True),
+            (b"bar-12: bar\n", 0, True),
+            (b"dock-0: dock\nclock-0: clock-big\nwsd-0: ws-dock\n", 0, True),
+            (b"dock-1: dock\n", 0, True),
+            (b"bar-0: bar\ndock-1: dock\n", 0, True),
+            (b"  dock-0:  dock  \r\n", 0, True),
+            (b"dock-0: dock\nlauncher: launcher-long\n", 0, False),
+            (b"dock-0: dock\nqx: launcher-wide\n", 0, False),
+            (b"bar-0: bar\nlauncher: launcher-wide\n", 0, False),
+            (b"strip-0: strip\nclock-0: clock-big\nwsd-0: ws-dock\n", 0, False),
+            (b"expose: expose\n", 0, False),
+            (b"probe: clock-big\n", 0, False),
+            (b"wsd-0: ws-dock\n", 0, False),
+            (b"toolbar-0: toolbar\n", 0, False),
+            (b"sidebar-0: sidebar\n", 0, False),
+            (b"dock-0: docker\n", 0, False),
+            (b"dock-0: dock-big\n", 0, False),
+            (b"bar-0: bars\n", 0, False),
+            (b"bar-0: sidebar\n", 0, False),
+            (b"bar: bar\n", 0, False),
+            (b"dock: dock\n", 0, False),
+            (b"bar-x: bar\n", 0, False),
+            (b"bar-: bar\n", 0, False),
+            (b"bar-0-1: bar\n", 0, False),
+            (b"bar-0: dock\n", 0, False),
+            (b"dock-0: bar\n", 0, False),
+            ("bar-٣: bar\n".encode("utf-8"), 0, False),
+            (b"Bar-0: Bar\n", 0, False),
+            (b"bar-0: Bar\n", 0, False),
+            (b"qxtry-dock: dock\n", 0, False),
+            (b"", 0, False),
+            (b"\n \n", 0, False),
+            (b"\xff\n", 0, False),
+            (b"bar-0: bar\n", 1, False),
+            (b"dock-0: dock\n", 1, False),
+        ]
+        for out, code, want in cases:
+            with self.subTest(answer=out, status=code):
+                mod.run_quiet = lambda argv, timeout=5, _o=out, _c=code, **kw: subprocess.CompletedProcess(argv, _c, _o, b"")
+                self.assertEqual(mod.close_carried_out(), want)
 
     def test_a_client_that_cannot_be_started_is_not_a_carried_out_close(self):
         """R-50 (finding L-4 of the re-check T-12): when the widget program's client cannot be started at all, the
@@ -2263,7 +2370,7 @@ class Close(Base):
         shared = os.path.join(e.root, "run-shared")
         os.mkdir(shared)
         os.chmod(shared, 0o777)
-        for runtime in (None, "", "relative/run", link, shared):
+        for runtime in (None, "", "relative/run", link, shared, link + "/", link + "/.", os.path.join(real, "..")):
             with self.subTest(runtime=runtime):
                 if runtime is None:
                     e.env.pop("XDG_RUNTIME_DIR", None)
