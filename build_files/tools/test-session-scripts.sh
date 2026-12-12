@@ -18,6 +18,10 @@
 #   winpill-negative  (feature 0009 R-46 as replaced on 2026-12-11) the title-bar buttons are placed for a window on a
 #                     screen left of or above the origin, whose coordinates are negative, as for one at a positive
 #                     place; a size from the window manager's output stays digits only
+#   guard-mark        (feature 0009 R-50, plan 0009 T-13) the guard runs the recovery once for a mark left by the launcher
+#                     (an empty regular file of the session's user), removing it first; it ignores and reports a mark
+#                     that is a link, a folder or a file of another user (seen through a bind mount in a user
+#                     namespace); it never starts a recovery while one runs; its check of two daemons still works
 #   winpill-cleanup   (feature 0009 R-48) the title-bar buttons' watcher signals the children of a process only when the
 #                     number it holds is ASCII digits and greater than zero: its cleanup function, taken from the script,
 #                     is run with each kind of value, as the number of the event loop and as that of the poll loop; and
@@ -29,6 +33,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$here/../.." && pwd)
 SCRATCH="$root/build_files/system_files/usr/bin/ink-scratch"
 WINPILL="$root/build_files/system_files/etc/skel/.config/eww/scripts/winpill"
+GUARD="$root/build_files/system_files/etc/skel/.config/eww/scripts/ewwguard"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failures=0
@@ -236,6 +241,101 @@ done
 # a size is never negative: a tab whose width is not digits gets no buttons
 got=$(pill -1920 0 -800)
 if [[ -z $got ]]; then ok "a tab width of -800: no buttons"; else no "a tab width of -800: the buttons asked are [$got]"; fi
+
+case_ guard-mark
+# the guard copied beside a stand-in of the recovery, which records when it starts and ends; ss is a stand-in that
+# lists the widget program's sockets written in $tmp/ss.out (none at first)
+g="$tmp/guard"; gbin="$tmp/guard-bin"; grun="$tmp/guard-run"
+mkdir -p "$g" "$gbin" "$grun" "$tmp/other"
+cp "$GUARD" "$g/ewwguard"
+MARKFILE="$grun/ink-eww-stuck"
+# the stand-in also records whether the mark was still there when the recovery started (the guard removes it first)
+printf '%s\n' '#!/bin/bash' "echo start >>'$tmp/panic.log'" \
+    "if [[ -e '$MARKFILE' || -L '$MARKFILE' ]]; then echo mark-present >>'$tmp/panic.log'; fi" \
+    'sleep 0.5' "echo end >>'$tmp/panic.log'" >"$g/panic"
+printf '%s\n' '#!/bin/sh' "cat '$tmp/ss.out' 2>/dev/null" >"$gbin/ss"
+chmod 0755 "$g/ewwguard" "$g/panic" "$gbin/ss"
+started() { local n=0; [[ -e $tmp/panic.log ]] && n=$(grep -c '^start$' "$tmp/panic.log" || true); echo "$n"; }
+# the guard runs in a session of its own, so that it is stopped with its sleep (which holds the guard's lock); the next
+# one starts once that lock is free
+guard_on() {
+    flock -w 5 "$grun/ink-ewwguard.lock" true || no "the guard's lock stayed held"
+    : >"$tmp/guard.err"
+    PATH="$gbin:/usr/bin:/bin" XDG_RUNTIME_DIR="$grun" setsid bash "$g/ewwguard" 2>>"$tmp/guard.err" &
+    gpid=$!
+}
+guard_off() { kill -TERM -- "-$gpid" 2>/dev/null || true; wait "$gpid" 2>/dev/null || true; rm -rf "$MARKFILE" "$tmp/panic.log"; }
+# wait_for SECONDS COMMAND...: true as soon as the command succeeds
+wait_for() { local end=$((SECONDS + $1)); shift; until "$@"; do ((SECONDS >= end)) && return 1; sleep 0.1; done; }
+one_start() { [[ $(started) == 1 ]] && grep -qx end "$tmp/panic.log"; }
+
+guard_on
+: >"$MARKFILE"
+if wait_for 5 one_start && [[ ! -e $MARKFILE ]] && ! grep -qx mark-present "$tmp/panic.log"; then
+    ok "a mark: the mark removed, then the recovery ran"
+else no "a mark: $(started) recoveries, the mark $([[ -e $MARKFILE ]] && echo still there || echo gone)"; fi
+sleep 2.5
+if [[ $(started) == 1 ]]; then ok "one mark: one recovery"; else no "one mark: $(started) recoveries"; fi
+guard_off
+
+# reported: the guard's own line for that kind (a line of another program naming the mark does not count)
+reported() { grep -c -x -F "ewwguard: ignored $MARKFILE: $1" "$tmp/guard.err" || true; }
+for kind in link folder; do
+    guard_on
+    echo kept >"$tmp/other/target"
+    if [[ $kind == link ]]; then ln -s "$tmp/other/target" "$MARKFILE"; else mkdir "$MARKFILE"; fi
+    sleep 3.5
+    if [[ $(started) == 0 && -e $MARKFILE && $(cat "$tmp/other/target") == kept ]] \
+        && [[ $(reported "a $kind") -ge 1 && $(grep -c . "$tmp/guard.err") == "$(reported "a $kind")" ]]; then
+        ok "a mark that is a $kind: ignored, left as it is, and reported ($(head -n1 "$tmp/guard.err"))"
+    else
+        no "a mark that is a $kind: $(started) recoveries, report [$(head -n1 "$tmp/guard.err")]"
+    fi
+    if [[ $(reported "a $kind") == 1 ]]; then ok "a mark that is a $kind: reported once"
+    else no "a mark that is a $kind: reported $(reported "a $kind") times"; fi
+    guard_off
+done
+
+# a file of another user: in a user namespace, a file of root's bind-mounted on the mark is owned by an unmapped user
+if unshare -rm true 2>/dev/null; then
+    : >"$tmp/guard.err"
+    : >"$MARKFILE"
+    # shellcheck disable=SC2016 # expanded by the shell in the namespace
+    unshare -rm bash -c 'mount --bind /etc/hostname "$1" || exit 3
+        PATH="$2:/usr/bin:/bin" XDG_RUNTIME_DIR="$3" timeout 3.5 bash "$4" 2>>"$5"; exit 0' _ \
+        "$MARKFILE" "$gbin" "$grun" "$g/ewwguard" "$tmp/guard.err" || no "the namespace could not be set up"
+    # (the guard cannot remove a mount point either; what tells it acted on its own check is its report)
+    if [[ $(started) == 0 && $(grep -c -F "ewwguard: ignored $MARKFILE: not a regular file of " "$tmp/guard.err") -ge 1 ]]; then
+        ok "a mark that is a file of another user: ignored and reported ($(head -n1 "$tmp/guard.err"))"
+    else
+        no "a mark that is a file of another user: $(started) recoveries, report [$(head -n1 "$tmp/guard.err")]"
+    fi
+    rm -f "$MARKFILE" "$tmp/panic.log"
+else
+    no "no user namespace here: the case of another user's file cannot run"
+fi
+
+# a recovery already running (the recovery key's, a process named panic) is not started a second time
+cp /usr/bin/sleep "$tmp/other/panic"
+"$tmp/other/panic" 4 &
+keypanic=$!
+guard_on
+: >"$MARKFILE"
+sleep 2.5
+if [[ $(started) == 0 && -e $MARKFILE ]]; then ok "while a recovery runs: none started, the mark kept"
+else no "while a recovery runs: $(started) recoveries started"; fi
+wait "$keypanic" 2>/dev/null || true
+if wait_for 5 one_start && [[ ! -e $MARKFILE ]]; then ok "once it ended: the mark's recovery ran once"
+else no "once it ended: $(started) recoveries"; fi
+guard_off
+
+# the check of two widget daemons is kept: two processes listening for two checks in a row run the recovery
+printf '%s\n' 'u_str LISTEN 0 0 @eww-server_x 1 * 0 users:(("eww-wayland",pid=111,fd=9))' \
+    'u_str LISTEN 0 0 @eww-server_x 2 * 0 users:(("eww-wayland",pid=222,fd=9))' >"$tmp/ss.out"
+guard_on
+if wait_for 10 one_start; then ok "two daemons: the recovery ran"; else no "two daemons: $(started) recoveries"; fi
+guard_off
+rm -f "$tmp/ss.out"
 
 echo
 if ((failures)); then
