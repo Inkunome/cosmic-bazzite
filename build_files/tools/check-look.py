@@ -939,7 +939,8 @@ COMMAND_CHANGES = {
     "~/.config/eww/scripts/apps search '{}'": '~/.config/eww/scripts/apps search \\"$1\\"',
     # plan 0009 T-6: Enter's command detached, see TEXT_COMMAND
     "~/.config/eww/scripts/apps run '{}'": 'setsid -f ~/.config/eww/scripts/apps run \\"$1\\"',
-    "echo '{0} {1}' > $XDG_RUNTIME_DIR/ink-ptr": 'echo \\"$1 $2\\" > $XDG_RUNTIME_DIR/ink-ptr',
+    # feature 0009 R-54 (plan 0009 T-21): the pointer position is kept by the layout script, in the runtime folder only
+    "echo '{0} {1}' > $XDG_RUNTIME_DIR/ink-ptr": '~/.config/eww/scripts/wslayout ptr-at \\"$1\\" \\"$2\\"',
 }
 
 

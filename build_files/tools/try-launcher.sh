@@ -41,8 +41,9 @@
 #            H-1 of the re-check T-12): with the session's layout open and the session's guard running, an entry whose
 #            program hands eww, through `eww update`, a result whose icon is a named pipe is started with Return; eww's
 #            main loop then waits on the pipe (the launcher's script no longer lists such an icon, R-51, so the program
-#            pushes it itself, as any program of the user can), its client reports success with nothing and ping is
-#            still answered (both checked); the launcher's close is not carried out, and the window manager's mode is
+#            pushes it itself, as any program of the user can), its client gives up with nothing, reporting success
+#            or, at times, failure (plan 0009 T-21: both accepted), and ping is still answered (both checked); the
+#            launcher's close is not carried out, and the window manager's mode is
 #            the default one, the blocked daemon is gone and the layout is shown again by one new daemon (never two),
 #            without a key, within 15 s of Return (the lock held 2 s, as in item 10, then 3 s, then 10 s)
 #
@@ -643,12 +644,13 @@ if ((${#why[@]} == 0)); then
         until_ "$W" test -e "$dir/rec/qxz" || why+=("the entry that blocks the main loop was not started")
         sleep 0.5
         # what this item blocks: the daemon runs (its IPC answers ping) while its main loop waits on the pipe (the
-        # client of every other request reports status 0 with nothing)
+        # client of every other request gives up with nothing: status 0 as a rule, status 1 at times, plan 0009 T-21;
+        # the launcher's script reads both as a close not carried out)
         aw=$(timeout 5 eww active-windows 2>"$dir/aw.err"; echo "rc=$?")
         pg=$(timeout 5 eww ping 2>/dev/null; echo "rc=$?")
         wchan=$(cat "/proc/$old/wchan" 2>/dev/null || true)
         echo "note item 11: with the main loop blocked: active-windows [${aw//$'\n'/|}] (said [$(head -c 300 "$dir/aw.err" | tr '\n' '|')]), ping [${pg//$'\n'/|}], the daemon's main thread waits in [$wchan]"
-        [[ $aw == "rc=0" ]] || why+=("the main loop was not blocked: active-windows answered [${aw//$'\n'/|}]")
+        [[ $aw == "rc=0" || $aw == "rc=1" ]] || why+=("the main loop was not blocked: active-windows answered [${aw//$'\n'/|}]")
         [[ $pg == "pong"$'\n'"rc=0" ]] || why+=("the daemon did not answer ping while its main loop was blocked: [${pg//$'\n'/|}]")
         seen="" two=""
         recovered() {

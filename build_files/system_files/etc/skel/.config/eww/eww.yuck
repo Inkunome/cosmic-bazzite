@@ -795,7 +795,7 @@
   :stacking "overlay"
   :exclusive false
   :namespace "ink-ptr"
-  (eventbox :timeout "5s" :onhover "echo \"$1 $2\" > $XDG_RUNTIME_DIR/ink-ptr"
+  (eventbox :timeout "5s" :onhover "~/.config/eww/scripts/wslayout ptr-at \"$1\" \"$2\""
     (box :class "ptrprobe" :hexpand true :vexpand true)))
 
 ;; the picker: its position is given when it opens (--pos), under the pointer

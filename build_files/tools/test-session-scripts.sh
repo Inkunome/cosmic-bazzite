@@ -47,6 +47,14 @@
 #                     created anywhere: creations in /tmp and in every folder named are watched with inotify while
 #                     each runs; with the user's own folder (also written with a trailing slash) the lock is held
 #                     while the close is asked and released after (DASH=<file> runs the case with another copy of dash)
+#   runtime-helper-copies  (feature 0009 R-54, plan 0009 T-21) every script of the session that keeps a file in the
+#                     runtime folder carries the same text of its helpers as dash
+#   runtime-files     (feature 0009 R-54, plan 0009 T-21) each file the session's commands keep to coordinate (the
+#                     screens' lock, signature and monitor map, the window pill's locks and last place, the guards'
+#                     locks and the launcher's mark, the flyouts' ticket, caffeine's state, the pointer position, the
+#                     lock the recovery removes) is created, written and removed only in the runtime folder, private;
+#                     with no usable runtime folder each command still does its work and touches no such file anywhere
+#                     (RT_SCRIPTS=<folder> RT_GAMEGUARD=<file> run it with other copies of the scripts)
 #   recovery-upright  (feature 0009 R-50 as replaced on 2026-12-12) the recovery shows again the layout the screens ask,
 #                     the real recovery (panic) running the real screens script on stand-ins of the window manager
 #                     and of a widget program that keeps its open windows: the dock and no bar on a session whose
@@ -70,6 +78,8 @@ PANIC=${PANIC:-$root/build_files/system_files/etc/skel/.config/eww/scripts/panic
 DASH=${DASH:-$root/build_files/system_files/etc/skel/.config/eww/scripts/dash}
 SCREENS="$root/build_files/system_files/etc/skel/.config/eww/scripts/screens"
 APPS=${APPS:-$root/build_files/system_files/etc/skel/.config/eww/scripts/apps}
+RT_SCRIPTS=${RT_SCRIPTS:-$root/build_files/system_files/etc/skel/.config/eww/scripts}
+RT_GAMEGUARD=${RT_GAMEGUARD:-$root/build_files/system_files/usr/bin/ink-gameguard}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failures=0
@@ -687,6 +697,219 @@ else
             no "runtime folder ${rt/#$dr/<case>}: locks [$(tr '\n' ';' <"$dr/locks.log" 2>/dev/null)], created [$(tr '\n' ' ' <"$dr/w.out")]"
         fi
     done
+fi
+
+case_ runtime-helper-copies
+# every script of the session that keeps a file in the runtime folder carries the same text of its helpers, dash's
+rt_block() { sed -n '/^# ── the session.s runtime folder (feature 0009 R-53, R-54)/,/^# ── end of the session.s runtime folder ──$/p' "$1"; }
+rt_ref=$(rt_block "$DASH")
+if [[ -z $rt_ref ]]; then
+    no "dash holds no copy of the runtime folder's helpers"
+else
+    for f in "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,popopen,caffeine,wslayout} "$RT_GAMEGUARD"; do
+        if [[ $(rt_block "$f") == "$rt_ref" ]]; then ok "${f##*/}: the same helpers as dash"
+        else no "${f##*/}: its runtime folder's helpers differ from dash's, or are missing"; fi
+    done
+fi
+
+case_ runtime-files
+# feature 0009 R-54: each file the session's commands keep to coordinate among themselves is created only in the runtime
+# folder; with no runtime folder, an empty or relative one, a link (also with a trailing slash or a last part `.`), a
+# last part `..`, a folder its group or others can write, /tmp and a folder of another user, each command still does its
+# work, and creates, writes, renames or removes no such file anywhere: events on names starting with `ink-` are watched
+# with inotify in /tmp, in the case's folders and in the user's own folder (which the link names) while each command
+# runs. Each such place is first given a forged copy of every file the command uses (`forged`, the user's own and
+# private), so that a command that took the place for its runtime folder would write, rename, read or remove it. With
+# the user's own folder, the files are created there, private, and the forged copies the command removes are gone.
+# Every command runs in a user, mount and process namespace of its own with a private /tmp (nothing is created in the
+# machine's /tmp), with stand-ins of the window manager, of the widget program, of pkill and systemd-inhibit, and of the
+# scripts each one starts. RT_SCRIPTS=<folder> and RT_GAMEGUARD=<file> run the case with other copies of the scripts.
+if unshare --user --map-root-user --mount --pid --fork --mount-proc true 2>/dev/null; then
+    rf="$tmp/rf"
+    mkdir -p "$rf"/{bin,home,log,cwd/relative/run,run,run-shared,run-group} "$rf"/{s,w,g,p,o,c,l,gg}
+    chmod 0700 "$rf/run" "$rf/cwd/relative/run"
+    chmod 0777 "$rf/run-shared"
+    chmod 0770 "$rf/run-group"
+    ln -s "$rf/run" "$rf/run-link"
+    cp "$RT_SCRIPTS/screens" "$rf/s/"; cp "$RT_SCRIPTS/winpill" "$rf/w/"; cp "$RT_SCRIPTS/ewwguard" "$rf/g/"
+    cp "$RT_SCRIPTS/panic" "$rf/p/"; cp "$RT_SCRIPTS/popopen" "$rf/o/"; cp "$RT_SCRIPTS/caffeine" "$rf/c/"
+    cp "$RT_SCRIPTS/wslayout" "$rf/l/"; cp "$RT_GAMEGUARD" "$rf/gg/ink-gameguard"
+    # the scripts each one starts: recorders (the window pill's screens answers `map` with one monitor)
+    for f in s/apps s/winpill g/panic p/screens; do
+        printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>\"\$LOGS/${f#*/}\"" >"$rf/$f"
+    done
+    cat >"$rf/w/screens" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$LOGS/screens"
+[ "$1" = map ] && echo "HEADLESS-1 0"
+exit 0
+EOF
+    cat >"$rf/bin/eww" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$LOGS/eww"
+case $1 in
+    ping) echo pong ;;
+    get) echo true ;;
+esac
+exit 0
+EOF
+    cat >"$rf/bin/swaymsg" <<'EOF'
+#!/bin/sh
+case "$1 $2" in
+    "-t get_outputs") echo '[{"name":"HEADLESS-1","model":"h","active":true,"focused":true,"rect":{"x":0,"y":0,"width":1920,"height":1080}}]' ;;
+    "-t get_workspaces") echo '[{"num":1,"output":"HEADLESS-1","visible":true,"focused":true,"rect":{"x":12,"y":12,"width":1896,"height":1000}}]' ;;
+    "-t get_binding_state") echo '{"name":"default"}' ;;
+    "-t get_tree") echo '{"nodes":[{"type":"output","name":"HEADLESS-1","rect":{"x":0,"y":0},"nodes":[{"type":"workspace","layout":"splith","nodes":[{"type":"con","layout":"tabbed","rect":{"x":10,"y":40},"nodes":[{"type":"con","pid":5,"focused":true,"name":"T","app_id":"a","fullscreen_mode":0,"deco_rect":{"x":0,"y":0,"width":400,"height":26},"rect":{"x":10,"y":66},"nodes":[]}]}]}]}]}' ;;
+    "-t subscribe") echo "$*" >>"$LOGS/swaymsg"; exec sleep 30 ;;
+    *) echo "$*" >>"$LOGS/swaymsg" ;;
+esac
+EOF
+    for f in pkill systemd-inhibit ss; do printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>\"\$LOGS/$f\"" >"$rf/bin/$f"; done
+    chmod 0755 "$rf/bin/"* "$rf"/{s,w,g,p,o,c,l,gg}/*
+    # events (created, written, moved in or out, removed) on names starting with `ink-` in the folders given, until the
+    # stop file appears: one line per event, its kind and its path
+    cat >"$rf/watch.py" <<'PY'
+import ctypes, os, select, struct, sys
+stop, ready, out, folders = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+KINDS = {0x100: "created", 0x80: "moved in", 0x200: "removed", 0x40: "moved out", 0x8: "written", 0x400: "watched folder removed"}
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.inotify_init1(0o4000)
+watches = {}
+for d in folders:
+    w = libc.inotify_add_watch(fd, os.fsencode(d), sum(KINDS))
+    if w < 0:
+        sys.exit(f"inotify on {d}: " + os.strerror(ctypes.get_errno()))
+    watches[w] = d
+open(ready, "w").close()
+seen, last = [], False
+while True:
+    if select.select([fd], [], [], 0.05)[0]:
+        data, i = os.read(fd, 65536), 0
+        while i < len(data):
+            w, mask, _, size = struct.unpack_from("iIII", data, i)
+            name = data[i + 16:i + 16 + size].rstrip(b"\0").decode("utf-8", "replace")
+            if name.startswith("ink-"):
+                kinds = ",".join(k for bit, k in KINDS.items() if mask & bit)
+                seen.append(f"{kinds} {os.path.join(watches.get(w, '?'), name)}")
+            i += 16 + size
+    elif last:
+        break
+    last = last or os.path.exists(stop)
+with open(out, "w") as f:
+    f.write("".join(s + "\n" for s in seen))
+PY
+    # the case for one runtime folder, run as the first process of the namespaces: one line per command
+    cat >"$rf/inner.sh" <<'INNER'
+rf=$1 rt=$2 kind=$3
+# each command's leftovers are stopped with `kill -9 -1`, which must reach only this namespace's processes
+[[ $$ == 1 ]] || { echo "setup: not the first process of a process namespace"; exit 0; }
+# a private /tmp; the case's folder, when it lies under /tmp, is opened first and bound back at the same path in it
+exec 7<"$rf"
+mount -t tmpfs -o size=16m,mode=1777 tmpfs /tmp || { echo "setup: no private /tmp"; exit 0; }
+if [[ ! -d $rf ]]; then
+    # (not canonicalised: the link's path names the empty folder now, its descriptor the case's)
+    mkdir -p "$rf" && mount --no-canonicalize --bind /proc/self/fd/7 "$rf" \
+        || { echo "setup: the case's folder is not reachable"; exit 0; }
+fi
+exec 7<&-
+export HOME="$rf/home" PATH="$rf/bin:/usr/bin:/bin" LOGS="$rf/log" INK_POPOPEN_DETACHED=1 HOVER_MS=0
+if [[ $rt == - ]]; then unset XDG_RUNTIME_DIR; else export XDG_RUNTIME_DIR="$rt"; fi
+places=(/tmp "$rf" "$rf/cwd" "$rf/cwd/relative/run" "$rf/run" "$rf/run-shared" "$rf/run-group")
+# the places a command must leave alone: all of them, or all but the user's own folder when it is the runtime folder
+forged=(/tmp "$rf" "$rf/cwd" "$rf/cwd/relative/run" "$rf/run-shared" "$rf/run-group")
+[[ $kind == good ]] || forged+=("$rf/run")
+# entry NAME TIMEOUT 'USED' 'IN_RUN' 'GONE' WORK COMMAND...: USED are the files the command uses (forged in every place
+# it must leave alone), IN_RUN those it must leave in the runtime folder, GONE those it must remove from it (forged there
+# first); WORK is the function that tells whether the command did its work
+entry() {
+    local name=$1 t=$2 used=$3 in_run=$4 gone=$5 work=$6 why=() p f m
+    shift 6
+    rm -rf "$LOGS" "$rf"/w.*; mkdir -p "$LOGS"
+    for p in "${forged[@]}"; do for f in $used; do
+        if [[ $f == *.d ]]; then mkdir -m 0700 "$p/$f"; else echo forged >"$p/$f"; chmod 0600 "$p/$f"; fi
+    done; done
+    if [[ $kind == good ]]; then for f in $gone; do
+        if [[ $f == *.d ]]; then mkdir -m 0700 "$rf/run/$f"; else : >"$rf/run/$f"; chmod 0600 "$rf/run/$f"; fi
+    done; fi
+    python3 -I "$rf/watch.py" "$rf/w.stop" "$rf/w.ready" "$rf/w.out" "${places[@]}" &
+    local wp=$!
+    for _ in $(seq 1 100); do [[ -e $rf/w.ready ]] && break; sleep 0.02; done
+    (cd "$rf/cwd" && timeout "$t" "$@" </dev/null >"$LOGS/out" 2>"$LOGS/err"); rc=$?
+    sleep 0.2
+    touch "$rf/w.stop"; wait "$wp"
+    kill -9 -1 2>/dev/null; sleep 0.1
+    # what happened elsewhere than in the runtime folder
+    if [[ $kind == good ]]; then m=$(grep -v " $rf/run/ink-[^/]*\$" "$rf/w.out"); else m=$(cat "$rf/w.out"); fi
+    [[ -n $m ]] && why+=("touched elsewhere: $(tr '\n' ';' <<<"$m")")
+    for p in "${forged[@]}"; do for f in $used; do
+        [[ -e $p/$f && ! -L $p/$f ]] || why+=("the forged $p/$f is gone")
+    done; done
+    "$work" || why+=("did not do its work (status $rc; $(tail -c 300 "$LOGS/err" | tr '\n' ' '))")
+    if [[ $kind == good ]]; then
+        for f in $in_run; do
+            if [[ ! -e $rf/run/$f ]]; then why+=("$f not in the runtime folder")
+            else
+                m=$(stat -c %a "$rf/run/$f"); [[ $m == 600 || $m == 700 ]] || why+=("$f in the runtime folder has mode $m")
+            fi
+        done
+        for f in $gone; do [[ -e $rf/run/$f ]] && why+=("$f left in the runtime folder"); done
+    fi
+    for p in "${places[@]}"; do rm -rf "$p"/ink-*; done
+    if ((${#why[@]} == 0)); then echo "$name: ok"; else echo "$name: $(IFS=';'; echo "${why[*]}")"; fi
+}
+w_screens() { grep -q '^open bar --id bar-0 ' "$LOGS/eww" 2>/dev/null; }
+w_pill() { grep -q '^open winpill-r ' "$LOGS/eww" 2>/dev/null; }
+w_hide() { grep -qx 'close winpill-l winpill-r' "$LOGS/eww" 2>/dev/null; }
+w_guard() {   # it watched until it was stopped, and recovered from the mark only when the mark was in the runtime folder
+    [[ $rc == 124 ]] || return 1
+    if [[ $kind == good ]]; then [[ -e $LOGS/panic ]]; else [[ ! -e $LOGS/panic ]]; fi
+}
+w_game() { [[ $rc == 124 ]] && grep -q -- '-t subscribe' "$LOGS/swaymsg" 2>/dev/null; }
+w_pop() { grep -qx 'open win --arg mon=0' "$LOGS/eww" 2>/dev/null; }
+w_caffeine_on() {   # swayidle restarted; the mode is on only where it can be kept
+    grep -qx -- '-x swayidle' "$LOGS/pkill" 2>/dev/null || return 1
+    if [[ $kind == good ]]; then [[ $(cat "$LOGS/out") == true ]]; else [[ $(cat "$LOGS/out") == false ]]; fi
+}
+w_caffeine_off() { grep -qx -- '-x swayidle' "$LOGS/pkill" 2>/dev/null && [[ $(cat "$LOGS/out") == false ]]; }
+w_ptr_at() { [[ $rc == 0 ]] && { [[ $kind != good ]] || [[ $(cat "$rf/run/ink-ptr" 2>/dev/null) == "3 4" ]]; }; }
+w_pointer() { grep -q '^open ptrprobe --arg mon=0' "$LOGS/eww" 2>/dev/null && ! grep -q forged "$LOGS/out"; }
+w_panic() { grep -qx -- '-q mode default' "$LOGS/swaymsg" 2>/dev/null && grep -qx apply "$LOGS/screens" 2>/dev/null; }
+entry "screens apply" 10 'ink-screens.lock ink-screens.sig ink-eww-monitors ink-eww-monitors.lock' \
+    'ink-screens.lock ink-screens.sig ink-eww-monitors ink-eww-monitors.lock' '' w_screens bash "$rf/s/screens" apply
+entry "winpill show" 10 'ink-winpill.lock ink-winpill.last' 'ink-winpill.lock ink-winpill.last' '' w_pill \
+    bash "$rf/w/winpill" show
+entry "winpill hide" 10 'ink-winpill.last' '' 'ink-winpill.last' w_hide bash "$rf/w/winpill" hide
+entry "winpill watch" 1.2 'ink-winpill.watch ink-winpill.lock ink-winpill.last' 'ink-winpill.watch ink-winpill.lock' '' \
+    w_pill bash "$rf/w/winpill" watch
+entry "ewwguard" 2.0 'ink-ewwguard.lock ink-eww-stuck' 'ink-ewwguard.lock' 'ink-eww-stuck' w_guard bash "$rf/g/ewwguard"
+entry "ink-gameguard watch" 1.0 'ink-gameguard.lock' 'ink-gameguard.lock' '' w_game bash "$rf/gg/ink-gameguard" watch
+entry "popopen" 10 'ink-popopen-rf' 'ink-popopen-rf' '' w_pop bash "$rf/o/popopen" win rf 0
+entry "caffeine on, then status" 10 'ink-caffeine' 'ink-caffeine' '' w_caffeine_on \
+    bash -c '"$1" on >/dev/null; "$1" status' _ "$rf/c/caffeine"
+entry "caffeine off, then status" 10 'ink-caffeine' '' 'ink-caffeine' w_caffeine_off \
+    bash -c '"$1" off >/dev/null; "$1" status' _ "$rf/c/caffeine"
+entry "wslayout ptr-at" 10 'ink-ptr' 'ink-ptr' '' w_ptr_at bash "$rf/l/wslayout" ptr-at 3 4
+entry "wslayout pointer" 10 'ink-ptr' '' 'ink-ptr' w_pointer bash "$rf/l/wslayout" pointer HEADLESS-1 0
+entry "panic" 10 'ink-dash.lock.d' '' 'ink-dash.lock.d' w_panic bash "$rf/p/panic"
+INNER
+    other_ro=""
+    for d in /var/empty /usr/share/empty /usr; do [[ -d $d && ! -O $d ]] && { other_ro=$d; break; }; done
+    for rt in - "" relative/run "$rf/run-link" "$rf/run-link/" "$rf/run-link/." "$rf/run/.." "$rf/run-shared" \
+        "$rf/run-group" /tmp ${other_ro:+"$other_ro"} "$rf/run"; do
+        shown=${rt/#$rf/<case>}; [[ $rt == - ]] && shown="none"; [[ -z $rt ]] && shown="empty"
+        kind=bad; [[ $rt == "$rf/run" ]] && kind=good
+        out=$(timeout 120 unshare --user --map-root-user --mount --pid --fork --mount-proc bash "$rf/inner.sh" "$rf" "$rt" "$kind" 2>&1 || true)
+        [[ -n $out ]] || no "runtime folder $shown: the case gave no result"
+        while IFS= read -r line; do
+            case $line in
+                *": ok") ok "runtime folder $shown: ${line%: ok}: did its work, its files only where they belong" ;;
+                *) no "runtime folder $shown: $line" ;;
+            esac
+        done <<<"$out"
+    done
+    [[ -n $other_ro ]] || no "no folder of another user found here: that runtime folder was not tried"
+else
+    no "user, mount and process namespaces are not available here: the case cannot run"
 fi
 
 case_ recovery-upright

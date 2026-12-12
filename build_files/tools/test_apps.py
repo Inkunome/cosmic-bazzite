@@ -935,6 +935,67 @@ class Search(Base):
         self.started_args("zqxlock")
         e.nothing_started(self)
 
+    def test_the_run_record_is_kept_in_the_runtime_folder_only(self):
+        """R-54 (plan 0009 T-21): the record of the last start (ink-apps-run, also the lock of one start at a time) is
+        created only in the runtime folder, private. With no runtime folder, an empty or a relative one, a link (also
+        with a trailing slash or a last part `.`), a last part `..`, or a folder its group or others may write, Enter
+        creates it nowhere (not in the folder a link names, not in /tmp) and starts nothing, a start that cannot be
+        ordered not being made (R-6); in the user's own folder it is created private and the start is made; a record
+        there that is a link, or that others may write, is not used: nothing starts and the link's target is not
+        created."""
+        e = self.e
+        e.app("zqxrec", "Zqxrec")
+        real = e.env["XDG_RUNTIME_DIR"]
+        link = os.path.join(e.root, "run-link")
+        os.symlink(real, link)
+        shared = os.path.join(e.root, "run-shared")
+        group = os.path.join(e.root, "run-group")
+        for d, mode in ((shared, 0o777), (group, 0o770)):
+            os.mkdir(d)
+            os.chmod(d, mode)
+        os.makedirs(os.path.join(e.cwd, "relative", "run"))
+        tmp_record = os.path.join("/tmp", "ink-apps-run")
+        before = os.lstat(tmp_record).st_mtime if os.path.lexists(tmp_record) else None
+        for runtime in (None, "", "relative/run", link, link + "/", link + "/.", os.path.join(real, ".."), shared,
+                        group):
+            with self.subTest(runtime=runtime):
+                if runtime is None:
+                    e.env.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    e.env["XDG_RUNTIME_DIR"] = runtime
+                e.set_state({}, launcher_open=True)
+                e.run("search", "zqxrec")
+                e.clear_log()
+                e.enter("zqxrec")
+                self.assertEqual(e.calls("gtk-launch"), [])
+                found = [os.path.join(d, f) for d, ds, fs in os.walk(e.root) for f in fs + ds if f == "ink-apps-run"]
+                self.assertEqual(found, [])
+                self.assertEqual(os.lstat(tmp_record).st_mtime if os.path.lexists(tmp_record) else None, before)
+        e.env["XDG_RUNTIME_DIR"] = real
+        record = os.path.join(real, "ink-apps-run")
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxrec")
+        e.clear_log()
+        e.enter("zqxrec")
+        self.started_args("zqxrec")
+        self.assertEqual(stat.S_IMODE(os.lstat(record).st_mode), 0o600)
+        elsewhere = os.path.join(e.root, "elsewhere")
+        for kind in ("writable by others", "a link"):
+            with self.subTest(record=kind):
+                os.unlink(record)
+                if kind == "a link":
+                    os.symlink(elsewhere, record)
+                else:
+                    with open(record, "w"):
+                        pass
+                    os.chmod(record, 0o666)
+                e.set_state({}, launcher_open=True)
+                e.run("search", "zqxrec")
+                e.clear_log()
+                e.enter("zqxrec")
+                self.assertEqual(e.calls("gtk-launch"), [])
+                self.assertFalse(os.path.lexists(elsewhere))
+
     def test_a_push_between_two_reads_of_a_start(self):
         """R-6 (finding L-5 of the re-check T-7): a search, or a refresh, that pushes between the reads of one Enter
         makes that Enter start nothing of the earlier list."""
