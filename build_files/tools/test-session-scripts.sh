@@ -21,7 +21,10 @@
 #   guard-mark        (feature 0009 R-50, plan 0009 T-13) the guard runs the recovery once for a mark left by the launcher
 #                     (an empty regular file of the session's user), removing it first; it ignores and reports a mark
 #                     that is a link, a folder or a file of another user (seen through a bind mount in a user
-#                     namespace); it never starts a recovery while one runs; its check of two daemons still works
+#                     namespace); it never starts a recovery while one runs; its check of two daemons still works; it
+#                     never opens the mark (plan 0009 T-15, the mutation survivor G6 of the re-check T-12: opens of the
+#                     runtime folder's files are watched with inotify while the guard acts on a mark)
+#                     (GUARD=<file> runs the case with another copy of the guard)
 #   panic-keeps-its-watcher  (feature 0009 R-52) a recovery started by the session's watcher stops neither the watcher nor
 #                     itself, whether the watcher's parent is the first process (started with `setsid -f`, as the
 #                     re-check T-12 played it) or another process, still stops an orphaned script of eww, removes the
@@ -43,7 +46,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$here/../.." && pwd)
 SCRATCH="$root/build_files/system_files/usr/bin/ink-scratch"
 WINPILL="$root/build_files/system_files/etc/skel/.config/eww/scripts/winpill"
-GUARD="$root/build_files/system_files/etc/skel/.config/eww/scripts/ewwguard"
+GUARD=${GUARD:-$root/build_files/system_files/etc/skel/.config/eww/scripts/ewwguard}
 PANIC=${PANIC:-$root/build_files/system_files/etc/skel/.config/eww/scripts/panic}
 DASH=${DASH:-$root/build_files/system_files/etc/skel/.config/eww/scripts/dash}
 tmp=$(mktemp -d)
@@ -281,11 +284,40 @@ guard_off() { kill -TERM -- "-$gpid" 2>/dev/null || true; wait "$gpid" 2>/dev/nu
 wait_for() { local end=$((SECONDS + $1)); shift; until "$@"; do ((SECONDS >= end)) && return 1; sleep 0.1; done; }
 one_start() { [[ $(started) == 1 ]] && grep -qx end "$tmp/panic.log"; }
 
-guard_on
+# opens of the files of the runtime folder, seen by inotify (IN_OPEN) for $2 seconds: one name per line in $3, written
+# when the time is up; $4 is created once the watch is set
+cat >"$tmp/opens.py" <<'PY'
+import ctypes, os, select, struct, sys, time
+folder, seconds, out, ready = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.inotify_init1(0o4000)
+if fd < 0 or libc.inotify_add_watch(fd, os.fsencode(folder), 0x20) < 0:
+    sys.exit("inotify: " + os.strerror(ctypes.get_errno()))
+open(ready, "w").close()
+names, end = [], time.monotonic() + seconds
+while (left := end - time.monotonic()) > 0:
+    if select.select([fd], [], [], left)[0]:
+        data, i = os.read(fd, 65536), 0
+        while i < len(data):
+            _, mask, _, size = struct.unpack_from("iIII", data, i)
+            names.append(data[i + 16:i + 16 + size].rstrip(b"\0").decode("utf-8", "replace"))
+            i += 16 + size
+with open(out, "w") as f:
+    f.write("".join(n + "\n" for n in names))
+PY
+# the mark is made first, then the watch is set, then the guard starts: any open of the mark is the guard's
 : >"$MARKFILE"
+python3 -I "$tmp/opens.py" "$grun" 4 "$tmp/opens.out" "$tmp/opens.ready" &
+opens_pid=$!
+wait_for 5 test -e "$tmp/opens.ready" || no "the watch of opens did not start"
+guard_on
 if wait_for 5 one_start && [[ ! -e $MARKFILE ]] && ! grep -qx mark-present "$tmp/panic.log"; then
     ok "a mark: the mark removed, then the recovery ran"
 else no "a mark: $(started) recoveries, the mark $([[ -e $MARKFILE ]] && echo still there || echo gone)"; fi
+wait "$opens_pid" || no "the watch of opens failed"
+if [[ -f $tmp/opens.out ]] && ! grep -qx "ink-eww-stuck" "$tmp/opens.out"; then
+    ok "a mark: the guard never opened it (opens seen in the runtime folder: [$(sort -u "$tmp/opens.out" | tr '\n' ' ')])"
+else no "a mark: it was opened ($(grep -cx "ink-eww-stuck" "$tmp/opens.out" 2>/dev/null) times): the guard reads the mark"; fi
 sleep 2.5
 if [[ $(started) == 1 ]]; then ok "one mark: one recovery"; else no "one mark: $(started) recoveries"; fi
 guard_off
