@@ -672,14 +672,38 @@ def leave_stuck_mark():
         os.close(dfd)
 
 
+CLOSE_WAIT = 3     # seconds eww has to answer the launcher's close (feature 0009 R-50)
+
+
+def close_answered():
+    """Ask eww to close the three windows; False when eww did not answer within CLOSE_WAIT seconds (R-50). eww 0.6's
+    client does not wait for a daemon that does not answer: it gives up on its own (after about 1.5 s for a daemon
+    that is stopped, 1 s for none) with the same exit status as a close the daemon refused (a window that is not open
+    gives status 1 too). So a close that fails is followed by a ping in the time left: the daemon answered when the ping
+    does; a close that times out, or a failed close whose ping fails or times out, was not answered."""
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run(["eww-wayland", "close", "dashboard", "launcher", "expose"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=CLOSE_WAIT, check=False)
+    except subprocess.TimeoutExpired:
+        return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return True     # eww could not be started: no daemon of this script's to recover
+    if r.returncode == 0:
+        return True
+    left = max(0.2, CLOSE_WAIT - (time.monotonic() - t0))
+    p = run_quiet(["eww-wayland", "ping"], timeout=left, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return p is not None and p.returncode == 0
+
+
 def close_dash():
     """Close the launcher as `dash close` does, without starting that script: starting a script that a shell interprets
     starts a shell (feature 0009 R-31, Q-19). Wait up to 2 s for the lock that orders the session's open and close
     commands (removing one left over for more than 10 s, and closing without it when it stays held), leave the window
     manager's launcher mode, then close the three windows within 3 s. The mode and the window names are literals of
     this script. A step that fails is passed over and `dash close`'s last resort (the `panic` script, a shell script) is
-    not started from here: when eww does not answer the close within 3 s, the mark of leave_stuck_mark is left and the
-    session's guard runs it (R-50). The next Enter starts nothing from a launcher left open, since the list it shows
+    not started from here: when eww does not answer the close within 3 s (close_answered), the mark of
+    leave_stuck_mark is left and the session's guard runs it (R-50). The next Enter starts nothing from a launcher left open, since the list it shows
     was used, nor from one whose state cannot be read."""
     lock = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", DASH_LOCK)
     got = False
@@ -699,13 +723,8 @@ def close_dash():
         time.sleep(0.1)
     try:
         run_quiet(["swaymsg", "-q", "mode", "default"])
-        try:
-            subprocess.run(["eww-wayland", "close", "dashboard", "launcher", "expose"], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
-        except subprocess.TimeoutExpired:
+        if not close_answered():
             leave_stuck_mark()
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
     finally:
         if got:
             try:

@@ -152,6 +152,14 @@ elif args[:1] == ["close"]:
         with open(STATE + ".tmp", "w") as f:
             json.dump(st, f)
         os.replace(STATE + ".tmp", STATE)
+elif args[:1] == ["ping"]:
+    # eww 0.6's client gives up on a daemon that does not answer with status 1 (ping_fail="exit"), or a ping that does
+    # not end ("hang")
+    if st.get("ping_fail") == "exit":
+        sys.exit(1)
+    if st.get("ping_fail") == "hang":
+        import time
+        time.sleep(30)
 elif args[:1] == ["active-windows"]:
     if st.get("active_fail") == "exit":
         sys.exit(1)
@@ -1861,18 +1869,25 @@ class Close(Base):
 
     def test_an_unanswered_close_leaves_an_empty_mark_and_starts_nothing(self):
         """R-50: when the widget program does not answer the close within 3 s, the script leaves the fixed mark in the
-        runtime folder, empty and its own, and starts no program to that end; an answered close, or one that fails
-        at once, leaves none."""
+        runtime folder, empty and its own, and starts no program to that end. Not answered: the close does not end
+        within 3 s, or it fails (eww 0.6's client gives up by itself on a daemon that does not answer) and a ping in
+        the time left fails or does not end. An answered close, or one the daemon refused (the ping answers), leaves
+        none; the mark is left within about 3 s of the close."""
         e = self.e
         e.app("zqxclose", "Zqxclose <b>x</b> \\n")
-        for close, marked in ((None, False), ("exit", False), ("hang", True)):
-            with self.subTest(close=close):
+        for close, ping, marked in ((None, None, False), ("exit", None, False), ("hang", None, True),
+                                    ("exit", "exit", True), ("exit", "hang", True)):
+            with self.subTest(close=close, ping=ping):
                 if os.path.lexists(self.mark()):
                     os.unlink(self.mark())
-                e.set_state({}, launcher_open=True, close_fail=close)
+                e.set_state({}, launcher_open=True, close_fail=close, ping_fail=ping)
                 e.run("search", "zqxclose")
                 e.clear_log()
+                t0 = time.monotonic()
                 self.assertEqual(e.enter("zqxclose").returncode, 0)
+                self.assertLess(time.monotonic() - t0, 8)
+                # a ping only after a close that failed, never after one that answered or timed out
+                self.assertEqual(["ping"] in e.args("eww"), close == "exit")
                 self.started_args("zqxclose")
                 self.assert_closed_directly()
                 self.assertEqual(os.path.lexists(self.mark()), marked)
