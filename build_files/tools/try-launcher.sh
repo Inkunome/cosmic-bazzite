@@ -29,6 +29,13 @@
 #   item 9   (R-22) a name holding a backslash followed by a letter: the launcher's labels and its confirmation line are
 #            given it with each backslash doubled (eww's label reads backslash sequences), its tooltip as it is; with
 #            --shot FILE, FILE-names.png shows it drawn
+#   item 10  (R-50) the widget program does not answer the launcher's close: with the bar open and the session's guard
+#            (ewwguard, started by this item from the session's configuration, stopped after it) running, an entry
+#            whose program stops the eww daemon (SIGSTOP) is started with Return; the window manager's mode is the
+#            default one, the stopped daemon is gone and the bar is shown again by a new daemon, without a key. The
+#            close is asked about 2 s after Return (this item holds the lock of the session's open and close commands
+#            so that the daemon is stopped before the close is asked) and is given 3 s; R-50 allows 10 s after that,
+#            so the item passes when all this holds within 15 s of Return, and prints the time it took
 #
 # Where it may run: only in a session in which no eww daemon runs (it refuses to start otherwise, so that it never adds
 # a daemon beside a desktop's own) and whose HOME is not the account's home (the passwd entry's), because it starts the
@@ -49,6 +56,7 @@
 # list files it replaced (put back as they were); its recorder, marker files and notes live in a throwaway directory.
 # Needs eww (a build that passes values as "$1"), swaymsg, wtype, wl-copy, ss, python3, the desktop-entry launcher
 # (gtk-launch) and the terminal chooser (xdg-terminal-exec); notifications are read with makoctl when it is there.
+# Item 10 starts the session's guard itself (the one the preparation above stops) and stops it by its process group.
 # Exit status 0 when every item passed, 1 otherwise, 2 when it cannot run.
 set -euo pipefail
 
@@ -87,8 +95,14 @@ mkdir "$dir/rec" "$dir/saved"
 mkdir -p "$APPS_DIR" "$INK"
 created=()
 started_daemon=0
+guard_pid=""     # item 10: the session's guard it started (a process group of its own)
+stuck_pid=""     # item 10: the eww daemon it had stopped, killed here if the recovery did not
+lockd_mine=""    # item 10: the lock of the session's open and close commands, while this script holds it
 cleanup() {
     set +e
+    [[ -n $guard_pid ]] && kill -TERM -- "-$guard_pid" 2>/dev/null
+    [[ -n $stuck_pid ]] && kill -KILL "$stuck_pid" 2>/dev/null
+    [[ -n $lockd_mine ]] && rmdir -- "$lockd_mine" 2>/dev/null
     ((started_daemon)) && timeout 5 eww close-all >/dev/null 2>&1
     ((started_daemon)) && timeout 5 eww kill >/dev/null 2>&1
     swaymsg -q mode default >/dev/null 2>&1
@@ -501,8 +515,77 @@ close_launcher
 rm -f -- "$INK/pinned"
 result "9 (a name with a backslash and a letter: labels given it with the backslash doubled, so drawn as written)" "${why[@]}"
 
+# ── item 10: the widget program does not answer the launcher's close ──
+why=()
+RUN=${XDG_RUNTIME_DIR:-}
+[[ $RUN == /* && -d $RUN ]] || why+=("no runtime folder (XDG_RUNTIME_DIR): the launcher's script leaves no mark without one")
+MARKFILE=$RUN/ink-eww-stuck
+LOCKD=$RUN/ink-dash.lock.d
+[[ -e $MARKFILE || -L $MARKFILE ]] && why+=("a mark was already in the runtime folder")
+# the one daemon, by its process number
+old=$(daemons); old=${old//pid=/}; old=${old// /}
+[[ $old =~ ^[0-9]+$ ]] || why+=("not exactly one eww daemon before the item: [$(daemons)]")
+# active_out: the first active output's name; bar_shown: a layer surface of the bar on an active output
+active_out() { swaymsg -t get_outputs -r 2>/dev/null | python3 -I -c 'import json, sys
+print(next((o["name"] for o in json.load(sys.stdin) if o.get("active")), ""))'; }
+bar_shown() { swaymsg -t get_outputs -r 2>/dev/null | python3 -I -c 'import json, sys
+sys.exit(0 if any(s.get("namespace") == "ink-bar" for o in json.load(sys.stdin) if o.get("active")
+                  for s in o.get("layer_shell_surfaces") or []) else 1)'; }
+if ((${#why[@]} == 0)); then
+    out=$(active_out)
+    eww open bar --id bar-0 --arg mon=0 --arg "out=$out" >/dev/null 2>&1 || why+=("eww could not open the bar")
+    until_ "$W" bar_shown || why+=("the bar was not shown before the item")
+    # the entry's program stops the daemon, then records that it ran
+    printf '#!/bin/sh\nkill -STOP %s\nprintf "x\\n" >"%s/rec/qxm"\n' "$old" "$dir" >"$dir/stop-eww.sh"
+    chmod 0755 "$dir/stop-eww.sh"
+    entry "qxtry-stuck" "${E}Name=Qxm Stuck\nExec=$dir/stop-eww.sh\n"
+    # the session's guard, from the session's configuration, in a process group of its own
+    setsid "$CFG/scripts/ewwguard" </dev/null >"$dir/guard.out" 2>&1 &
+    guard_pid=$!
+    if search "qxm" "Qxm Stuck"; then
+        # held, the lock makes the launcher's close wait 2 s, by which time the entry's program has stopped the daemon
+        if mkdir -- "$LOCKD" 2>/dev/null; then lockd_mine=$LOCKD
+        else why+=("the lock of the session's open and close commands was already held"); fi
+        t0=$(date +%s.%N)
+        stuck_pid=$old
+        keys -k Return
+        until_ "$W" test -e "$dir/rec/qxm" || why+=("the entry that stops the daemon was not started")
+        seen=""
+        recovered() {
+            [[ -z $seen && -e $MARKFILE ]] && seen=$(date +%s.%N)
+            mode_is default && ! kill -0 "$old" 2>/dev/null && bar_shown \
+                && [[ $(daemons) =~ ^pid=[0-9]+\ $ && $(daemons) != "pid=$old " ]]
+        }
+        if until_ 30 recovered; then
+            t1=$(date +%s.%N)
+            took=$(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$t0" "$t1")
+            mark_at=""
+            [[ -n $seen ]] && mark_at=", the mark seen $(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$t0" "$seen") s after Return"
+            echo "note item 10: recovered $took s after Return$mark_at (mode default, daemon $old gone, the bar shown by $(daemons))"
+            python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= 15 else 1)' "$took" \
+                || why+=("the session recovered $took s after Return, more than 15 s (2 s of held lock, 3 s of close, 10 s)")
+            stuck_pid=""
+        else
+            why+=("no recovery within 30 s of Return: mode default $(mode_is default && echo yes || echo no), daemon $old $(kill -0 "$old" 2>/dev/null && echo still there || echo gone), bar $(bar_shown && echo shown || echo not shown), daemons [$(daemons)]")
+        fi
+        [[ ! -e $MARKFILE && ! -L $MARKFILE ]] || why+=("the mark was left in the runtime folder")
+        [[ ! -s $dir/guard.out ]] || why+=("the guard said [$(head -c 200 "$dir/guard.out" | tr '\n' '|')]")
+    else
+        close_launcher
+    fi
+    kill -TERM -- "-$guard_pid" 2>/dev/null || true
+    wait "$guard_pid" 2>/dev/null || true
+    guard_pid=""
+    # the recovery removes the lock; it is removed here when it did not run
+    if [[ -n $lockd_mine ]]; then rmdir -- "$lockd_mine" 2>/dev/null || true; fi
+    lockd_mine=""
+fi
+# the daemon now running was started by the recovery: it is the one the clean-up stops
+DAEMON=$(daemons)
+result "10 (the widget program does not answer the launcher's close: the session recovers by itself, the bar shown again)" "${why[@]}"
+
 if ((fails)); then
-    echo "$fails of 9 items failed"
+    echo "$fails of 10 items failed"
     exit 1
 fi
-echo "all 9 items passed"
+echo "all 10 items passed"
