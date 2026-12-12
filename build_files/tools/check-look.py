@@ -1293,7 +1293,10 @@ STATED_LIMIT = ("stated limit (feature 0009 R-43): this check reads eww.yuck and
                 f"({', '.join(('apps', 'dash', 'launch'))}); it does not read the session's other scripts, which "
                 "receive no text of an input and no token, nor the programs that produce the fields declared safe "
                 "(SAFE_FIELDS), whose word for what they put there is taken; nor the programs of the launcher's allow "
-                "list (PY_PROGRAMS), whose being compiled in the image is taken from where each is built or packaged")
+                "list (PY_PROGRAMS), whose being compiled in the image is taken from where each is built or packaged; "
+                "in the launcher's Python script it takes that no attribute of a value other than a module leads to a "
+                "module without a special name, does not follow what a file the script writes is used for, and does "
+                "not check a value built at run time that is handed to eww after its command for an option's form")
 # expression functions whose result is made of their arguments (so the arguments are followed); any other is refused
 PURE_FUNCTIONS = EWW_FUNCTIONS - {"get_env"}
 
@@ -1325,8 +1328,54 @@ PY_PROGRAMS = {
 PY_SHELL_SCRIPTS = {
     "eww": "the image's /usr/bin/eww is a shell script in front of eww-wayland (build_files/build-eww.sh)",
 }
-EWW_SUBCOMMANDS = {"update", "get", "active-windows", "open", "close", "ping", "poll"}
+# The commands of the widget program's client the launcher's script may ask (finding M-2 of plan 0009's re-check T-12):
+# each was run on the image's build with no daemon running, and none started one (only `open` and `open-many` do, and
+# `daemon`; `poll` is no command of that build); none runs an argument. `open` would start a daemon when none answers,
+# and that daemon runs the session's scripts through `sh -c`.
+EWW_SUBCOMMANDS = {"update", "get", "active-windows", "close"}
 PY_SPAWN = {"run", "Popen", "call", "check_call", "check_output"}
+# The keywords a spawn call may be given (finding M-2): an allow list. Any other keyword (executable, shell, env, cwd,
+# preexec_fn, pass_fds, user, process_group, ...) can make something else than the program run, or run it otherwise; a
+# spawn call takes its argument list as its one positional argument, since a second position is Popen's bufsize, the
+# third its executable, the ninth its shell.
+PY_SPAWN_KEYWORDS = {"stdin", "stdout", "stderr", "timeout", "check", "capture_output", "start_new_session"}
+# The modules the launcher's script may import, each by `import NAME` alone (finding M-2: an allow list, not a ban list),
+# and the only names it may reach through them: a module object is reached by its own import name only, and only as the
+# root of one of these dotted names, written out whole. None of them is a module, and none starts a program but the
+# spawn calls of subprocess, which the rules below follow (both are verified on the running Python, see
+# py_declaration_problems). ctypes is imported only in PY_FFI_FUNCTION and judged by the FFI rules.
+PY_MODULE_NAMES = {
+    "configparser": {"RawConfigParser"},
+    "ctypes": {"CDLL", "c_void_p", "c_char_p"},
+    "fcntl": {"flock", "LOCK_EX", "LOCK_NB", "LOCK_UN"},
+    "glob": {"glob", "escape"},
+    "json": {"dump", "dumps", "load", "loads"},
+    "os": {"O_CLOEXEC", "O_CREAT", "O_DIRECTORY", "O_EXCL", "O_NOFOLLOW", "O_NONBLOCK", "O_RDONLY", "O_RDWR",
+           "O_WRONLY", "close", "environ.get", "fchmod", "fdopen", "fsdecode", "fstat", "fsync", "ftruncate", "getuid",
+           "lstat", "makedirs", "mkdir", "open", "pread", "pwrite", "rename", "replace", "rmdir", "scandir", "sep",
+           "stat", "unlink", "urandom", "path.abspath", "path.basename", "path.dirname", "path.expanduser",
+           "path.getmtime", "path.getsize", "path.isabs", "path.isdir", "path.join", "path.realpath", "path.splitext"},
+    "re": {"ASCII", "compile", "fullmatch"},
+    "stat": {"S_IMODE", "S_ISDIR", "S_ISLNK", "S_ISREG"},
+    "subprocess": {"run", "Popen", "DEVNULL", "PIPE", "STDOUT", "TimeoutExpired", "SubprocessError",
+                   "CalledProcessError", "CompletedProcess"},
+    "sys": {"argv", "exit", "stderr.write", "stdout.isatty"},
+    "tempfile": {"mkstemp"},
+    "time": {"monotonic", "sleep", "time"},
+    "unicodedata": {"category"},
+}
+# The built-in names the script may use (finding M-2): any other built-in name, even as a name of its own, is refused
+# (help() starts a pager through a shell, breakpoint() a debugger, getattr() and its kin reach any attribute by a name
+# built at run time, type() and object() build classes, globals() and vars() hold the modules).
+PY_BUILTINS = {"AttributeError", "BaseException", "BlockingIOError", "Exception", "FileExistsError",
+               "FileNotFoundError", "KeyError", "OSError", "PermissionError", "TypeError", "UnicodeDecodeError",
+               "UnicodeEncodeError", "UnicodeError", "ValueError", "all", "any", "bool", "bytearray", "bytes", "chr",
+               "dict", "enumerate", "frozenset", "int", "isinstance", "len", "list", "max", "min", "next", "open", "ord",
+               "print", "range", "reversed", "set", "sorted", "str", "tuple", "zip"}
+PY_DUNDER_NAMES = {"__file__", "__name__", "__doc__"}
+# attributes that reach a frame, its globals and so every module without a special (__...__) name: a generator's,
+# coroutine's or async generator's frame and code, a traceback's frame, a frame's globals, builtins and caller
+PY_FRAME_ATTR = re.compile(r"(?:gi|cr|ag|f|tb|co)_[a-z_]+")
 PY_SUBPROCESS_NAMES = PY_SPAWN | {"DEVNULL", "PIPE", "STDOUT", "TimeoutExpired", "SubprocessError",
                                   "CalledProcessError", "CompletedProcess"}
 PY_OS_EXEC = {"system", "popen", "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
@@ -1905,6 +1954,25 @@ def declaration_problems():
 
 
 # ── the launcher's scripts (R-31, R-38) ──
+# What the R-31 check of the launcher's Python script (scripts/apps) reads: its syntax tree, parsed, never run. It
+# refuses, by allow lists and not by ban lists (finding M-2 of plan 0009's re-check T-12):
+#   - a module outside PY_MODULE_NAMES, a module imported other than by `import NAME`, a module's name bound to anything
+#     else, and any use of a module's name other than as the root of one of its dotted names in PY_MODULE_NAMES, read
+#     whole (so no module is reached through another: `glob.os`, `os.path.os`, `tempfile._os`, `x.sys.modules`);
+#   - a built-in name outside PY_BUILTINS, a special name (__...__) outside PY_DUNDER_NAMES, a special attribute, an
+#     attribute that reaches a frame (PY_FRAME_ATTR), so no module is reached through a frame, a loader or a built-in;
+#   - a spawn call (subprocess's run, Popen and kin) with anything but its argument list by position, a keyword outside
+#     PY_SPAWN_KEYWORDS (executable, shell, env, cwd and the like), keywords given with ** other than a wrapper's own,
+#     and an argument list whose program is not in PY_PROGRAMS or the script itself, or is the shell-script eww;
+#   - the process environment written (os.environ is reached only as os.environ.get, os.putenv is no allowed name);
+#   - the widget program asked anything but EWW_SUBCOMMANDS, none of which starts it;
+#   - ctypes outside the one declaration of PY_FFI_FUNCTION (ffi_problems).
+# py_declaration_problems verifies on the running Python that the allow lists hold no module and no function that
+# starts a program. What it cannot see: what an attribute of a value other than a module (a file, a parser, a result)
+# leads to, which it takes holds no module without a special name; what a file the script writes is used for (a
+# startup file of the session, /proc/self/mem); a value built at run time that is handed to eww after its command, which
+# it does not check for an option's form (the script's values all begin with a variable's name and `=`, or are names
+# written in it); what the programs of PY_PROGRAMS do with their arguments, which is taken from their description.
 def ffi_problems(tree, parents, func_of, ffi_import):
     """The narrow use of ctypes PY_FFI_* allow, or why a use is outside it. Every use is refused unless it has exactly
     the allowed form: one `import ctypes` in the function PY_FFI_FUNCTION; one handle `H = ctypes.CDLL(PY_FFI_LIBRARY)`
@@ -2036,6 +2104,135 @@ def ffi_problems(tree, parents, func_of, ffi_import):
     return probs
 
 
+def py_bound_names(tree):
+    """(name, node) for every name the script binds: assignments and deletions, functions and classes, parameters,
+    imports, `except ... as`, `global` and `nonlocal`."""
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            yield n.id, n
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield n.name, n
+        elif isinstance(n, ast.arg):
+            yield n.arg, n
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            for a in n.names:
+                yield (a.asname or a.name).split(".")[0], n
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            yield n.name, n
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            for name in n.names:
+                yield name, n
+
+
+def py_name_problems(tree, parents, ffi_import):
+    """The names the launcher's Python script may reach (finding M-2 of plan 0009's re-check T-12). The class of defect:
+    a module object reached by another way than its own name (`glob.os`, `os.path.os`, `tempfile._os`,
+    `configparser.sys.modules[...]`, a frame's globals, a built-in that imports or pages), from which any function that
+    starts a program can be called without a spawn call the check follows. The rule that closes it: the script imports
+    only the modules of PY_MODULE_NAMES, each by `import NAME` alone; a module's name appears only as the root of one of
+    its dotted names written out whole in PY_MODULE_NAMES, read and never assigned, and is never bound to anything
+    else; no built-in name outside PY_BUILTINS and no special name outside PY_DUNDER_NAMES appears at all; no attribute
+    reaches a frame (PY_FRAME_ATTR) or is special (checked in py_launcher_problems). So every module object the script
+    can hold is one it imported, and every attribute of one is on a list the check verifies holds no module and no
+    function that starts a program."""
+    probs = []
+
+    def ln(n):
+        return f"line {getattr(n, 'lineno', '?')}"
+
+    import builtins
+    imported = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom):
+            probs.append(f"[R-31] {ln(n)}: from ... import: the script imports a module by `import NAME` alone")
+        elif isinstance(n, ast.Import):
+            for a in n.names:
+                if a.name not in PY_MODULE_NAMES:
+                    probs.append(f"[R-31] {ln(n)}: imports {a.name}, which is not in the allow list PY_MODULE_NAMES")
+                elif a.asname:
+                    probs.append(f"[R-31] {ln(n)}: imports {a.name} under another name")
+                elif a.name == "ctypes" and not ffi_import(n):
+                    pass    # refused by the FFI rules
+                else:
+                    imported.setdefault(a.name, []).append(n)
+    modules = set(imported) | {"ctypes"}
+    for name, n in py_bound_names(tree):
+        if name in PY_MODULE_NAMES and not (isinstance(n, ast.Import) and name in modules):
+            probs.append(f"[R-31] {ln(n)}: the name {name}, which is a module's, bound to something else")
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            if n.id in modules:
+                chain, top = [n.id], n
+                while isinstance(parents.get(top), ast.Attribute) and parents[top].value is top:
+                    top = parents[top]
+                    chain.append(top.attr)
+                dotted = ".".join(chain[1:])
+                stored = not isinstance(n.ctx, ast.Load) or (top is not n and not isinstance(top.ctx, ast.Load))
+                if top is n:
+                    probs.append(f"[R-31] {ln(n)}: the module {n.id} used other than by one of its names")
+                elif dotted not in PY_MODULE_NAMES.get(n.id, ()):
+                    probs.append(f"[R-31] {ln(n)}: {'.'.join(chain)}, which is not one of the names of {n.id} in the "
+                                 "allow list PY_MODULE_NAMES (a module reached through another, a private name, or a "
+                                 "name that starts programs)")
+                elif stored:
+                    probs.append(f"[R-31] {ln(n)}: {'.'.join(chain)} assigned or deleted")
+            elif n.id.startswith("__") and n.id.endswith("__"):
+                if n.id not in PY_DUNDER_NAMES:
+                    probs.append(f"[R-31] {ln(n)}: the special name {n.id}, which reaches objects the check does not "
+                                 "follow")
+            elif hasattr(builtins, n.id) and n.id not in PY_BUILTINS and n.id not in modules:
+                probs.append(f"[R-31] {ln(n)}: the built-in name {n.id}, which is not in the allow list PY_BUILTINS")
+        elif isinstance(n, ast.Attribute) and PY_FRAME_ATTR.fullmatch(n.attr):
+            probs.append(f"[R-31] {ln(n)}: the attribute {n.attr}, which reaches a frame and its modules")
+    return probs
+
+
+def py_declaration_problems():
+    """Reasons why PY_MODULE_NAMES and PY_BUILTINS are not what the rule of py_name_problems needs, judged on the running
+    Python: every dotted name of PY_MODULE_NAMES exists, is not a module, and is not one of the functions that start a
+    program other than the spawn calls the check follows; no built-in of PY_BUILTINS starts one or reaches a module."""
+    import builtins
+    import importlib
+    import inspect
+    out = []
+    starters = set()
+    for mod, names in (("os", PY_OS_EXEC | {"putenv", "unsetenv"}), ("subprocess", {"getoutput", "getstatusoutput"}),
+                       ("pty", {"spawn", "fork"}), ("pydoc", {"pager", "pipepager", "tempfilepager"}),
+                       ("platform", {"popen"}), ("webbrowser", {"open"}), ("builtins", {"help", "breakpoint", "exec",
+                                                                                         "eval", "compile",
+                                                                                         "__import__"})):
+        try:
+            m = importlib.import_module(mod)
+        except ImportError:
+            continue
+        starters.update(id(getattr(m, a)) for a in names if hasattr(m, a))
+    for mod, names in PY_MODULE_NAMES.items():
+        try:
+            obj0 = importlib.import_module(mod)
+        except ImportError as e:
+            out.append(f"[R-31] PY_MODULE_NAMES: the module {mod} cannot be imported here ({e})")
+            continue
+        for dotted in sorted(names):
+            obj = obj0
+            try:
+                for part in dotted.split("."):
+                    obj = getattr(obj, part)
+            except AttributeError:
+                out.append(f"[R-31] PY_MODULE_NAMES: {mod}.{dotted} does not exist")
+                continue
+            if inspect.ismodule(obj):
+                out.append(f"[R-31] PY_MODULE_NAMES: {mod}.{dotted} is a module")
+            if id(obj) in starters:
+                out.append(f"[R-31] PY_MODULE_NAMES: {mod}.{dotted} starts a program")
+            if dotted.split(".")[-1].startswith("_"):
+                out.append(f"[R-31] PY_MODULE_NAMES: {mod}.{dotted} is a private name")
+    for b in sorted(PY_BUILTINS):
+        obj = getattr(builtins, b, None)
+        if obj is None or inspect.ismodule(obj) or id(obj) in starters:
+            out.append(f"[R-31] PY_BUILTINS: {b} does not exist, is a module or starts a program")
+    return out
+
+
 def py_launcher_problems(src, own):
     """Why a Python script of the launcher could start a shell or a program not in PY_PROGRAMS, hand a value built at
     run time to the window manager, or start an input program. `own` is the script's own name: the one file it may
@@ -2064,6 +2261,7 @@ def py_launcher_problems(src, own):
             and isinstance(f, ast.FunctionDef) and f.name == PY_FFI_FUNCTION and parents.get(n) is f
 
     probs.extend(ffi_problems(tree, parents, func_of, ffi_import))
+    probs.extend(py_name_problems(tree, parents, ffi_import))
     funcs = {}
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
@@ -2260,6 +2458,18 @@ def py_launcher_problems(src, own):
         argv = argv_of(c, idx, kw)
         inner = f is not None and not isinstance(f, ast.Lambda) and f.name in wrappers \
             and isinstance(argv, ast.Name) and argv.id == wrappers[f.name][1]
+        if is_spawn(c) and (len(c.args) != 1 or isinstance(c.args[0], ast.Starred)):
+            probs.append(f"[R-31] {ln(c)}: subprocess.{c.func.attr} given {len(c.args)} positional arguments or a "
+                         "starred one: a spawn call takes its argument list alone by position (the second position "
+                         "is Popen's bufsize, the third its executable, the ninth its shell)")
+        # the keywords that reach the spawn call: all of a spawn call's own, and those of a wrapper's call that are not
+        # the wrapper's own parameters (they go into the **kwargs it forwards)
+        if is_spawn(c):
+            spawn_kw = c.keywords
+        else:
+            w = funcs.get(c.func.id)
+            own_params = set(param_names(w)) | {x.arg for x in w.args.kwonlyargs} if w is not None else set()
+            spawn_kw = [k for k in c.keywords if k.arg is None or k.arg not in own_params]
         for k in c.keywords:
             if k.arg == "shell" and not (isinstance(k.value, ast.Constant) and k.value.value is False):
                 probs.append(f"[R-31] {ln(c)}: shell= hands the command to a shell")
@@ -2269,6 +2479,8 @@ def py_launcher_problems(src, own):
                                         and isinstance(k.value, ast.Name) and f.args.kwarg
                                         and k.value.id == f.args.kwarg.arg):
                 probs.append(f"[R-31] {ln(c)}: keywords given with **, which the check cannot read")
+            elif k in spawn_kw and k.arg is not None and k.arg not in PY_SPAWN_KEYWORDS:
+                probs.append(f"[R-31] {ln(c)}: {k.arg}= at a spawn, which is not in the allow list PY_SPAWN_KEYWORDS")
         if inner:
             if changed_in(f, argv.id):
                 probs.append(f"[R-31] {ln(c)}: {f.name} changes its argument list before starting it")
@@ -2663,6 +2875,26 @@ def py_case(old, new):
     return SELF_TEST_PY.replace(old, new, 1)
 
 
+def py_edits(*pairs):
+    """The launcher's script with several edits, each (old, new) replacing one occurrence in turn."""
+    text = SELF_TEST_PY
+    for old, new in pairs:
+        assert old in text, old
+        text = text.replace(old, new, 1)
+    return text
+
+
+SELF_TEST_NOTIFY = "    run_quiet(argv)\n"      # the one line of notify() that starts a program
+
+
+def notify_case(*lines, imports=""):
+    """The launcher's script, its notify() doing `lines` instead, with `imports` added to its imports."""
+    edits = [(SELF_TEST_NOTIFY, "".join(f"    {line}\n" for line in lines))]
+    if imports:
+        edits.insert(0, ("import os\n", imports + "import os\n"))
+    return py_edits(*edits)
+
+
 def yuck_launcher(cmd):
     """A launcher whose search field runs `cmd` (written as in eww.yuck)."""
     return f'(defwidget launcher [] (box (input :onchange "{cmd}")))'
@@ -2999,6 +3231,58 @@ SHELL_SELF_TESTS = [
      py_case('ctypes.CDLL("libgio-2.0.so.0")', 'ctypes.PyDLL("libgio-2.0.so.0")')),
     ("env= at a spawn", True, "python",
      py_case('subprocess.Popen([prog, "--", app])', 'subprocess.Popen([prog, "--", app], env={"LD_PRELOAD": app})')),
+    # finding M-2 of plan 0009's re-check T-12: the forms the re-check passed and others of their class; each passed the
+    # check before the fix round T-15, except sys.modules, a module's name bound to another module, an argument list
+    # given starred, and eww open-many, daemon and reload, which rules of that check refused already
+    # a module object reached by another way than its own name
+    ("a module reached through os.path", True, "python", notify_case("os.path.os.system(title)")),
+    ("a module reached through another module", True, "python",
+     notify_case("glob.os.system(title)", imports="import glob\n")),
+    ("a module's private alias", True, "python",
+     notify_case("tempfile._os.execvp('sh', ['sh', '-c', title])", imports="import tempfile\n")),
+    ("sys.modules through another module", True, "python",
+     notify_case("configparser.sys.modules['os'].system(title)", imports="import configparser\n")),
+    ("sys.modules", True, "python", notify_case("sys.modules['os'].system(title)", imports="import sys\n")),
+    ("operator.methodcaller on a module reached through another", True, "python",
+     notify_case("operator.methodcaller('system', title)(glob.os)", imports="import glob\nimport operator\n")),
+    ("a frame's globals", True, "python", notify_case("(x for x in ()).gi_frame.f_globals['os'].system(title)")),
+    ("a special name of the module", True, "python", notify_case("__loader__.load_module('os').system(title)")),
+    ("a module's name bound to another module", True, "python",
+     notify_case("glob = os", "glob.glob(title)", imports="import glob\n")),
+    ("a name imported from an allowed module", True, "python",
+     notify_case("glob(title)", imports="from glob import glob\n")),
+    ("help(), which pages through a shell", True, "python", notify_case("help(title)")),
+    # positional arguments of a spawn call: the executable, shell=True
+    ("an executable given by position", True, "python",
+     py_case('subprocess.Popen([prog, "--", app])', "subprocess.Popen(['swaymsg', '-q', 'mode', 'default'], -1, "
+             "'/bin/sh')")),
+    ("shell=True given by position", True, "python",
+     py_case('subprocess.Popen([prog, "--", app])', "subprocess.run(['notify-send', '--', 'x'], -1, None, None, None, "
+             "None, None, True, True)")),
+    ("an argument list given starred", True, "python",
+     py_case('subprocess.Popen([prog, "--", app])', "subprocess.Popen(*[[prog, '--', app]])")),
+    ("a keyword outside the allow list", True, "python",
+     py_case('subprocess.Popen([prog, "--", app])', 'subprocess.Popen([prog, "--", app], cwd=app)')),
+    ("a keyword outside the allow list at the wrapper's caller", True, "python",
+     py_case("run_quiet(argv)", "run_quiet(argv, pass_fds=(3,))")),
+    # modules that the ban list did not name
+    ("pydoc's pager", True, "python", notify_case("pydoc.pipepager('', 'sh -c ' + title)", imports="import pydoc\n")),
+    ("_posixsubprocess", True, "python", notify_case("pass", imports="import _posixsubprocess\n")),
+    ("platform", True, "python", notify_case("pass", imports="import platform\n")),
+    # writes to the process environment, then an allowed program
+    ("os.environ given a PATH", True, "python", notify_case("os.environ['PATH'] = title", "run_quiet(argv)")),
+    ("os.environ given an LD_PRELOAD", True, "python",
+     notify_case("os.environ['LD_PRELOAD'] = title", "run_quiet(argv)")),
+    ("os.environ.update", True, "python", notify_case("os.environ.update(PATH=title)", "run_quiet(argv)")),
+    ("os.putenv", True, "python", notify_case("os.putenv('LD_PRELOAD', title)", "run_quiet(argv)")),
+    ("a deletion from os.environ", True, "python", notify_case("del os.environ['HOME']", "run_quiet(argv)")),
+    # the widget program asked a command that starts it, or runs scripts
+    ("eww open, which starts a daemon when none answers", True, "python",
+     close_case('    run_quiet(["eww-wayland", "open", "launcher-wide", "--id", "launcher"])\n')),
+    ("eww open-many", True, "python", close_case('    run_quiet(["eww-wayland", "open-many", "bar"])\n')),
+    ("eww poll", True, "python", close_case('    run_quiet(["eww-wayland", "poll", "nt"])\n')),
+    ("eww daemon", True, "python", close_case('    run_quiet(["eww-wayland", "daemon"])\n')),
+    ("eww reload", True, "python", close_case('    run_quiet(["eww-wayland", "reload"])\n')),
     ("a shell script of the launcher as written", False, "shell", SELF_TEST_SH),
     ("a prompt expansion", True, "shell", SELF_TEST_SH + 'echo "${x@P}"\n'),
     ("trap with an action built at run time", True, "shell", SELF_TEST_SH + 'trap "$x" EXIT\n'),
@@ -3035,7 +3319,7 @@ def shell_self_test(kind, text):
 
 
 def cmd_shell_commands(root, strict):
-    for p in declaration_problems():
+    for p in declaration_problems() + py_declaration_problems():
         err(p)
     if set(SELF_TEST_ALLOWED) != set(PY_PROGRAMS):
         err(f"self-tests: the allowed programs tried ({sorted(SELF_TEST_ALLOWED)}) are not the allow list PY_PROGRAMS "

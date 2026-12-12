@@ -14,7 +14,10 @@
 # and, for the choices of T-4 that no requirement states: value-text, positional, lexical, pending-list; and the
 # binding lines check 7 accepts as removed (feature 0009 R-6, plan 0009 T-6): enter-binding-removals. Added by plan
 # 0009 T-8: launcher-shell-string extended (R-31 as replaced: no shell at all), input-text-only-to-the-launcher (R-42),
-# stated-limit (R-43), ffi-declaration (finding L-4), arithmetic and arithmetic-on-window-manager-output (R-46).
+# stated-limit (R-43), ffi-declaration (finding L-4), arithmetic and arithmetic-on-window-manager-output (R-46). Added by
+# plan 0009 T-15: launcher-static-forms (R-31, finding M-2 of the re-check T-12: every form the re-check passed, and the
+# others of their class, made in the real scripts/apps; OLD_CHECK=<check-look.py> also runs each with that copy of the
+# check, which must accept it, to see the case fail on the check before T-15).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -497,6 +500,52 @@ fresh_converted
 check converted
 if ((rc == 0)) && grep -q "stated limit (feature 0009 R-43): .*does not read the session's other scripts, which receive no text of an input and no token, nor the programs that produce the fields declared safe" "$tmp/out"
 then ok "the check prints its stated limit"; else no "no stated limit printed (status $rc)"; fi
+
+case_ launcher-static-forms
+# R-31 (finding M-2 of the re-check T-12): each form is made in the real scripts/apps, in notify() (the anchor is its
+# last two lines), with an import added when it needs one; the check must refuse it with the reason given
+NOTIFY='        argv.append(markup_escaped(plain(body)))
+    run_quiet(argv)
+'
+POPEN='proc = subprocess.Popen([prog, "--", app["id"]], stdin=subprocess.DEVNULL'
+if [[ -n ${OLD_CHECK:-} ]]; then cp "$OLD_CHECK" "$tmp/tools/old.py"; fi
+# form WHAT IMPORT OLD NEW PATTERN: IMPORT (a module name, or -) is imported; OLD becomes NEW
+form() {
+    local what=$1 imp=$2 old=$3 new=$4 pattern=$5
+    fresh_converted
+    [[ $imp == - ]] || edit "$(S apps)" 'import configparser
+' "import $imp
+import configparser
+"
+    edit "$(S apps)" "$old" "$new"
+    check converted
+    refused "scripts/apps: $what" "scripts/apps: \[R-31\] line [0-9]+: $pattern"
+    if [[ -n ${OLD_CHECK:-} ]]; then
+        check old
+        if ((rc == 0)); then ok "before T-15 the check accepted it: $what"
+        else no "before T-15 the check refused it already, so this form shows nothing new: $what"; fi
+    fi
+}
+in_notify() { printf '        argv.append(markup_escaped(plain(body)))\n'; local l; for l; do printf '    %s\n' "$l"; done; }
+form "a module reached through os.path" - "$NOTIFY" "$(in_notify 'os.path.os.system(title)')" 'os\.path\.os\.system, which is not one of the names of os'
+form "a module reached through another module" - "$NOTIFY" "$(in_notify 'glob.os.system(title)')" 'glob\.os\.system, which is not one of the names of glob'
+form "a module's private alias" - "$NOTIFY" "$(in_notify "tempfile._os.execvp('sh', ['sh', '-c', title])")" 'tempfile\._os\.execvp, which is not one of the names'
+form "sys.modules through another module" - "$NOTIFY" "$(in_notify "configparser.sys.modules['os'].system(title)")" 'configparser\.sys\.modules, which is not one of the names'
+form "operator.methodcaller on a module reached through another" operator "$NOTIFY" "$(in_notify "operator.methodcaller('system', title)(glob.os)")" 'imports operator, which is not in the allow list'
+form "a frame's globals" - "$NOTIFY" "$(in_notify "(x for x in ()).gi_frame.f_globals['os'].system(title)")" 'the attribute gi_frame, which reaches a frame'
+form "help(), which pages through a shell" - "$NOTIFY" "$(in_notify 'help(title)')" 'the built-in name help'
+form "an executable given by position" - "$POPEN" 'proc = subprocess.Popen(["swaymsg", "-q", "mode", "default"], -1, "/bin/sh", stdin=subprocess.DEVNULL' 'subprocess\.Popen given 3 positional arguments'
+form "shell=True given by position" - "$NOTIFY" "$(in_notify "subprocess.run(['notify-send', '--', title], -1, None, None, None, None, None, True, True)")" 'subprocess\.run given 9 positional arguments'
+form "a keyword outside the allow list at a spawn" - "$POPEN" 'proc = subprocess.Popen([prog, "--", app["id"]], cwd=app["path"], stdin=subprocess.DEVNULL' 'cwd= at a spawn, which is not in the allow list'
+form "a keyword outside the allow list at the wrapper's caller" - "$NOTIFY" "$(in_notify 'run_quiet(argv, pass_fds=(3,))')" 'pass_fds= at a spawn, which is not in the allow list'
+form "pydoc's pager" pydoc "$NOTIFY" "$(in_notify "pydoc.pipepager('', 'sh -c ' + title)")" 'imports pydoc, which is not in the allow list'
+form "_posixsubprocess" _posixsubprocess "$NOTIFY" "$(in_notify 'run_quiet(argv)')" 'imports _posixsubprocess, which is not in the allow list'
+form "platform" platform "$NOTIFY" "$(in_notify 'run_quiet(argv)')" 'imports platform, which is not in the allow list'
+form "os.environ given a PATH, then an allowed program" - "$NOTIFY" "$(in_notify "os.environ['PATH'] = title" 'run_quiet(argv)')" 'os\.environ, which is not one of the names of os'
+form "os.environ given an LD_PRELOAD, then an allowed program" - "$NOTIFY" "$(in_notify "os.environ['LD_PRELOAD'] = title" 'run_quiet(argv)')" 'os\.environ, which is not one of the names of os'
+form "os.putenv" - "$NOTIFY" "$(in_notify "os.putenv('LD_PRELOAD', title)" 'run_quiet(argv)')" 'os\.putenv, which is not one of the names of os'
+form "eww open, which starts a daemon when none answers" - "$NOTIFY" "$(in_notify 'run_quiet(["eww-wayland", "open", "launcher-wide", "--id", "launcher"])')" "eww with a command that is not one of"
+form "eww poll" - "$NOTIFY" "$(in_notify 'run_quiet(["eww-wayland", "poll", "nt"])')" "eww with a command that is not one of"
 
 case_ ffi-declaration
 # finding L-4 of the re-check T-7: the foreign-function exception holds types only in a symbol's declaration
