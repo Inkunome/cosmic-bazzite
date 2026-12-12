@@ -1750,6 +1750,7 @@ class Lists(Base):
         self.assertEqual(e.calls("sh"), [])
 
 ALLOWED_PROGRAMS = {"eww", "swaymsg", "notify-send", "gtk-launch", "gtk4-launch"}
+STUCK_MARK = "ink-eww-stuck"    # the mark of an unanswered close (R-50), a literal of the script and of the guard
 CLOSE_ARGS = ["close", "dashboard", "launcher", "expose"]
 
 
@@ -1854,6 +1855,105 @@ class Close(Base):
                 if held == "held":
                     self.assertGreaterEqual(took, 1.9)
                     os.rmdir(lock)
+
+    def mark(self):
+        return os.path.join(self.e.env["XDG_RUNTIME_DIR"], STUCK_MARK)
+
+    def test_an_unanswered_close_leaves_an_empty_mark_and_starts_nothing(self):
+        """R-50: when the widget program does not answer the close within 3 s, the script leaves the fixed mark in the
+        runtime folder, empty and its own, and starts no program to that end; an answered close, or one that fails
+        at once, leaves none."""
+        e = self.e
+        e.app("zqxclose", "Zqxclose <b>x</b> \\n")
+        for close, marked in ((None, False), ("exit", False), ("hang", True)):
+            with self.subTest(close=close):
+                if os.path.lexists(self.mark()):
+                    os.unlink(self.mark())
+                e.set_state({}, launcher_open=True, close_fail=close)
+                e.run("search", "zqxclose")
+                e.clear_log()
+                self.assertEqual(e.enter("zqxclose").returncode, 0)
+                self.started_args("zqxclose")
+                self.assert_closed_directly()
+                self.assertEqual(os.path.lexists(self.mark()), marked)
+                if marked:
+                    st = os.lstat(self.mark())
+                    self.assertTrue(stat.S_ISREG(st.st_mode))
+                    self.assertEqual(st.st_size, 0)
+                    self.assertEqual(st.st_uid, os.getuid())
+                    self.assertEqual(stat.S_IMODE(st.st_mode) & 0o077, 0)
+                # nothing else appears in the runtime folder but what the script already kept there
+                self.assertEqual(sorted(set(os.listdir(e.env["XDG_RUNTIME_DIR"])) - {"ink-apps-run", STUCK_MARK}), [])
+        e.nothing_started(self)
+
+    def test_a_mark_already_there_is_left_as_it_is(self):
+        """R-50: the mark is created exclusively and never through a link: a mark already there (one recovery is
+        pending), a link or a folder of that name is left as it is, and nothing is written through the link."""
+        e = self.e
+        e.app("zqxclose", "Zqxclose")
+        target = os.path.join(e.root, "target")
+        for kind in ("file", "link", "dangling link", "folder"):
+            with self.subTest(kind=kind):
+                for p in (self.mark(), target):
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        os.rmdir(p)
+                    elif os.path.lexists(p):
+                        os.unlink(p)
+                if kind == "file":
+                    with open(self.mark(), "w") as f:
+                        f.write("kept")
+                elif kind == "link":
+                    with open(target, "w") as f:
+                        f.write("kept")
+                    os.symlink(target, self.mark())
+                elif kind == "dangling link":
+                    os.symlink(target, self.mark())
+                else:
+                    os.mkdir(self.mark())
+                e.set_state({}, launcher_open=True, close_fail="hang")
+                e.run("search", "zqxclose")
+                e.clear_log()
+                self.assertEqual(e.enter("zqxclose").returncode, 0)
+                self.started_args("zqxclose")
+                if kind == "file":
+                    self.assertEqual(e.read(self.mark()), b"kept")
+                elif kind == "link":
+                    self.assertTrue(os.path.islink(self.mark()))
+                    self.assertEqual(e.read(target), b"kept")
+                elif kind == "dangling link":
+                    self.assertTrue(os.path.islink(self.mark()))
+                    self.assertFalse(os.path.exists(target))
+                else:
+                    self.assertTrue(os.path.isdir(self.mark()))
+                    self.assertEqual(os.listdir(self.mark()), [])
+
+    def test_no_mark_without_a_usable_runtime_folder(self):
+        """R-50: the mark goes into the session's runtime folder only, never elsewhere: with no runtime folder, one that
+        is a link, or one that others may write to, an unanswered close leaves no mark anywhere."""
+        e = self.e
+        e.app("zqxclose", "Zqxclose")
+        q = e.search_q("zqxclose")
+        real = e.env["XDG_RUNTIME_DIR"]
+        link = os.path.join(e.root, "run-link")
+        os.symlink(real, link)
+        shared = os.path.join(e.root, "run-shared")
+        os.mkdir(shared)
+        os.chmod(shared, 0o777)
+        for runtime in (None, "", "relative/run", link, shared):
+            with self.subTest(runtime=runtime):
+                if runtime is None:
+                    e.env.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    e.env["XDG_RUNTIME_DIR"] = runtime
+                e.set_state({}, launcher_open=True, close_fail="hang")
+                e.clear_log()
+                e.run("launch", q)
+                self.started_args("zqxclose")
+                found = [os.path.join(d, f) for d, _, fs in os.walk(e.root) for f in fs + _ if f == STUCK_MARK]
+                self.assertEqual(found, [])
+                self.assertFalse(os.path.lexists(os.path.join("/tmp", STUCK_MARK)) and
+                                 os.lstat(os.path.join("/tmp", STUCK_MARK)).st_mtime > time.time() - 60)
+        e.env["XDG_RUNTIME_DIR"] = real
 
     def test_the_widget_program_is_started_without_its_shell_wrapper(self):
         """The image's /usr/bin/eww is a shell script in front of eww-wayland: the launcher's script starts eww-wayland
