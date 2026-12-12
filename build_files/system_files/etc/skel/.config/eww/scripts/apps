@@ -501,20 +501,48 @@ def eww(**kv):
 
 
 OPEN, CLOSED, UNKNOWN = "open", "closed", "unknown"
+BAR_WINDOW = "bar"                                      # the bar's window, as eww.yuck defines it and screens opens it
+LAUNCHER_ID, LAUNCHER_WINDOWS = "launcher", ("launcher-wide", "launcher-long")
 
 
-def launcher_state():
-    """OPEN when eww lists the launcher's window, CLOSED when it answers and does not list it, UNKNOWN when the list
-    cannot be read (eww failed, did not answer within its time, or answered something that is not UTF-8): a read that
-    fails is never taken for a closed launcher (feature 0009 R-6)."""
-    r = run_quiet(["eww-wayland", "active-windows"], capture_output=True)
+def open_windows(timeout=5):
+    """The windows eww has open, as [(id, window name)], from `eww active-windows` (one `<id>: <window name>` per line);
+    None when there is no answer: the client could not be started, failed, did not end within `timeout`, gave nothing,
+    or gave something that is not UTF-8.
+
+    Nothing is an answer only from eww's main loop: eww 0.6's daemon gives its main loop 100 ms to answer a request and
+    then writes nothing, and its client exits with status 0 and no output (seen on the image's build with the main loop
+    blocked: `active-windows`, `list-windows`, `get`, `state` and `close` all give status 0 and nothing after about
+    125 ms, while `ping` is answered "pong" without the main loop). The session always has a window open (the bar, or
+    on a portrait screen the dock), so an empty list is never a real answer."""
+    r = run_quiet(["eww-wayland", "active-windows"], timeout=timeout, capture_output=True)
     if r is None or r.returncode != 0:
-        return UNKNOWN
+        return None
     try:
         out = r.stdout.decode("utf-8")
     except UnicodeDecodeError:
+        return None
+    wins = []
+    for line in out.splitlines():
+        if line.strip():
+            ident, _, name = line.partition(":")
+            wins.append((ident.strip(), name.strip()))
+    return wins or None
+
+
+def lists_launcher(wins):
+    return any(ident == LAUNCHER_ID or name in LAUNCHER_WINDOWS for ident, name in wins)
+
+
+def launcher_state():
+    """OPEN when eww lists the launcher's window, CLOSED when its main loop answers and does not list it, UNKNOWN when
+    the list cannot be read (eww failed, did not answer within its time, gave an empty answer, which is what its client
+    gives when the main loop does not answer, or answered something that is not UTF-8): a read that fails is never
+    taken for a closed launcher (feature 0009 R-6)."""
+    wins = open_windows()
+    if wins is None:
         return UNKNOWN
-    return OPEN if any(line.split(":", 1)[0].strip() == "launcher" for line in out.splitlines()) else CLOSED
+    return OPEN if lists_launcher(wins) else CLOSED
 
 
 def launcher_open():
@@ -672,28 +700,35 @@ def leave_stuck_mark():
         os.close(dfd)
 
 
-CLOSE_WAIT = 3     # seconds eww has to answer the launcher's close (feature 0009 R-50)
+CLOSE_WAIT = 3     # seconds eww has to carry out the launcher's close (feature 0009 R-50)
+CLOSE_RETRY = 0.1  # seconds between two questions about the open windows
 
 
-def close_answered():
-    """Ask eww to close the three windows; False when eww did not answer within CLOSE_WAIT seconds (R-50). eww 0.6's
-    client does not wait for a daemon that does not answer: it gives up on its own (after about 1.5 s for a daemon
-    that is stopped, 1 s for none) with the same exit status as a close the daemon refused (a window that is not open
-    gives status 1 too). So a close that fails is followed by a ping in the time left: the daemon answered when the ping
-    does; a close that times out, or a failed close whose ping fails or times out, was not answered."""
-    t0 = time.monotonic()
+def close_carried_out():
+    """Ask eww to close the three windows; True only when, within CLOSE_WAIT seconds of asking, eww's main loop answers
+    a question about its open windows (open_windows) with a list that names the bar and does not name the launcher
+    (R-50 as replaced on 2026-12-12). The close's own exit status proves nothing: eww 0.6's client reports status 0
+    with no answer when the main loop does not answer within 100 ms, and status 1 both for a close the daemon refused
+    and for a daemon that does not answer at all. eww handles one request after the other, so a list given after the
+    close was sent shows what the close did; a list that is not given, empty, without the bar, or with the launcher, is
+    asked again until the time is up (a main loop that is only slow answers in time). A close that does not end within
+    CLOSE_WAIT, and a client that could not be started, are not carried out."""
+    deadline = time.monotonic() + CLOSE_WAIT
     try:
-        r = subprocess.run(["eww-wayland", "close", "dashboard", "launcher", "expose"], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=CLOSE_WAIT, check=False)
-    except subprocess.TimeoutExpired:
-        return False
+        subprocess.run(["eww-wayland", "close", "dashboard", "launcher", "expose"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=CLOSE_WAIT, check=False)
     except (OSError, ValueError, subprocess.SubprocessError):
-        return True     # eww could not be started: no daemon of this script's to recover
-    if r.returncode == 0:
-        return True
-    left = max(0.2, CLOSE_WAIT - (time.monotonic() - t0))
-    p = run_quiet(["eww-wayland", "ping"], timeout=left, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return p is not None and p.returncode == 0
+        return False     # it did not end in time (TimeoutExpired), or eww could not be started
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        wins = open_windows(timeout=left)
+        if wins is not None and any(name == BAR_WINDOW for _, name in wins) and not lists_launcher(wins):
+            return True
+        if deadline - time.monotonic() <= CLOSE_RETRY:
+            return False
+        time.sleep(CLOSE_RETRY)
 
 
 def close_dash():
@@ -702,9 +737,9 @@ def close_dash():
     commands (removing one left over for more than 10 s, and closing without it when it stays held), leave the window
     manager's launcher mode, then close the three windows within 3 s. The mode and the window names are literals of
     this script. A step that fails is passed over and `dash close`'s last resort (the `panic` script, a shell script) is
-    not started from here: when eww does not answer the close within 3 s (close_answered), the mark of
-    leave_stuck_mark is left and the session's guard runs it (R-50). The next Enter starts nothing from a launcher left open, since the list it shows
-    was used, nor from one whose state cannot be read."""
+    not started from here: when eww does not carry out the close within 3 s (close_carried_out), the mark of
+    leave_stuck_mark is left and the session's guard runs it (R-50). The next Enter starts nothing from a launcher left
+    open, since the list it shows was used, nor from one whose state cannot be read."""
     lock = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", DASH_LOCK)
     got = False
     for _ in range(20):
@@ -723,7 +758,7 @@ def close_dash():
         time.sleep(0.1)
     try:
         run_quiet(["swaymsg", "-q", "mode", "default"])
-        if not close_answered():
+        if not close_carried_out():
             leave_stuck_mark()
     finally:
         if got:

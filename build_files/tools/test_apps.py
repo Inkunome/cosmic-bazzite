@@ -100,6 +100,10 @@ try:
         st = json.load(f)
 except OSError:
     st = {"vars": {}, "active": ""}
+if st.get("blocked") and args[:1] != ["ping"]:
+    # eww 0.6 with its main loop blocked: the daemon's IPC task gives the main loop 100 ms, then writes nothing, and
+    # the client exits with status 0 and no output; only ping is answered without the main loop
+    sys.exit(0)
 if args[:1] == ["update"]:
     # a test can hold one update (the argument named in STATE.hold) until it creates STATE.go: a search that is slow
     hold = STATE + ".hold"
@@ -148,24 +152,25 @@ elif args[:1] == ["close"]:
         import time
         time.sleep(30)
     if "launcher" in args[1:]:
-        st["active"] = ""
+        st["active"] = "".join(l + "\n" for l in st["active"].splitlines() if not l.startswith("launcher:"))
         with open(STATE + ".tmp", "w") as f:
             json.dump(st, f)
         os.replace(STATE + ".tmp", STATE)
 elif args[:1] == ["ping"]:
-    # eww 0.6's client gives up on a daemon that does not answer with status 1 (ping_fail="exit"), or a ping that does
-    # not end ("hang")
-    if st.get("ping_fail") == "exit":
-        sys.exit(1)
-    if st.get("ping_fail") == "hang":
-        import time
-        time.sleep(30)
+    sys.stdout.write("pong\n")
 elif args[:1] == ["active-windows"]:
     if st.get("active_fail") == "exit":
         sys.exit(1)
     if st.get("active_fail") == "hang":
         import time
         time.sleep(30)
+    # a main loop that is slow: the first N questions get eww 0.6's empty answer (status 0, nothing)
+    if st.get("active_empty", 0) > 0:
+        st["active_empty"] -= 1
+        with open(STATE + ".tmp", "w") as f:
+            json.dump(st, f)
+        os.replace(STATE + ".tmp", STATE)
+        sys.exit(0)
     sys.stdout.write(st["active"])
 '''
 
@@ -209,6 +214,11 @@ DBUS_CONF = '''<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configu
   <limit name="service_start_timeout">2000</limit>
 </busconfig>
 '''
+
+
+def active_windows(bar, launcher_open):
+    """What `eww active-windows` prints: `<id>: <window name>` per line."""
+    return bar + ("launcher: launcher-wide\n" if launcher_open else "")
 
 
 def load_module():
@@ -279,21 +289,23 @@ class Env:
             with open(os.path.join(self.exits, name), "w") as f:
                 f.write(str(exit_code))
 
-    def set_state(self, variables, launcher_open, **flags):
+    def set_state(self, variables, launcher_open, bar="bar-0: bar\n", **flags):
         """The stand-in eww's variables (a new generation `qgen` unless one is given, as every push of the launcher
-        carries one), whether the launcher is listed, and its failures: active_fail="exit"|"hang", get_fail=[vars]."""
+        carries one), whether the launcher is listed (after `bar`, the windows always open: the bar), and its failures:
+        active_fail="exit"|"hang", get_fail=[vars], close_fail="exit"|"hang", blocked=True (the main loop does not
+        answer), active_empty=N (the first N questions about the open windows get the empty answer)."""
         variables = dict(variables)
         variables.setdefault("qgen", "test-" + os.urandom(4).hex())
+        self.bar = bar
         with open(self.state, "w") as f:
-            json.dump(dict({"vars": variables, "active": "launcher: launcher-wide\n" if launcher_open else ""},
-                           **flags), f)
+            json.dump(dict({"vars": variables, "active": active_windows(bar, launcher_open)}, **flags), f)
 
     def set_flags(self, launcher_open=None, **flags):
         """Change whether the launcher is listed and the stand-in's failures, keeping its variables."""
         with open(self.state) as f:
             st = json.load(f)
         if launcher_open is not None:
-            st["active"] = "launcher: launcher-wide\n" if launcher_open else ""
+            st["active"] = active_windows(self.bar, launcher_open)
         st.update(flags)
         with open(self.state, "w") as f:
             json.dump(st, f)
@@ -303,7 +315,7 @@ class Env:
         when `launcher_open` is given, lists the launcher or not (it was opened or closed between two reads)."""
         hook = {"var": var, "set": values}
         if launcher_open is not None:
-            hook["active"] = "launcher: launcher-wide\n" if launcher_open else ""
+            hook["active"] = active_windows(self.bar, launcher_open)
         with open(self.state + ".onget", "w") as f:
             json.dump(hook, f)
 
@@ -761,7 +773,7 @@ class Search(Base):
         e.run("search", "zqxbest")
         for flags in ({"launcher_open": False}, {"active_fail": "exit"}, {"get_fail": ["qgen"]},
                       {"get_fail": ["query"]}, {"get_fail": ["results"]}, {"get_fail": ["sel"]},
-                      {"active_fail": "hang"}):
+                      {"active_fail": "hang"}, {"blocked": True}):
             with self.subTest(flags=flags):
                 e.run("search", "zqxbest")
                 e.set_flags(**flags)
@@ -769,7 +781,7 @@ class Search(Base):
                 self.assertEqual(e.enter("zqxbest").returncode, 0)
                 self.assertEqual(e.calls("gtk-launch"), [])
                 self.assertEqual(e.calls("notify-send"), [])
-                e.set_flags(launcher_open=True, active_fail=None, get_fail=[])
+                e.set_flags(launcher_open=True, active_fail=None, get_fail=[], blocked=False)
         # with no runtime folder the starts cannot be ordered: nothing starts either
         e.run("search", "zqxbest")
         del e.env["XDG_RUNTIME_DIR"]
@@ -1867,39 +1879,90 @@ class Close(Base):
     def mark(self):
         return os.path.join(self.e.env["XDG_RUNTIME_DIR"], STUCK_MARK)
 
+    def assert_mark(self, marked):
+        e = self.e
+        self.assertEqual(os.path.lexists(self.mark()), marked)
+        if marked:
+            st = os.lstat(self.mark())
+            self.assertTrue(stat.S_ISREG(st.st_mode))
+            self.assertEqual(st.st_size, 0)
+            self.assertEqual(st.st_uid, os.getuid())
+            self.assertEqual(stat.S_IMODE(st.st_mode) & 0o077, 0)
+        # nothing else appears in the runtime folder but what the script already kept there
+        self.assertEqual(sorted(set(os.listdir(e.env["XDG_RUNTIME_DIR"])) - {"ink-apps-run", STUCK_MARK}), [])
+
     def test_an_unanswered_close_leaves_an_empty_mark_and_starts_nothing(self):
-        """R-50: when the widget program does not answer the close within 3 s, the script leaves the fixed mark in the
-        runtime folder, empty and its own, and starts no program to that end. Not answered: the close does not end
-        within 3 s, or it fails (eww 0.6's client gives up by itself on a daemon that does not answer) and a ping in
-        the time left fails or does not end. An answered close, or one the daemon refused (the ping answers), leaves
-        none; the mark is left within about 3 s of the close."""
+        """R-50 as replaced on 2026-12-12: the close counts as carried out only when, within its 3 s, eww's main loop
+        answers a question about its open windows with a list that names the bar and not the launcher; otherwise the
+        script leaves the fixed mark in the runtime folder, empty and its own, and starts no program to that end. Not
+        carried out: a close that does not end, a close refused with the launcher still listed, a main loop that does
+        not answer (eww 0.6's client then reports success with nothing: the reviewer's H-1 of the re-check T-12), a list
+        without the bar. A main loop that is only slow answers in time and leaves none. The mark is left within about
+        3 s of the close, and the request that asks whether eww runs (ping, answered without the main loop) is never
+        asked."""
         e = self.e
         e.app("zqxclose", "Zqxclose <b>x</b> \\n")
-        for close, ping, marked in ((None, None, False), ("exit", None, False), ("hang", None, True),
-                                    ("exit", "exit", True), ("exit", "hang", True)):
-            with self.subTest(close=close, ping=ping):
+        for case, flags, marked in (
+                ("carried out", {}, False),
+                ("refused, the launcher still listed", {"close_fail": "exit"}, True),
+                ("does not end", {"close_fail": "hang"}, True),
+                ("the main loop does not answer: success with nothing", {"blocked": True}, True),
+                ("a list without the bar (the strip only)", {"bar": "strip-0: strip\n"}, True),
+                ("the windows of a portrait screen, no bar (a question of the report)", {"bar": "dock-0: dock\nclock-0: clock-big\n"}, True),
+                ("a slow main loop, answering within 3 s", {"active_empty": 6}, False)):
+            with self.subTest(case=case):
                 if os.path.lexists(self.mark()):
                     os.unlink(self.mark())
-                e.set_state({}, launcher_open=True, close_fail=close, ping_fail=ping)
+                flags = dict(flags)
+                late = {k: flags.pop(k) for k in ("blocked", "active_empty") if k in flags}
+                e.set_state({}, launcher_open=True, **flags)
                 e.run("search", "zqxclose")
+                e.set_flags(**late)
                 e.clear_log()
                 t0 = time.monotonic()
-                self.assertEqual(e.enter("zqxclose").returncode, 0)
+                if late:
+                    # a main loop that does not answer, or answers late, gives Enter nothing of the launcher to read
+                    # (it then starts nothing, R-6): the start is a click (`launch`), which reads nothing of it
+                    self.assertEqual(e.run("launch", "zqxclose").returncode, 0)
+                else:
+                    self.assertEqual(e.enter("zqxclose").returncode, 0)
                 self.assertLess(time.monotonic() - t0, 8)
-                # a ping only after a close that failed, never after one that answered or timed out
-                self.assertEqual(["ping"] in e.args("eww"), close == "exit")
+                self.assertNotIn(["ping"], e.args("eww"))
+                self.assertIn(["active-windows"], e.args("eww"))
                 self.started_args("zqxclose")
                 self.assert_closed_directly()
-                self.assertEqual(os.path.lexists(self.mark()), marked)
-                if marked:
-                    st = os.lstat(self.mark())
-                    self.assertTrue(stat.S_ISREG(st.st_mode))
-                    self.assertEqual(st.st_size, 0)
-                    self.assertEqual(st.st_uid, os.getuid())
-                    self.assertEqual(stat.S_IMODE(st.st_mode) & 0o077, 0)
-                # nothing else appears in the runtime folder but what the script already kept there
-                self.assertEqual(sorted(set(os.listdir(e.env["XDG_RUNTIME_DIR"])) - {"ink-apps-run", STUCK_MARK}), [])
+                self.assert_mark(marked)
         e.nothing_started(self)
+
+    def test_a_client_that_cannot_be_started_is_not_a_carried_out_close(self):
+        """R-50 (finding L-4 of the re-check T-12): when the widget program's client cannot be started at all, the
+        close is not carried out and the mark is left."""
+        e = self.e
+        e.app("zqxclose", "Zqxclose")
+        e.set_state({}, launcher_open=True)
+        q = e.search_q("zqxclose")
+        # exists, cannot be run (PermissionError), and is the only one on the search path (the development
+        # environment has an eww of its own in /usr/bin)
+        os.chmod(os.path.join(e.bin, "eww-wayland"), 0o644)
+        e.env["PATH"] = e.bin
+        e.clear_log()
+        t0 = time.monotonic()
+        self.assertEqual(e.run("launch", q).returncode, 0)
+        self.assertLess(time.monotonic() - t0, 8)
+        self.started_args("zqxclose")
+        self.assertEqual(e.calls("eww"), [])
+        self.assert_mark(True)
+
+    def test_an_empty_answer_is_not_a_closed_launcher(self):
+        """R-6 and R-50: an empty list of open windows is what eww 0.6's client gives when the main loop does not
+        answer; the launcher's state read from it is unknown, never closed."""
+        mod = load_module()
+        for out, code, want in ((b"", 0, mod.UNKNOWN), (b"\n \n", 0, mod.UNKNOWN), (b"bar-0: bar\n", 0, mod.CLOSED),
+                                (b"bar-0: bar\nlauncher: launcher-wide\n", 0, mod.OPEN),
+                                (b"bar-0: bar\nlauncher: launcher-wide\n", 1, mod.UNKNOWN), (b"\xff\n", 0, mod.UNKNOWN)):
+            with self.subTest(out=out, code=code):
+                mod.run_quiet = lambda argv, timeout=5, _o=out, _c=code, **kw: subprocess.CompletedProcess(argv, _c, _o, b"")
+                self.assertEqual(mod.launcher_state(), want)
 
     def test_a_mark_already_there_is_left_as_it_is(self):
         """R-50: the mark is created exclusively and never through a link: a mark already there (one recovery is
