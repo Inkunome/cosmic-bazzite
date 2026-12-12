@@ -28,9 +28,13 @@
 #   panic-keeps-its-watcher  (feature 0009 R-52) a recovery started by the session's watcher stops neither the watcher nor
 #                     itself, whether the watcher's parent is the first process (started with `setsid -f`, as the
 #                     re-check T-12 played it) or another process, still stops an orphaned script of eww, removes the
-#                     lock of the session's commands and shows the bar again (`screens apply`); run in a process
-#                     namespace of its own, so that the recovery lists and signals only the processes of the case
-#                     (PANIC=<file> runs the case with another copy of the recovery, to see it fail on the old one)
+#                     lock of the session's commands and shows the bar again (`screens apply`); since plan 0009 T-19
+#                     (finding L-b of the re-check T-16) also with the watcher an orphan and the recovery started by
+#                     another process (the watcher kept by its name), and with the recovery at the end of a chain that
+#                     an orphaned shell of eww began (`sh -c` -> `dash toggle` -> `dash close` -> `exec panic`: every
+#                     ancestor kept, the toggle and the shell go on after it); run in a process namespace of its own,
+#                     so that the recovery lists and signals only the processes of the case (PANIC=<file> runs the
+#                     case with another copy of the recovery, to see it fail on the old one)
 #   dash-lock-removal (finding L-3 of the re-check T-12) `dash close` removes a lock of the session's commands left over
 #                     for more than 10 s only while holding the flock of ink-dash.lock.reap in the runtime folder, as
 #                     the launcher's script does: while the test holds it the left-over lock stays; once free, it is
@@ -483,6 +487,16 @@ if unshare --user --map-current-user --pid --fork --mount-proc true 2>/dev/null;
     cp "$GUARD" "$pk/eww/scripts/ewwguard"
     printf '%s\n' '#!/bin/bash' "echo apply >>'$pk/screens.log'" >"$pk/eww/scripts/screens"
     printf '%s\n' '#!/bin/bash' 'exec sleep 60' >"$pk/eww/scripts/media"
+    # a stand-in of the session's dash: `dash toggle` runs `dash close`, which hands over to the recovery as the real one
+    # does when eww does not answer (`exec panic`), then the toggle goes on
+    cat >"$pk/eww/scripts/dash" <<'DASH'
+#!/bin/bash
+here=$(dirname "$(readlink -f "$0")")
+case $1 in
+    toggle) "$here/dash" close; echo 'toggle went on' >>"$AFTER" ;;
+    close) exec "$here/panic" ;;
+esac
+DASH
     printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>'$pk/eww.log'" >"$pk/bin/eww"
     printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>'$pk/swaymsg.log'" >"$pk/bin/swaymsg"
     printf '%s\n' '#!/bin/sh' ':' >"$pk/bin/ss"
@@ -490,22 +504,35 @@ if unshare --user --map-current-user --pid --fork --mount-proc true 2>/dev/null;
     # the case, run as the first process of the namespace; prints one result line per assertion
     cat >"$pk/inner.sh" <<'INNER'
 pk=$1 how=$2
-export PATH="$pk/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$pk/run-$how"
+export PATH="$pk/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$pk/run-$how" AFTER="$pk/after-$how"
 mkdir -p "$XDG_RUNTIME_DIR/ink-dash.lock.d"
-rm -f "$pk/screens.log"
+rm -f "$pk/screens.log" "$AFTER"
 S="$pk/eww/scripts"
 setsid -f "$S/media" </dev/null >/dev/null 2>&1          # an orphaned script of eww: its parent is the first process
-if [[ $how == orphan ]]; then
-    setsid -f "$S/ewwguard" </dev/null >/dev/null 2>"$pk/guard-$how.err"
-else
+if [[ $how == child ]]; then
     # its parent stands for the window manager: a shell whose command line does not name a script of eww
     G="$S/ewwguard" bash -c '"$G" & wait' </dev/null >/dev/null 2>"$pk/guard-$how.err" &
+else
+    setsid -f "$S/ewwguard" </dev/null >/dev/null 2>"$pk/guard-$how.err"
 fi
 for _ in $(seq 1 50); do g=$(pgrep -x ewwguard) && m=$(pgrep -f "$S/media") && break; sleep 0.1; done
 gp=$(ps -o ppid= -p "$g" | tr -d ' ')
 echo "parent $gp"
-: >"$XDG_RUNTIME_DIR/ink-eww-stuck"
+case $how in
+    # the recovery started by another process than the watcher (the recovery key), the watcher an orphan
+    other) "$S/panic" </dev/null >/dev/null 2>&1 ;;
+    # the recovery started at the end of a chain that an orphaned shell of eww began (a button's `sh -c` left when eww
+    # was stopped): that shell, its `dash toggle`, then `dash close`, which becomes the recovery
+    shell) setsid -f bash -c "\"$S/dash\" toggle; echo 'shell went on' >>'$AFTER'" </dev/null >/dev/null 2>&1 ;;
+    # the recovery started by the watcher, on the launcher's mark
+    *) : >"$XDG_RUNTIME_DIR/ink-eww-stuck" ;;
+esac
 for _ in $(seq 1 100); do [[ -s $pk/screens.log ]] && ! pgrep -x panic >/dev/null && break; sleep 0.1; done
+if [[ $how == shell ]]; then
+    for _ in $(seq 1 30); do [[ $(grep -c 'went on' "$AFTER" 2>/dev/null) == 2 ]] && break; sleep 0.1; done
+    grep -qx 'toggle went on' "$AFTER" 2>/dev/null && echo "toggle went on" || echo "toggle stopped"
+    grep -qx 'shell went on' "$AFTER" 2>/dev/null && echo "shell went on" || echo "shell stopped"
+fi
 sleep 0.5
 alive() { [[ -n $(ps -o stat= -p "$1" 2>/dev/null | grep -v Z) ]]; }
 alive "$g" && echo "watcher alive" || echo "watcher gone"
@@ -515,17 +542,24 @@ alive "$m" && echo "orphan alive" || echo "orphan stopped"
 pgrep -x panic >/dev/null && echo "recovery running" || echo "recovery ended"
 [[ -e $XDG_RUNTIME_DIR/ink-eww-stuck ]] && echo "mark kept" || echo "mark removed"
 INNER
-    for how in orphan child; do
+    for how in orphan child other shell; do
         out=$(timeout 30 unshare --user --map-current-user --pid --fork --mount-proc bash "$pk/inner.sh" "$pk" "$how" 2>&1 || true)
         parent=$(sed -n 's/^parent //p' <<<"$out")
-        if [[ $how == orphan ]]; then
-            what="a watcher whose parent is the first process"
-            [[ $parent == 1 ]] || no "$what: its parent is [$parent], not 1 (the case does not set up what it tests)"
-        else
-            what="a watcher whose parent is another process"
+        wants=("watcher alive" "bar asked" "lock removed" "orphan stopped" "recovery ended" "mark removed")
+        case $how in
+            orphan) what="a watcher whose parent is the first process" ;;
+            child) what="a watcher whose parent is another process" ;;
+            # finding L-b of the re-check T-16: the watcher kept by its name, and every ancestor of the recovery kept
+            other) what="a recovery started by another process, the watcher an orphan" ;;
+            shell) what="a recovery at the end of a chain an orphaned shell of eww began, the watcher an orphan"
+                   wants+=("toggle went on" "shell went on") ;;
+        esac
+        if [[ $how == child ]]; then
             [[ $parent =~ ^[0-9]+$ && $parent != 1 ]] || no "$what: its parent is [$parent]"
+        else
+            [[ $parent == 1 ]] || no "$what: the watcher's parent is [$parent], not 1 (the case does not set up what it tests)"
         fi
-        for want in "watcher alive" "bar asked" "lock removed" "orphan stopped" "recovery ended" "mark removed"; do
+        for want in "${wants[@]}"; do
             if grep -qx "$want" <<<"$out"; then ok "$what: $want"
             else no "$what: not [$want] ($(grep -v '^parent' <<<"$out" | tr '\n' ';'))"; fi
         done
