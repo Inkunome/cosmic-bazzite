@@ -93,6 +93,50 @@ if out=$(PATH="$bin:/usr/bin:/bin" bash "$SCRATCH" list); then
 else
     no "ink-scratch list failed"
 fi
+# the first character by Unicode's rules, whatever the locale of the session: an accented letter, a letter whose upper
+# case is two characters, Greek, Cyrillic, characters with no upper case (CJK, an emoji), a digit, markup characters, a
+# backslash, an empty identifier, a first byte that is not UTF-8 (written with printf, as raw bytes) and a valid first
+# character after an invalid byte; the title begins with another letter
+bin="$tmp/unicode-bin"
+mkdir -p "$bin"
+cat >"$bin/swaymsg" <<'EOF'
+#!/bin/sh
+[ "$1 $2" = "-t get_tree" ] || exit 1
+printf '%s' '{"nodes":[{"name":"__i3","nodes":[{"name":"__i3_scratch","floating_nodes":['
+printf '%s' '{"id":31,"name":"t","app_id":"éclair"},{"id":32,"name":"t","app_id":"ßharp"},'
+printf '%s' '{"id":33,"name":"t","app_id":"λmbda"},{"id":34,"name":"t","app_id":"дom"},'
+printf '%s' '{"id":35,"name":"t","app_id":"日本"},{"id":36,"name":"t","app_id":"😀face"},'
+printf '%s' '{"id":37,"name":"t","app_id":"7zip"},{"id":38,"name":"t","app_id":"<b>"},'
+printf '%s' '{"id":39,"name":"t","app_id":"&lt;"},{"id":40,"name":"t","app_id":"\\x"},'
+printf '%s' '{"id":41,"name":"t","app_id":""},{"id":42,"name":"t","app_id":"'
+printf '\377\376abc'
+printf '%s' '"},{"id":43,"name":"t","app_id":"'
+printf 'abc\377'
+printf '%s' '"},{"id":44,"name":"t","app_id":"ıx"}]}]}]}'
+EOF
+chmod 0755 "$bin/swaymsg"
+want_i='["É","SS","Λ","Д","日","😀","7","<","&","\\\\","?","?","A","I"]'
+want_s='["É","S","Λ","Д","日","😀","7","<","&","\\","?","?","A","I"]'
+want_i=$(jq -c . <<<"$want_i")
+want_s=$(jq -c . <<<"$want_s")
+for loc in C fr_FR.UTF-8 en_US.UTF-8; do
+    if out=$(LC_ALL=$loc PATH="$bin:/usr/bin:/bin" bash "$SCRATCH" list); then
+        got=$(jq -c '[.[].initial]' <<<"$out")
+        if [[ $got == "$want_i" ]]; then
+            ok "LC_ALL=$loc: the initials are the Unicode upper case of the first character, drawn as text ($got)"
+        else
+            no "LC_ALL=$loc: the initials are $got, not $want_i"
+        fi
+        got=$(jq -c '[.[].strip[0:1]]' <<<"$out")
+        if [[ $got == "$want_s" ]]; then
+            ok "LC_ALL=$loc: the strip begins with the same initial (the first letter of ß, S)"
+        else
+            no "LC_ALL=$loc: the strips begin with $got, not $want_s"
+        fi
+    else
+        no "LC_ALL=$loc: ink-scratch list failed"
+    fi
+done
 # the dock and the strip draw the initial through :text (which reads backslash sequences, never markup), not :markup
 yuck="$root/build_files/system_files/etc/skel/.config/eww/eww.yuck"
 if grep -q '(label :text {w.initial})' "$yuck" && ! grep -n 'initial' "$yuck" | grep -q ':markup'; then
