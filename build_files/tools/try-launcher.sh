@@ -36,6 +36,14 @@
 #            close is asked about 2 s after Return (this item holds the lock of the session's open and close commands
 #            so that the daemon is stopped before the close is asked) and is given 3 s; R-50 allows 10 s after that,
 #            so the item passes when all this holds within 15 s of Return, and prints the time it took
+#   item 11  (R-50 as replaced on 2026-12-12) the widget program's main loop is blocked while the daemon runs (finding
+#            H-1 of the re-check T-12): with the bar open and the session's guard running, an entry whose program
+#            hands eww, through `eww update`, a result whose icon is a named pipe is started with Return; eww's main
+#            loop then waits on the pipe (the launcher's script no longer lists such an icon, R-51, so the program
+#            pushes it itself, as any program of the user can), its client reports success with nothing and ping is
+#            still answered (both checked); the launcher's close is not carried out, and the window manager's mode is
+#            the default one, the blocked daemon is gone and the bar is shown again by one new daemon (never two),
+#            without a key, within 15 s of Return (the lock held 2 s, as in item 10, then 3 s, then 10 s)
 #
 # Where it may run: only in a session in which no eww daemon runs (it refuses to start otherwise, so that it never adds
 # a daemon beside a desktop's own) and whose HOME is not the account's home (the passwd entry's), because it starts the
@@ -56,7 +64,8 @@
 # list files it replaced (put back as they were); its recorder, marker files and notes live in a throwaway directory.
 # Needs eww (a build that passes values as "$1"), swaymsg, wtype, wl-copy, ss, python3, the desktop-entry launcher
 # (gtk-launch) and the terminal chooser (xdg-terminal-exec); notifications are read with makoctl when it is there.
-# Item 10 starts the session's guard itself (the one the preparation above stops) and stops it by its process group.
+# Items 10 and 11 start the session's guard themselves (the one the preparation above stops) and stop it by its process
+# group.
 # Exit status 0 when every item passed, 1 otherwise, 2 when it cannot run.
 set -euo pipefail
 
@@ -147,6 +156,17 @@ until_ "$W" pinged || cannot "the eww daemon did not answer"
 # ewwguard run panic, which closes the launcher and resets the window manager's mode)
 daemons() { ss -xlpH 2>/dev/null | grep 'eww-server_' | grep -o 'pid=[0-9]*' | sort -u | tr '\n' ' '; }
 DAEMON=$(daemons)
+# active_out: the first active output's name; bar_shown: a layer surface of the bar on an active output
+active_out() { swaymsg -t get_outputs -r 2>/dev/null | python3 -I -c 'import json, sys
+print(next((o["name"] for o in json.load(sys.stdin) if o.get("active")), ""))'; }
+bar_shown() { swaymsg -t get_outputs -r 2>/dev/null | python3 -I -c 'import json, sys
+sys.exit(0 if any(s.get("namespace") == "ink-bar" for o in json.load(sys.stdin) if o.get("active")
+                  for s in o.get("layer_shell_surfaces") or []) else 1)'; }
+# the bar, as the session's screens script opens it on a landscape output: the launcher's script counts a close as carried
+# out only when eww lists the bar without the launcher (R-50 as replaced on 2026-12-12), so without it every close of
+# items 1 to 9 would be judged not carried out and leave the mark that items 10 and 11 need absent
+eww open bar --id bar-0 --arg mon=0 --arg "out=$(active_out)" >/dev/null 2>&1 || cannot "eww could not open the bar"
+until_ "$W" bar_shown || cannot "the bar was not shown"
 
 # typing in a compositor: the first key of a wtype run can be lost, and so can a last key that prints nothing, hence
 # the leading Shift and the trailing End (End only moves the cursor)
@@ -525,12 +545,6 @@ LOCKD=$RUN/ink-dash.lock.d
 # the one daemon, by its process number
 old=$(daemons); old=${old//pid=/}; old=${old// /}
 [[ $old =~ ^[0-9]+$ ]] || why+=("not exactly one eww daemon before the item: [$(daemons)]")
-# active_out: the first active output's name; bar_shown: a layer surface of the bar on an active output
-active_out() { swaymsg -t get_outputs -r 2>/dev/null | python3 -I -c 'import json, sys
-print(next((o["name"] for o in json.load(sys.stdin) if o.get("active")), ""))'; }
-bar_shown() { swaymsg -t get_outputs -r 2>/dev/null | python3 -I -c 'import json, sys
-sys.exit(0 if any(s.get("namespace") == "ink-bar" for o in json.load(sys.stdin) if o.get("active")
-                  for s in o.get("layer_shell_surfaces") or []) else 1)'; }
 if ((${#why[@]} == 0)); then
     out=$(active_out)
     eww open bar --id bar-0 --arg mon=0 --arg "out=$out" >/dev/null 2>&1 || why+=("eww could not open the bar")
@@ -584,8 +598,79 @@ fi
 DAEMON=$(daemons)
 result "10 (the widget program does not answer the launcher's close: the session recovers by itself, the bar shown again)" "${why[@]}"
 
+# ── item 11: the widget program's main loop is blocked ──
+why=()
+[[ -e $MARKFILE || -L $MARKFILE ]] && why+=("a mark was already in the runtime folder")
+old=$(daemons); old=${old//pid=/}; old=${old// /}
+[[ $old =~ ^[0-9]+$ ]] || why+=("not exactly one eww daemon before the item: [$(daemons)]")
+if ((${#why[@]} == 0)); then
+    out=$(active_out)
+    bar_shown || eww open bar --id bar-0 --arg mon=0 --arg "out=$out" >/dev/null 2>&1 || why+=("eww could not open the bar")
+    until_ "$W" bar_shown || why+=("the bar was not shown before the item")
+    FIFO=$dir/stuck-icon.png
+    mkfifo -m 0600 "$FIFO"
+    # the entry's program pushes a result whose icon is the pipe, then records that it ran
+    printf '#!/bin/sh\neww update %s >/dev/null 2>&1\nprintf "x\\n" >"%s/rec/qxz"\n' \
+        "'results=[{\"q\":\"qxtry-block\",\"name\":\"Qxz Block\",\"ltext\":\"Qxz Block\",\"icon\":\"$FIFO\",\"initial\":\"Q\",\"docked\":false,\"idx\":0,\"pinned\":false}]'" \
+        "$dir" >"$dir/block-eww.sh"
+    chmod 0755 "$dir/block-eww.sh"
+    entry "qxtry-block" "${E}Name=Qxz Block\nExec=$dir/block-eww.sh\n"
+    setsid "$CFG/scripts/ewwguard" </dev/null >"$dir/guard.out" 2>&1 &
+    guard_pid=$!
+    if search "qxz" "Qxz Block"; then
+        if mkdir -- "$LOCKD" 2>/dev/null; then lockd_mine=$LOCKD
+        else why+=("the lock of the session's open and close commands was already held"); fi
+        t0=$(date +%s.%N)
+        stuck_pid=$old
+        keys -k Return
+        until_ "$W" test -e "$dir/rec/qxz" || why+=("the entry that blocks the main loop was not started")
+        sleep 0.5
+        # what this item blocks: the daemon runs (its IPC answers ping) while its main loop waits on the pipe (the
+        # client of every other request reports status 0 with nothing)
+        aw=$(timeout 5 eww active-windows 2>/dev/null; echo "rc=$?")
+        pg=$(timeout 5 eww ping 2>/dev/null; echo "rc=$?")
+        wchan=$(cat "/proc/$old/wchan" 2>/dev/null || true)
+        echo "note item 11: with the main loop blocked: active-windows [${aw//$'\n'/|}], ping [${pg//$'\n'/|}], the daemon's main thread waits in [$wchan]"
+        [[ $aw == "rc=0" ]] || why+=("the main loop was not blocked: active-windows answered [${aw//$'\n'/|}]")
+        [[ $pg == "pong"$'\n'"rc=0" ]] || why+=("the daemon did not answer ping while its main loop was blocked: [${pg//$'\n'/|}]")
+        seen="" two=""
+        recovered() {
+            [[ -z $seen && -e $MARKFILE ]] && seen=$(date +%s.%N)
+            [[ $(daemons) =~ ^pid=[0-9]+\ pid=[0-9]+ ]] && two=$(daemons)
+            mode_is default && ! kill -0 "$old" 2>/dev/null && bar_shown \
+                && [[ $(daemons) =~ ^pid=[0-9]+\ $ && $(daemons) != "pid=$old " ]]
+        }
+        if until_ 30 recovered; then
+            t1=$(date +%s.%N)
+            took=$(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$t0" "$t1")
+            mark_at=""
+            [[ -n $seen ]] && mark_at=", the mark seen $(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$t0" "$seen") s after Return"
+            echo "note item 11: recovered $took s after Return$mark_at (mode default, daemon $old gone, the bar shown by $(daemons))"
+            python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= 15 else 1)' "$took" \
+                || why+=("the session recovered $took s after Return, more than 15 s (2 s of held lock, 3 s of close, 10 s)")
+            [[ -n $seen ]] || why+=("the mark was never seen (the recovery came from elsewhere)")
+            stuck_pid=""
+        else
+            why+=("no recovery within 30 s of Return: mode default $(mode_is default && echo yes || echo no), daemon $old $(kill -0 "$old" 2>/dev/null && echo still there || echo gone), bar $(bar_shown && echo shown || echo not shown), daemons [$(daemons)]")
+        fi
+        [[ -z $two ]] || why+=("two eww daemons ran at once: [$two]")
+        [[ ! -e $MARKFILE && ! -L $MARKFILE ]] || why+=("the mark was left in the runtime folder")
+        [[ ! -s $dir/guard.out ]] || why+=("the guard said [$(head -c 200 "$dir/guard.out" | tr '\n' '|')]")
+    else
+        close_launcher
+    fi
+    kill -TERM -- "-$guard_pid" 2>/dev/null || true
+    wait "$guard_pid" 2>/dev/null || true
+    guard_pid=""
+    if [[ -n $lockd_mine ]]; then rmdir -- "$lockd_mine" 2>/dev/null || true; fi
+    lockd_mine=""
+    rm -f -- "$FIFO"
+fi
+DAEMON=$(daemons)
+result "11 (the widget program's main loop is blocked: the close is not carried out, the session recovers by itself)" "${why[@]}"
+
 if ((fails)); then
-    echo "$fails of 10 items failed"
+    echo "$fails of 11 items failed"
     exit 1
 fi
-echo "all 10 items passed"
+echo "all 11 items passed"
