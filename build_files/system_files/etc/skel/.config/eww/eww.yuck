@@ -125,7 +125,7 @@
         (label :class "dim strip-hint" :visible {arraylength(scratch) == 0} :text "Alt+Esc minimises a window here")
         (for w in scratch
           (button :timeout "10s" :class "strip-win" :tooltip {w.name} :onclick "ink-scratch show ${w.id}"
-            (label :text {w.strip}))))
+            (label :limit-width 24 :text {w.strip}))))
       (box :orientation "h" :space-evenly false :halign "end" :spacing 8
         ;; the dock of a landscape screen: the same apps as on a portrait screen, small, next to the player
         (box :class "strip-dock" :orientation "h" :space-evenly false

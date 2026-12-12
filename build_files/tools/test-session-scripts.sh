@@ -12,9 +12,9 @@
 #                     backslash sequences and no markup: ink-scratch writes each backslash of it twice and leaves any
 #                     other character as it is
 #   strip-title       (feature 0009 R-49) the strip of minimised windows draws each window's initial and title through
-#                     one label's :text: ink-scratch gives that text (`strip`) cut to 24 characters, `...` added when
-#                     cut, and only then each backslash written twice, so that no cut falls between the two; the strip
-#                     draws it with no :limit-width of its own, which would cut the written form again
+#                     one label's :text: ink-scratch gives that text (`strip`) whole, each backslash written twice;
+#                     the label's :limit-width 24 shortens it as drawn (GTK's ellipsis in eww 0.6.0, after the label
+#                     has read the backslash sequences), so no cut falls inside an escape; the tooltip's name unchanged
 #   winpill-negative  (feature 0009 R-46 as replaced on 2026-12-11) the title-bar buttons are placed for a window on a
 #                     screen left of or above the origin, whose coordinates are negative, as for one at a positive
 #                     place; a size from the window manager's output stays digits only
@@ -84,8 +84,8 @@ fi
 case_ strip-title
 bin="$tmp/strip-bin"
 mkdir -p "$bin"
-# titles holding a backslash before n, a backslash before u{41}, the markup <b> and &amp;, a long title whose 24th
-# character of the strip's text is a backslash, and a plain one
+# titles holding a backslash before n, a backslash before u{41}, the markup <b> and &amp;, a long title holding a
+# backslash past its 20th character, and a plain one
 cat >"$bin/swaymsg" <<'EOF'
 #!/bin/sh
 [ "$1 $2" = "-t get_tree" ] || exit 1
@@ -100,12 +100,12 @@ TREE
 EOF
 chmod 0755 "$bin/swaymsg"
 cat >"$tmp/strip-want.json" <<'EOF'
-["A  a\\\\nb", "B  \\\\u{41}x", "G  <b>bold</b> &amp; x", "D  abcdefghijklmnopqrst\\\\...", "?  Plain"]
+["A  a\\\\nb", "B  \\\\u{41}x", "G  <b>bold</b> &amp; x", "D  abcdefghijklmnopqrst\\\\uvwxyz", "?  Plain"]
 EOF
 if out=$(PATH="$bin:/usr/bin:/bin" bash "$SCRATCH" list); then
     want=$(jq -c . "$tmp/strip-want.json")
     got=$(jq -c '[.[].strip]' <<<"$out")
-    if [[ $got == "$want" ]]; then ok "the strip's text is the initial and the title as written, cut, then escaped ($got)"
+    if [[ $got == "$want" ]]; then ok "the strip's text is the initial and the title as written, each backslash written twice ($got)"
     else no "the strip's texts are $got, not $want"; fi
     got=$(jq -c '[.[].name]' <<<"$out")
     want='["a\\nb","\\u{41}x","<b>bold</b> &amp; x","abcdefghijklmnopqrst\\uvwxyz","Plain"]'
@@ -114,10 +114,10 @@ if out=$(PATH="$bin:/usr/bin:/bin" bash "$SCRATCH" list); then
 else
     no "ink-scratch list failed"
 fi
-if grep -q '(label :text {w.strip})' "$yuck" && ! grep -q 'w\.name}")' "$yuck"; then
-    ok "the strip draws its text through (label :text {w.strip}), and no label builds it from the raw name"
+if grep -q '(label :limit-width 24 :text {w.strip})' "$yuck" && ! grep -q 'w\.name}")' "$yuck"; then
+    ok "the strip draws its text through (label :limit-width 24 :text {w.strip}), and no label builds it from the raw name"
 else
-    no "the strip does not draw (label :text {w.strip}), or a label still draws \${w.name}"
+    no "the strip does not draw (label :limit-width 24 :text {w.strip}), or a label still draws \${w.name}"
 fi
 
 case_ winpill-cleanup
