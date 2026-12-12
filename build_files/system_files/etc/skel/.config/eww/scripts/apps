@@ -711,35 +711,50 @@ def refresh_lists(apps):
 
 
 DASH_LOCK = "ink-dash.lock.d"
+# the file whose flock is held to remove a lock left over (finding L-3 of plan 0009's re-check T-12): a literal here
+# and in scripts/dash
+DASH_REAP = "ink-dash.lock.reap"
+DASH_LOCK_STALE = 10.2   # seconds after which a lock is taken for one left over by a command that was killed
 # the mark of a close eww did not answer (feature 0009 R-50, plan 0009 T-13): a literal here and in scripts/ewwguard
 STUCK_MARK = "ink-eww-stuck"
 
 
-def leave_stuck_mark():
+def runtime_folder():
+    """A descriptor of the session's runtime folder ($XDG_RUNTIME_DIR) when it is usable: an absolute path, not a link,
+    a folder owned by this user that nobody else may write to; None otherwise. What this script leaves for the session
+    (the mark, the lock of the session's commands) goes there only, never into /tmp."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not os.path.isabs(runtime):
+        return None
+    try:
+        dfd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(dfd)
+        if st.st_uid == os.getuid() and not st.st_mode & 0o022:
+            return dfd
+    except OSError:
+        pass
+    os.close(dfd)
+    return None
+
+
+def leave_stuck_mark(dfd):
     """Leave the mark that makes the session's guard (scripts/ewwguard) run the recovery, as the recovery key does: eww
     did not answer the close, and this script starts no program to recover (R-31). Threat model: the mark is the only
     thing that crosses from this script to a script a shell interprets, so it carries nothing: a fixed name, an empty
     file, created exclusively and never through a link, in the session's runtime folder only (an absolute path, a
     folder that is not a link, owned by this user, that nobody else may write to); never in /tmp: with no usable
     runtime folder there is no mark. A mark already there (one recovery is pending), or anything else of that name, is
-    left as it is; the guard acts only on a regular file of this user."""
-    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-    if not os.path.isabs(runtime):
+    left as it is; the guard acts only on a regular file of this user. `dfd` is runtime_folder()'s descriptor, or None."""
+    if dfd is None:
         return
     try:
-        dfd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        return
-    try:
-        st = os.fstat(dfd)
-        if st.st_uid != os.getuid() or st.st_mode & 0o022:
-            return
         os.close(os.open(STUCK_MARK, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
                          dir_fd=dfd))
     except OSError:
         pass
-    finally:
-        os.close(dfd)
 
 
 CLOSE_WAIT = 3     # seconds eww has to carry out the launcher's close (feature 0009 R-50)
@@ -773,41 +788,70 @@ def close_carried_out():
         time.sleep(CLOSE_RETRY)
 
 
-def close_dash():
-    """Close the launcher as `dash close` does, without starting that script: starting a script that a shell interprets
-    starts a shell (feature 0009 R-31, Q-19). Wait up to 2 s for the lock that orders the session's open and close
-    commands (removing one left over for more than 10 s, and closing without it when it stays held), leave the window
-    manager's launcher mode, then close the three windows within 3 s. The mode and the window names are literals of
-    this script. A step that fails is passed over and `dash close`'s last resort (the `panic` script, a shell script) is
-    not started from here: when eww does not carry out the close within 3 s (close_carried_out), the mark of
-    leave_stuck_mark is left and the session's guard runs it (R-50). The next Enter starts nothing from a launcher left
-    open, since the list it shows was used, nor from one whose state cannot be read."""
-    lock = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", DASH_LOCK)
-    got = False
+def remove_left_over_lock(dfd):
+    """Remove the lock of the session's commands when it was left over (older than DASH_LOCK_STALE), only while holding
+    the flock of DASH_REAP in the runtime folder, which `dash` takes for the same removal (finding L-3): without it two
+    commands that judge the same left-over lock could both remove it, the second removing the lock the first had just
+    taken, and both then hold it. The flock is tried, never waited for (another command is removing it); the file is
+    used only when it is a regular file of this user, opened without following a link."""
+    try:
+        fd = os.open(DASH_REAP, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+    except OSError:
+        return
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if time.time() - os.stat(DASH_LOCK, dir_fd=dfd, follow_symlinks=False).st_mtime > DASH_LOCK_STALE:
+            os.rmdir(DASH_LOCK, dir_fd=dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)     # releases the flock
+
+
+def take_dash_lock(dfd):
+    """True once this script holds the lock of the session's commands (the folder DASH_LOCK in the runtime folder, as
+    `dash` takes it), within 2 s; False when it stays held, or with no usable runtime folder (`dfd` is None), where it
+    is never taken (finding L-3: never in /tmp, where another user could hold it)."""
+    if dfd is None:
+        return False
     for _ in range(20):
         try:
-            os.mkdir(lock)
-            got = True
-            break
+            os.mkdir(DASH_LOCK, 0o700, dir_fd=dfd)
+            return True
         except FileExistsError:
-            try:
-                if time.time() - os.lstat(lock).st_mtime > 10.2:
-                    os.rmdir(lock)
-            except OSError:
-                pass
+            remove_left_over_lock(dfd)
         except OSError:
             pass
         time.sleep(0.1)
+    return False
+
+
+def close_dash():
+    """Close the launcher as `dash close` does, without starting that script: starting a script that a shell interprets
+    starts a shell (feature 0009 R-31, Q-19). Wait up to 2 s for the lock that orders the session's open and close
+    commands (take_dash_lock: removing one left over for more than 10 s, closing without it when it stays held or when
+    there is no usable runtime folder), leave the window manager's launcher mode, then close the three windows within
+    3 s. The mode and the window names are literals of this script. A step that fails is passed over and `dash close`'s last resort (the `panic` script, a shell script) is
+    not started from here: when eww does not carry out the close within 3 s (close_carried_out), the mark of
+    leave_stuck_mark is left and the session's guard runs it (R-50). The next Enter starts nothing from a launcher left
+    open, since the list it shows was used, nor from one whose state cannot be read."""
+    dfd = runtime_folder()
+    got = take_dash_lock(dfd)
     try:
         run_quiet(["swaymsg", "-q", "mode", "default"])
         if not close_carried_out():
-            leave_stuck_mark()
+            leave_stuck_mark(dfd)
     finally:
         if got:
             try:
-                os.rmdir(lock)
+                os.rmdir(DASH_LOCK, dir_fd=dfd)
             except OSError:
                 pass
+        if dfd is not None:
+            os.close(dfd)
 
 
 class Unknown(Exception):

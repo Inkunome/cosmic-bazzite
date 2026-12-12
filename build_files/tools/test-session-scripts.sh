@@ -28,6 +28,10 @@
 #                     lock of the session's commands and shows the bar again (`screens apply`); run in a process
 #                     namespace of its own, so that the recovery lists and signals only the processes of the case
 #                     (PANIC=<file> runs the case with another copy of the recovery, to see it fail on the old one)
+#   dash-lock-removal (finding L-3 of the re-check T-12) `dash close` removes a lock of the session's commands left over
+#                     for more than 10 s only while holding the flock of ink-dash.lock.reap in the runtime folder, as
+#                     the launcher's script does: while the test holds it the left-over lock stays; once free, it is
+#                     removed (DASH=<file> runs the case with another copy of dash)
 #   winpill-cleanup   (feature 0009 R-48) the title-bar buttons' watcher signals the children of a process only when the
 #                     number it holds is ASCII digits and greater than zero: its cleanup function, taken from the script,
 #                     is run with each kind of value, as the number of the event loop and as that of the poll loop; and
@@ -41,6 +45,7 @@ SCRATCH="$root/build_files/system_files/usr/bin/ink-scratch"
 WINPILL="$root/build_files/system_files/etc/skel/.config/eww/scripts/winpill"
 GUARD="$root/build_files/system_files/etc/skel/.config/eww/scripts/ewwguard"
 PANIC=${PANIC:-$root/build_files/system_files/etc/skel/.config/eww/scripts/panic}
+DASH=${DASH:-$root/build_files/system_files/etc/skel/.config/eww/scripts/dash}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failures=0
@@ -343,6 +348,35 @@ guard_on
 if wait_for 10 one_start; then ok "two daemons: the recovery ran"; else no "two daemons: $(started) recoveries"; fi
 guard_off
 rm -f "$tmp/ss.out"
+
+case_ dash-lock-removal
+# dash copied with stand-ins of the widget program and the window manager (they record, nothing else), in a runtime
+# folder of its own; a lock 20 s old stands for one left over by a command that was killed
+dl="$tmp/dl"
+mkdir -p "$dl/s" "$dl/bin" "$dl/run"
+chmod 0700 "$dl/run"
+cp "$DASH" "$dl/s/dash"
+printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>'$dl/eww.log'" >"$dl/bin/eww"
+printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>'$dl/swaymsg.log'" >"$dl/bin/swaymsg"
+chmod 0755 "$dl/s/dash" "$dl/bin/eww" "$dl/bin/swaymsg"
+DLOCK="$dl/run/ink-dash.lock.d"
+mkdir "$DLOCK"
+touch -d '20 seconds ago' "$DLOCK"
+# run with the locale of the session that runs the test; with LANG=fr_FR.UTF-8 the case also shows that the age of the
+# lock is read whatever the locale's decimal sign (find -mmin +0.17 is refused under such a locale)
+dash_close() { PATH="$dl/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$dl/run" timeout 20 bash "$dl/s/dash" close </dev/null >/dev/null 2>&1 || true; }
+exec 7>>"$dl/run/ink-dash.lock.reap"
+flock 7
+dash_close
+if [[ -d $DLOCK && -n $(LC_ALL=C find "$DLOCK" -maxdepth 0 -mmin +0.25) ]]; then
+    ok "while another holds the removal's flock: the left-over lock stays as it was"
+else no "while another holds the removal's flock: the left-over lock was removed or replaced"; fi
+if grep -q '^close dashboard launcher expose$' "$dl/eww.log" 2>/dev/null; then ok "the close was still asked"
+else no "the close was not asked"; fi
+exec 7>&-
+dash_close
+if [[ ! -e $DLOCK ]]; then ok "once the flock is free: the left-over lock removed (and the lock dash took, released)"
+else no "once the flock is free: the left-over lock is still there"; fi
 
 case_ panic-keeps-its-watcher
 # The recovery lists every process (ps -eo) and signals the orphaned scripts of eww: it runs here only inside a user and

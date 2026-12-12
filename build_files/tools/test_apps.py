@@ -145,6 +145,10 @@ elif args[:1] == ["get"] and len(args) == 2:
             json.dump(st, f)
         os.replace(STATE + ".tmp", STATE)
 elif args[:1] == ["close"]:
+    # which of the folders named in TEST_LOCK_PATHS exist while the close is asked (the lock of the session's commands)
+    if os.environ.get("TEST_LOCK_PATHS"):
+        with open(STATE + ".locks", "a") as f:
+            f.write(json.dumps([p for p in os.environ["TEST_LOCK_PATHS"].split(":") if os.path.lexists(p)]) + "\n")
     # a close that fails (close_fail="exit") or does not answer ("hang") leaves the launcher listed
     if st.get("close_fail") == "exit":
         sys.exit(1)
@@ -2044,6 +2048,79 @@ class Close(Base):
                 if held == "held":
                     self.assertGreaterEqual(took, 1.9)
                     os.rmdir(lock)
+
+    def test_a_left_over_lock_is_removed_only_by_the_holder_of_its_removal(self):
+        """Finding L-3 of the re-check T-12: two commands that judge the same left-over lock (older than 10 s) could
+        both remove it, the second removing the lock the first had just taken, and both hold it. A left-over lock is
+        removed only while holding the flock of ink-dash.lock.reap in the runtime folder (which `dash` takes too):
+        while another holds it, the close leaves the lock alone, waits its 2 s and closes without it; once it is free,
+        the lock is removed, taken and released."""
+        import fcntl
+        e = self.e
+        e.app("zqxclose", "Zqxclose")
+        run = e.env["XDG_RUNTIME_DIR"]
+        lock = os.path.join(run, "ink-dash.lock.d")
+        os.mkdir(lock)
+        t = time.time() - 20
+        os.utime(lock, (t, t))
+        e.set_state({}, launcher_open=True)
+        q = e.search_q("zqxclose")
+        reap = os.open(os.path.join(run, "ink-dash.lock.reap"), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(reap, fcntl.LOCK_EX)
+        try:
+            t0 = time.monotonic()
+            self.assertEqual(e.run("launch", q).returncode, 0)
+            self.assertGreaterEqual(time.monotonic() - t0, 1.9)
+            self.assertIn(CLOSE_ARGS, e.args("eww"))
+            self.assertTrue(os.path.isdir(lock))
+            self.assertLess(os.stat(lock).st_mtime, time.time() - 15, "the left-over lock was replaced")
+        finally:
+            os.close(reap)
+        e.clear_log()
+        t0 = time.monotonic()
+        self.assertEqual(e.run("launch", q).returncode, 0)
+        self.assertLess(time.monotonic() - t0, 1.9)
+        self.assertFalse(os.path.lexists(lock))
+
+    def test_no_lock_outside_the_runtime_folder(self):
+        """Finding L-3 of the re-check T-12: the lock of the session's commands is taken in the session's runtime folder
+        only. With no runtime folder, a relative one, one that is a link, or one that others may write to, the close
+        takes no lock anywhere (not in /tmp, where another user could hold it and make every close wait), does not wait
+        for one, and is still asked."""
+        e = self.e
+        e.app("zqxclose", "Zqxclose")
+        q = e.search_q("zqxclose")
+        real = e.env["XDG_RUNTIME_DIR"]
+        link = os.path.join(e.root, "run-link")
+        os.symlink(real, link)
+        shared = os.path.join(e.root, "run-shared")
+        os.mkdir(shared)
+        os.chmod(shared, 0o777)
+        os.makedirs(os.path.join(e.cwd, "relative", "run"))
+        tmp_lock = "/tmp/ink-dash.lock.d"
+        candidates = [tmp_lock] + [os.path.join(d, "ink-dash.lock.d")
+                                   for d in (real, link, shared, os.path.join(e.cwd, "relative", "run"))]
+        e.env["TEST_LOCK_PATHS"] = ":".join(candidates)
+        for runtime in (None, "", "relative/run", link, shared):
+            with self.subTest(runtime=runtime):
+                self.assertFalse(os.path.lexists(tmp_lock), f"{tmp_lock} exists already: this case cannot tell")
+                if runtime is None:
+                    e.env.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    e.env["XDG_RUNTIME_DIR"] = runtime
+                e.set_state({}, launcher_open=True)
+                if os.path.exists(e.state + ".locks"):
+                    os.unlink(e.state + ".locks")
+                e.clear_log()
+                t0 = time.monotonic()
+                e.run("launch", q)
+                self.assertLess(time.monotonic() - t0, 1.9)
+                self.started_args("zqxclose")
+                self.assertIn(CLOSE_ARGS, e.args("eww"))
+                with open(e.state + ".locks") as f:
+                    self.assertEqual([json.loads(line) for line in f], [[]])
+        e.env["XDG_RUNTIME_DIR"] = real
+        del e.env["TEST_LOCK_PATHS"]
 
     def mark(self):
         return os.path.join(self.e.env["XDG_RUNTIME_DIR"], STUCK_MARK)

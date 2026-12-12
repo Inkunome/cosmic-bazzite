@@ -15,11 +15,23 @@ here=$(dirname "$(readlink -f "$0")")
 # (a mkdir lock, not flock: a file descriptor is inherited by the eww daemon that `eww open` may start, which then holds the
 # lock for as long as it lives and nothing opens any more)
 LOCK="${XDG_RUNTIME_DIR:-/tmp}/ink-dash.lock.d"
+# a lock older than 10 s is left over from a command that was killed: it is removed only while holding the flock of
+# ink-dash.lock.reap in the runtime folder, which the launcher's script takes for the same removal, so that two commands
+# that judge the same left-over lock cannot both remove it and then both hold it (finding L-3 of plan 0009's re-check
+# T-12); the flock is tried, never waited for, and its descriptor is closed before anything else runs. find reads the
+# fraction of a minute by the locale's decimal sign, and refuses `0.17` under a locale that writes `0,17`: it runs in
+# the C locale.
+remove_left_over() {
+    if [[ ${XDG_RUNTIME_DIR:-} == /* ]]; then
+        { flock -n 9 && [[ -n $(LC_ALL=C find "$LOCK" -maxdepth 0 -mmin +0.17 2>/dev/null) ]] && rmdir "$LOCK"; } 9>>"$XDG_RUNTIME_DIR/ink-dash.lock.reap" 2>/dev/null
+    else
+        [[ -n $(LC_ALL=C find "$LOCK" -maxdepth 0 -mmin +0.17 2>/dev/null) ]] && rmdir "$LOCK" 2>/dev/null
+    fi
+}
 got=0
 for _ in $(seq 1 20); do
     if mkdir "$LOCK" 2>/dev/null; then got=1; break; fi
-    # a lock older than 10 s is left over from a command that was killed
-    [[ -n $(find "$LOCK" -maxdepth 0 -mmin +0.17 2>/dev/null) ]] && rmdir "$LOCK" 2>/dev/null
+    remove_left_over
     sleep 0.1
 done
 ((got)) || [[ ${1:-} == close ]] || exit 0

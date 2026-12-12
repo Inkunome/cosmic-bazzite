@@ -1347,18 +1347,17 @@ PY_SPAWN_KEYWORDS = {"stdin", "stdout", "stderr", "timeout", "check", "capture_o
 PY_MODULE_NAMES = {
     "configparser": {"RawConfigParser"},
     "ctypes": {"CDLL", "c_void_p", "c_char_p"},
-    "fcntl": {"flock", "LOCK_EX", "LOCK_NB", "LOCK_UN"},
+    "fcntl": {"flock", "LOCK_EX", "LOCK_NB"},
     "glob": {"glob", "escape"},
     "json": {"dump", "dumps", "load", "loads"},
     "os": {"O_CLOEXEC", "O_CREAT", "O_DIRECTORY", "O_EXCL", "O_NOFOLLOW", "O_NONBLOCK", "O_RDONLY", "O_RDWR",
            "O_WRONLY", "close", "environ.get", "fchmod", "fdopen", "fsdecode", "fstat", "fsync", "ftruncate", "getuid",
-           "lstat", "makedirs", "mkdir", "open", "pread", "pwrite", "rename", "replace", "rmdir", "scandir", "sep",
+           "lstat", "makedirs", "mkdir", "open", "pread", "pwrite", "replace", "rmdir", "scandir", "sep",
            "stat", "unlink", "urandom", "path.abspath", "path.basename", "path.dirname", "path.expanduser",
            "path.getmtime", "path.getsize", "path.isabs", "path.isdir", "path.join", "path.realpath", "path.splitext"},
     "re": {"ASCII", "compile", "fullmatch"},
-    "stat": {"S_IMODE", "S_ISDIR", "S_ISLNK", "S_ISREG"},
-    "subprocess": {"run", "Popen", "DEVNULL", "PIPE", "STDOUT", "TimeoutExpired", "SubprocessError",
-                   "CalledProcessError", "CompletedProcess"},
+    "stat": {"S_IMODE", "S_ISLNK", "S_ISREG"},
+    "subprocess": {"run", "Popen", "DEVNULL", "TimeoutExpired", "SubprocessError"},
     "sys": {"argv", "exit", "stderr.write", "stdout.isatty"},
     "tempfile": {"mkstemp"},
     "time": {"monotonic", "sleep", "time"},
@@ -1368,10 +1367,10 @@ PY_MODULE_NAMES = {
 # (help() starts a pager through a shell, breakpoint() a debugger, getattr() and its kin reach any attribute by a name
 # built at run time, type() and object() build classes, globals() and vars() hold the modules).
 PY_BUILTINS = {"AttributeError", "BaseException", "BlockingIOError", "Exception", "FileExistsError",
-               "FileNotFoundError", "KeyError", "OSError", "PermissionError", "TypeError", "UnicodeDecodeError",
-               "UnicodeEncodeError", "UnicodeError", "ValueError", "all", "any", "bool", "bytearray", "bytes", "chr",
-               "dict", "enumerate", "frozenset", "int", "isinstance", "len", "list", "max", "min", "next", "open", "ord",
-               "print", "range", "reversed", "set", "sorted", "str", "tuple", "zip"}
+               "FileNotFoundError", "OSError", "TypeError", "UnicodeDecodeError", "UnicodeEncodeError", "UnicodeError",
+               "ValueError", "all", "any", "bool", "bytearray", "chr", "dict", "enumerate", "frozenset", "int",
+               "isinstance", "len", "list", "max", "next", "open", "ord", "print", "range", "reversed", "set", "sorted",
+               "str"}
 PY_DUNDER_NAMES = {"__file__", "__name__", "__doc__"}
 # attributes that reach a frame, its globals and so every module without a special (__...__) name: a generator's,
 # coroutine's or async generator's frame and code, a traceback's frame, a frame's globals, builtins and caller
