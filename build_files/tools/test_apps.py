@@ -1521,6 +1521,175 @@ class Index(Base):
         self.assertTrue(all(len(x["name"]) == 256 for x in res))
 
 
+class OpenWatch:
+    """Opens of the files of one folder, seen by inotify (IN_OPEN), so that a test can tell that nothing opened a named
+    pipe or another file it holds. Standard library only (ctypes on the C library's inotify functions)."""
+
+    IN_OPEN, IN_NONBLOCK, IN_CLOEXEC = 0x20, 0o4000, 0o2000000
+
+    def __init__(self, folder):
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = libc.inotify_init1(self.IN_NONBLOCK | self.IN_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        if libc.inotify_add_watch(self.fd, os.fsencode(folder), self.IN_OPEN) < 0:
+            os.close(self.fd)
+            raise OSError(ctypes.get_errno(), "inotify_add_watch")
+
+    def opened(self):
+        """The names of the files opened since the watch began (or since the last call)."""
+        import struct
+        names = []
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                return names
+            i = 0
+            while i < len(data):
+                _, mask, _, size = struct.unpack_from("iIII", data, i)
+                name = data[i + 16:i + 16 + size].rstrip(b"\0").decode("utf-8", "replace")
+                if mask & self.IN_OPEN and name:
+                    names.append(name)
+                i += 16 + size
+
+    def close(self):
+        os.close(self.fd)
+
+
+class Icons(Base):
+    """R-51 (finding M-1 of the re-check T-12): an entry's icon is used only when its path is a regular file. eww opens
+    an icon's path to draw it, and a named pipe there blocks its main loop. A symbolic link counts as what it leads to
+    (os.stat), as eww follows it."""
+
+    SPECIAL = ("pipe", "device", "folder", "socket", "link to a pipe", "link to a device", "dangling link")
+
+    def make(self, kind, path, real):
+        """Make `path` a file of that kind; `real` is a folder for the files links lead to."""
+        import socket
+        if kind == "pipe":
+            os.mkfifo(path)
+        elif kind == "folder":
+            os.mkdir(path)
+        elif kind == "socket":
+            sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sk.bind(path)
+            self.sockets.append(sk)
+        elif kind == "link to a pipe":
+            target = os.path.join(real, os.path.basename(path) + ".fifo")
+            os.mkfifo(target)
+            os.symlink(target, path)
+        elif kind == "link to a device":
+            os.symlink("/dev/zero", path)
+        elif kind == "dangling link":
+            os.symlink(os.path.join(real, "nothing-here"), path)
+        elif kind == "regular file":
+            with open(path, "w") as f:
+                f.write("<svg xmlns='http://www.w3.org/2000/svg'/>")
+        elif kind == "link to a regular file":
+            target = os.path.join(real, os.path.basename(path) + ".svg")
+            with open(target, "w") as f:
+                f.write("<svg xmlns='http://www.w3.org/2000/svg'/>")
+            os.symlink(target, path)
+
+    def setUp(self):
+        super().setUp()
+        self.sockets = []
+
+    def tearDown(self):
+        for sk in self.sockets:
+            sk.close()
+        super().tearDown()
+
+    def icons_of(self, text):
+        r = self.e.run("search", text, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {el["name"]: el["icon"] for el in self.e.json_var("results")}
+
+    def icon_of(self, name):
+        """The icon pushed for the one entry named `name` (a search for its whole name)."""
+        return self.icons_of(name.lower()).get(name)
+
+    def test_an_icon_path_that_is_not_a_regular_file_is_no_icon(self):
+        """The path an entry names: a named pipe, a device (the path /dev/null itself), a folder, a socket, a link to a
+        pipe, a link to a device and a link that leads nowhere are each listed with no icon; a regular file and a link
+        to a regular file are used. No pipe is opened, by the script or by the test."""
+        e = self.e
+        folder, real = os.path.join(e.root, "ic"), os.path.join(e.root, "real")
+        os.mkdir(folder)
+        os.mkdir(real)
+        kinds = self.SPECIAL + ("regular file", "link to a regular file")
+        paths = {}
+        for i, kind in enumerate(kinds):
+            path = "/dev/null" if kind == "device" else os.path.join(folder, f"i{i}")
+            if kind != "device":
+                self.make(kind, path, real)
+            paths[kind] = path
+            e.app(f"zqxicon{i}", f"Zqxicon{i:02d}", extra=f"Icon={path}\n")
+        watch, watch_real = OpenWatch(folder), OpenWatch(real)
+        for i, kind in enumerate(kinds):
+            with self.subTest(kind=kind):
+                want = paths[kind] if kind in ("regular file", "link to a regular file") else ""
+                self.assertEqual(self.icon_of(f"Zqxicon{i:02d}"), want)
+        self.assertEqual(watch.opened(), [])
+        self.assertEqual([n for n in watch_real.opened() if n.endswith(".fifo")], [])
+        watch.close()
+        watch_real.close()
+
+    def test_a_file_of_the_icon_folders_that_is_not_a_regular_file_is_not_indexed(self):
+        """The icon folders (here ~/.local/share/icons): a name.png or name.svg that is a named pipe, a folder, a socket,
+        a link to a pipe, a link to a device or a link that leads nowhere is not indexed, so an entry naming it has no
+        icon; a regular file and a link to a regular file are indexed. No pipe is opened."""
+        e = self.e
+        icons = os.path.join(e.home, ".local", "share", "icons", "hicolor", "48x48", "apps")
+        real = os.path.join(e.root, "real")
+        os.makedirs(icons)
+        os.mkdir(real)
+        kinds = tuple(k for k in self.SPECIAL if k != "device") + ("regular file", "link to a regular file")
+        for i, kind in enumerate(kinds):
+            self.make(kind, os.path.join(icons, f"zqxicn{i}.png"), real)
+            e.app(f"zqxicon{i}", f"Zqxicon{i:02d}", extra=f"Icon=zqxicn{i}\n")
+        watch, watch_real = OpenWatch(icons), OpenWatch(real)
+        for i, kind in enumerate(kinds):
+            with self.subTest(kind=kind):
+                want = os.path.join(icons, f"zqxicn{i}.png") if kind in ("regular file", "link to a regular file") else ""
+                self.assertEqual(self.icon_of(f"Zqxicon{i:02d}"), want)
+        # the one opened is the folder named like an icon, which the walk of the icon folders enters as a folder
+        self.assertEqual(set(watch.opened()) - {f"zqxicn{kinds.index('folder')}.png"}, set())
+        self.assertEqual([n for n in watch_real.opened() if n.endswith(".fifo")], [])
+        watch.close()
+        watch_real.close()
+
+    def test_a_stored_index_whose_icon_is_not_a_regular_file_is_built_again(self):
+        """The check of a stored index (the cache, which any program of the user can write): an icon there that is not
+        a regular file (or not an absolute path) makes the index be built again, so the entry is listed with the icon
+        its own entry names, never with the one the cache held."""
+        e = self.e
+        good = os.path.join(e.root, "good.svg")
+        self.make("regular file", good, e.root)
+        e.app("zqxcached", "Zqxcached", extra=f"Icon={good}\n")
+        self.assertEqual(self.icons_of("zqxcached"), {"Zqxcached": good})
+        cache = os.path.join(e.home, ".cache", "ink", "apps.json")
+        fifo = os.path.join(e.root, "cached-fifo")
+        os.mkfifo(fifo)
+        watch = OpenWatch(e.root)
+        for kind, path in (("pipe", fifo), ("folder", e.root), ("device", "/dev/null"), ("relative", "good.svg")):
+            with self.subTest(kind=kind):
+                with open(cache) as f:
+                    data = json.load(f)
+                for a in data:
+                    if a["id"] == "zqxcached":
+                        a["icon"] = path
+                with open(cache, "w") as f:
+                    json.dump(data, f)
+                t = time.time() + 60
+                os.utime(cache, (t, t))
+                self.assertEqual(self.icons_of("zqxcached"), {"Zqxcached": good})
+        self.assertNotIn("cached-fifo", watch.opened())
+        watch.close()
+
+
 class Lists(Base):
     HOSTILE_LINES = [b"$(touch M)", b"`touch M`", b"-zqxone", b"zqxone;touch M", b"zqx a'b", b"zqxone && touch M",
                      b"\xff\xfe", b"zqx\x00one", b"\x1b[31mzqxone", b"--help", b"zqxone\x0bx", b"%7Aqxone",

@@ -159,24 +159,62 @@ def newest_mtime():
     return m
 
 
+def regular_file(path):
+    """True when `path` names a regular file (feature 0009 R-51): eww opens an icon's path to draw it, and opening a
+    named pipe blocks its main loop until something writes to the pipe (the bar, the launcher and the dock freeze),
+    while a device, a socket or a folder is no image either. Decided with os.stat, which opens nothing and follows
+    symbolic links, as eww does when it opens the path: a link to a regular file is a regular file (icon themes and
+    flatpak's exported icons are links), a link to a pipe, a device, a socket or a folder is not, nor is a link that
+    leads nowhere. Stated limit: a program of the user that puts a pipe in a regular file's place after this check
+    still blocks eww; such a program can already freeze eww in other ways."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def icon_files(root):
+    """(folder, file name) of every regular file under `root` (R-51), in the order os.walk gives them: the files of a
+    folder, then its subfolders; a folder that is a link is not entered, as os.walk does not enter one. A file's type
+    comes from its folder entry, and for a link from os.stat (DirEntry.is_file follows links and is true only for a
+    regular file); nothing is opened but the folders."""
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        try:
+            with os.scandir(folder) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        subfolders = []
+        for ent in entries:
+            try:
+                if ent.is_dir(follow_symlinks=False):
+                    subfolders.append(ent.path)
+                elif ent.is_file(follow_symlinks=True):
+                    yield folder, ent.name
+            except OSError:
+                continue
+        stack.extend(reversed(subfolders))
+
+
 def icon_index():
-    """basename -> best file (prefers scalable svg, then the largest png up to 256px). A path that is not valid UTF-8
-    is skipped: it could not travel in the JSON handed to eww."""
+    """basename -> best file (prefers scalable svg, then the largest png up to 256px); only regular files (R-51). A path
+    that is not valid UTF-8 is skipped: it could not travel in the JSON handed to eww."""
     best = {}
     for root in ICON_DIRS:
-        for dirpath, _, files in os.walk(root):
-            for f in files:
-                stem, ext = os.path.splitext(f)
-                if ext not in (".svg", ".png") or not utf8(dirpath) or not utf8(f):
-                    continue
-                size = 9999 if ext == ".svg" else 0
-                for part in dirpath.split(os.sep):
-                    if "x" in part and part.split("x")[0].isdigit():
-                        size = int(part.split("x")[0])
-                if size > 256 and ext == ".png":
-                    continue
-                if stem not in best or size > best[stem][0]:
-                    best[stem] = (size, os.path.join(dirpath, f))
+        for dirpath, f in icon_files(root):
+            stem, ext = os.path.splitext(f)
+            if ext not in (".svg", ".png") or not utf8(dirpath) or not utf8(f):
+                continue
+            size = 9999 if ext == ".svg" else 0
+            for part in dirpath.split(os.sep):
+                if "x" in part and part.split("x")[0].isdigit():
+                    size = int(part.split("x")[0])
+            if size > 256 and ext == ".png":
+                continue
+            if stem not in best or size > best[stem][0]:
+                best[stem] = (size, os.path.join(dirpath, f))
     return {k: v[1] for k, v in best.items()}
 
 
@@ -227,7 +265,7 @@ def build():
                 continue
             name = (e.get("Name", "") or ident)[:NAME_MAX]
             icon = e.get("Icon", "")
-            icon_path = icon if os.path.isabs(icon) and os.path.exists(icon) else icons.get(icon, "")
+            icon_path = icon if os.path.isabs(icon) and regular_file(icon) else icons.get(icon, "")
             if len(icon_path) > PATH_MAX:
                 icon_path = ""
             apps[ident] = {"id": ident, "name": name, "icon": icon_path, "initial": (name[:1] or "?").upper(),
@@ -266,6 +304,10 @@ def valid_index(data):
         if not ident_ok(a["id"]) or a["id"] in seen or not all(utf8(a[k]) for k in _FIELDS):
             return False
         if len(a["name"]) > NAME_MAX or len(a["icon"]) > PATH_MAX:
+            return False
+        # an icon of the stored index is used only while it is a regular file (R-51): one that became anything else
+        # since the index was built makes the index be built again, without it
+        if a["icon"] and not (os.path.isabs(a["icon"]) and regular_file(a["icon"])):
             return False
         if a["path"] not in {os.path.join(d, a["id"] + ".desktop") for d in DIRS}:
             return False
