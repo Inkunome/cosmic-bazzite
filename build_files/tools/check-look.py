@@ -19,8 +19,10 @@ reasons on failure.
   check-look.py --root DIR shell-commands [--strict]
                                               no :on... command of eww.yuck holds a placeholder or reads more than the
                                               fields declared safe, and the launcher's scripts hand no value built at
-                                              run time to a shell or the window manager (feature 0009; a self-test
-                                              runs first; --strict: nothing pending)
+                                              run time to a shell or the window manager; no script of the session holds
+                                              a byte that makes the program that runs it read something else; no widget
+                                              starts an application that its time limit stops (feature 0009; a
+                                              self-test runs first; --strict: nothing pending)
   check-look.py --root DIR eww-build          the widget program comes from no package repository: built in its own
                                               stage from a pinned commit, a checked digest, the patch, --locked
                                               (a self-test runs first)
@@ -115,7 +117,9 @@ def finish(what):
 
 
 def read(root, rel):
-    with open(os.path.join(root, rel), encoding="utf-8") as f:
+    """The text of a file, its line ends as they are (newline=""): no carriage return is turned into a line feed that
+    the program which reads the file does not see there."""
+    with open(os.path.join(root, rel), encoding="utf-8", newline="") as f:
         return f.read()
 
 
@@ -1302,12 +1306,25 @@ STATED_LIMIT = ("stated limit (feature 0009 R-43): this check reads eww.yuck and
                 "(PY_PROGRAM_FORMS) as shown or used as text by that program")
 # feature 0009 R-55: the spellings of the script's own file that the check cannot see, printed with its result. None of
 # them can stand where the program of a start stands (R-31 lets only a name of PY_PROGRAMS, written there, stand there)
-OWN_PATH_LIMIT = ("stated limit (feature 0009 R-55): the check sees the launcher's script start itself by a string that "
-                  "ends with its file name, by __file__, by sys.argv's first word, and by a name that an assignment "
-                  "gives one of these; it does not see a path that is computed otherwise (read from a file, joined from "
-                  "pieces of its name, passed through a function's parameter, a loop's variable or a list) and is given "
-                  "as text to a program of the allow list, nor a file of another name that leads to the script (a "
-                  "link, a copy, a program of the allow list replaced on the search path, a desktop entry)")
+OWN_PATH_LIMIT = ("stated limit (feature 0009 R-55): in the arguments of a start, the check sees the launcher's script's "
+                  "own file as a string written there whose last part is its file name, as __file__, as sys.argv whole, "
+                  "cut from its start or with a step, or read at anything but a positive number written there, and as a "
+                  "name that an assignment gives one of these; it does not see a path that is computed otherwise "
+                  "(read from a file, joined from pieces of its name, ending in `/.` or a line feed) or held otherwise "
+                  "(an attribute, a function's parameter, its default or what it returns, the variable of a loop or of "
+                  "a `with`), which can stand only where a program of the allow list takes text, nor a file of another "
+                  "name that leads to the script (a link, a copy, a program of the allow list replaced on the search "
+                  "path, a desktop entry)")
+# feature 0009 R-56: how the scripts are read, and which are not, printed with its result
+BYTES_LIMIT = ("stated limit (feature 0009 R-56): the scripts are read as bytes and taken as UTF-8, and one that holds a "
+               "coding line, a carriage return, a null, a byte order mark or a byte that is not UTF-8 is refused; read are "
+               f"every file of {', '.join(d.removeprefix('build_files/system_files/') for d in (SCRIPTS_DIR, 'build_files/system_files/usr/bin'))}, "
+               "and elsewhere in the session's files those that begin with #!, are named as a script or may be executed; a "
+               "command written in a configuration file (sway/config, eww.yuck) or a script made at run time is not one of them")
+# feature 0009 R-57: what the rule on the starts of the widgets takes for granted, printed with its result
+STARTS_LIMIT = ("stated limit (feature 0009 R-57): the check sees that a widget starts a program detached, or one that it "
+                "takes for ending at once (WIDGET_SHORT and the session's scripts); of those scripts it reads only "
+                "launch, from the line that refuses to start without a runtime folder to its end")
 # expression functions whose result is made of their arguments (so the arguments are followed); any other is refused
 PURE_FUNCTIONS = EWW_FUNCTIONS - {"get_env"}
 
@@ -1781,14 +1798,84 @@ def lexical_problems(src):
     return out
 
 
+# ── a widget starts no application that its time limit stops (R-57) ──
+# The widget program runs a command attribute with `sh -c` and, at the widget's :timeout, stops the process it started: an
+# application that is that process, or that the shell waits for, ends there. The rule: a program that a command starts is
+# one that ends by itself at once (below), a script of the session, or is detached (`PROGRAM ... &`, or `setsid -f PROGRAM`).
+# The two scripts that start applications detach them: launch (launch_detach_problems), and apps, whose Popen is a
+# process of its own (test_apps.py and try-dock-start.sh judge what runs).
+WIDGET_SHORT = {"eww", "swaymsg", "wpctl", "makoctl", "playerctl", "brightnessctl", "ink-layout", "ink-scratch"}
+
+
+def sh_segments(src):
+    """The simple commands of a shell text, its substitutions included: (words, the operator that ends each)."""
+    toks, _, subs = sh_lex(src)
+    out = []
+    for t in [toks] + subs:
+        words, skip = [], False
+        for kind, val, dyn, line in t + [("op", "\n", False, 0)]:
+            if kind == "op" and val in SH_SPLIT:
+                out.append((words, val))
+                words, skip = [], False
+            elif kind == "op":
+                skip = True     # a redirection: its target is not a word of the command
+            elif skip:
+                skip = False
+            else:
+                words.append((val, dyn, line))
+    return out
+
+
+def widget_start_problems(command):
+    """Why a widget's command (an interpolation is the character \\1) could start an application that its limit stops."""
+    out = []
+    for words, end in sh_segments(command):
+        plain = [None if dyn or "\x01" in raw else sh_plain(raw) for raw, dyn, _ in words]
+        if not plain or end == "&" or plain[0] in WIDGET_SHORT or plain[:2] == ["setsid", "-f"] \
+                or words[0][0].startswith(SCRIPTS_HOME):
+            continue
+        shown = words[0][0].replace("\x01", "${...}")
+        out.append(f"[R-57] it starts {shown}, which is not a command that ends at once (WIDGET_SHORT) nor a script of the "
+                   "session, and is not detached (`... &`, or `setsid -f ...`): the widget's time limit would stop it")
+    return out
+
+
+# in scripts/launch, the refusal of R-54, after which stand the applications and nothing else
+LAUNCH_APPLICATIONS = "\nin_runtime true || exit 0\n"
+
+
+def launch_detach_problems(src):
+    """Why scripts/launch could start an application that is the process of the widget's command: after the refusal of
+    R-54, a command is `[NAME=value] exec setsid -f PROGRAM ...`, or `command -v PROGRAM` as a condition; nothing else."""
+    if src.count(LAUNCH_APPLICATIONS) != 1:
+        return ["[R-57] the line `in_runtime true || exit 0`, which stands before the applications, is not there once"]
+    out, depth = [], 0
+    for words, end in sh_segments(src.split(LAUNCH_APPLICATIONS)[1]):
+        plain = [None if dyn else sh_plain(raw) for raw, dyn, _ in words]
+        depth += (end == "(") - (end == ")")
+        pattern = depth < 0         # a `)` that no `(` opened ends the pattern of one of the lines of a `case`
+        depth = max(depth, 0)
+        if words and words[0][0] == "case" or pattern and len(words) == 1:
+            continue
+        while plain and (plain[0] in SH_KEYWORDS or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[0][0])):
+            plain, words = plain[1:], words[1:]
+        if plain and not (plain[:3] == ["exec", "setsid", "-f"] and len(plain) > 3 and plain[3]
+                          and not plain[3].startswith("-")) \
+                and not (plain[:2] == ["command", "-v"] and len(plain) == 3):
+            out.append(f"[R-57] {' '.join(w for w, _, _ in words)}: an application is started by `exec setsid -f PROGRAM`, "
+                       "so that it is not the process that the widget's time limit stops")
+    return out
+
+
 def scope_name(scope):
     return f"{'widget' if scope[0] == 'defwidget' else 'window' if scope[0] == 'defwindow' else 'top level'} " \
            f"{scope[1]}".rstrip()
 
 
-def yuck_shell_reasons(src, scripts, exceptions=(), pending=(), strict=True, real=False):
+def yuck_shell_reasons(src, scripts, exceptions=(), pending=(), strict=True, real=False, starts=False):
     """(reasons, pending notices, commands checked) for one eww.yuck source. `scripts` are the file names of
-    ~/.config/eww/scripts/; `real` adds the checks of the declarations and lists against the whole file."""
+    ~/.config/eww/scripts/; `real` adds the checks of the declarations and lists against the whole file; `starts`,
+    the rule of R-57 on what a command starts."""
     reasons, notices = [], []
     at = lambda pos: f"eww.yuck:{line_of(src, pos)}"  # noqa: E731
     try:
@@ -1944,6 +2031,10 @@ def yuck_shell_reasons(src, scripts, exceptions=(), pending=(), strict=True, rea
                     for word in re.findall(r"[A-Za-z0-9_.-]+", t):
                         if word in INPUT_PROGRAMS:
                             local.append(f"[R-38] the launcher starts the input program {word}")
+            if starts:
+                # the command as written when it is a string; else every string it can be (a condition's own included)
+                for t in sorted({split_string(v[1])[0]} if not is_form(v) and v[0] == "str" else set(lits)):
+                    local.extend(widget_start_problems(t))
             key = (scope, attr, raw)
             if key in pending:
                 used_pending.add(key)
@@ -2000,6 +2091,85 @@ def declaration_problems():
         if e[0] != "0008" or not e[4] <= FINDING_0008_READS:
             out.append(f"[R-30] the exception {e[1:4]} is not a workspace or output name of finding 0008")
     return out
+
+
+# ── the bytes of the session's scripts (R-56) ──
+# Threat model: a change to a script that a reviewer and this check read one way, and the program that runs it another.
+# The rules of this file judge a script's text, so its bytes must have one reading only. Refused in every script of the
+# session, whatever its language (so that the rule rests on no guess of the language), with no way to allow one:
+#   - a coding line, which makes Python decode the file by it (`raw_unicode_escape` turns \u000a in a comment into a line
+#     feed, and what follows runs), utf-8 included: what Python takes for one, on either of its first two lines, a form
+#     feed before the comment included. Python passes over the second line when the first holds code; this rule does not;
+#   - a carriage return, which Python ends a line at (the shell does not), and which a first line gives to the kernel;
+#   - a null character, which the shell drops (e<null>val is eval);
+#   - a byte order mark, which Python drops and the kernel does not (the first line is then no longer read);
+#   - a byte that is not valid UTF-8: the check cannot decode it, so what it would judge is not what is there.
+# Python's own rule (PEP 263, tokenize.cookie_re), on bytes; its `[ \t\f]*` holds the form feed
+CODING_LINE = re.compile(rb"[ \t\f]*#.*?coding[:=][ \t]*[-_.a-zA-Z0-9]+")
+CR, NUL, BOM = b"\r", b"\0", b"\xef\xbb\xbf"
+SESSION_FILES = "build_files/system_files"
+# the folders whose every file is a script of the session; elsewhere, a file that begins like a script, is named as one
+# or may be executed
+SESSION_SCRIPT_DIRS = (SKEL + "/eww/scripts", SESSION_FILES + "/usr/bin")
+SCRIPT_NAMES = (".sh", ".bash", ".fish", ".py")
+
+
+def script_byte_problems(data):
+    """Why the program that runs a script (its bytes, `data`) could read something else than this check does."""
+    out = []
+
+    def line(at):
+        return data.count(b"\n", 0, at) + 1
+
+    if data.startswith(BOM):
+        out.append("[R-56] line 1: a byte order mark, which Python drops and the kernel does not")
+    for n, text in enumerate(data.split(b"\n")[:2], 1):
+        if CODING_LINE.match(text.removeprefix(BOM) if n == 1 else text):
+            out.append(f"[R-56] line {n}: a coding line, by which Python decodes the script otherwise than this check "
+                       "(utf-8 is what it takes without one)")
+    if CR in data:
+        out.append(f"[R-56] line {line(data.index(CR))}: a carriage return, which ends a line for Python and not for the "
+                   "shell")
+    if NUL in data:
+        out.append(f"[R-56] line {line(data.index(NUL))}: a null character, which the shell drops")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        out.append(f"[R-56] line {line(e.start)}: a byte that is not valid UTF-8 (0x{data[e.start]:02x}), which this check "
+                   "cannot read")
+    return out
+
+
+def session_scripts(root):
+    """The scripts of the session, as paths from `root`: see SESSION_SCRIPT_DIRS. A link to a folder counts as one, so
+    that it is refused: what it leads to is not read."""
+    out = []
+    for dirpath, dirs, files in os.walk(os.path.join(root, SESSION_FILES)):
+        out += [os.path.relpath(p, root) for p in (os.path.join(dirpath, d) for d in dirs) if os.path.islink(p)]
+        whole = os.path.relpath(dirpath, root).startswith(SESSION_SCRIPT_DIRS)
+        for f in files:
+            path = os.path.join(dirpath, f)
+            if not whole and not f.endswith(SCRIPT_NAMES):
+                if not os.path.isfile(path):
+                    continue
+                with open(path, "rb") as fh:
+                    if b"#!" not in fh.read(8) and not os.stat(path).st_mode & 0o111:   # `#!` after a byte order mark too
+                        continue
+            out.append(os.path.relpath(path, root))
+    return sorted(out)
+
+
+def session_script_problems(root):
+    """(the scripts read, why one of them could be read otherwise by the program that runs it)."""
+    files, out = session_scripts(root), []
+    for rel in files:
+        path = os.path.join(root, rel)
+        if not os.path.isfile(path):
+            out.append(f"{rel}: [R-56] not a regular file: the check cannot read it")
+            continue
+        with open(path, "rb") as fh:
+            out += [f"{rel}: {p}" for p in script_byte_problems(fh.read())]
+    return files, out
 
 
 # ── the launcher's scripts (R-31, R-38) ──
@@ -2541,8 +2711,9 @@ def py_start_problems(tree, parents, own):
     def own_file_spelling(e, head=False, seen=None):
         """How the value `e` spells the script's own file, or None (rule 7): a string that is a path ending with its name
         (the bare name too in the program's place, `head`, or as a piece of a longer expression), `__file__`, sys.argv
-        whole, sliced from its start or read at an index that is not a positive number written there, or a name that an
-        assignment anywhere in the script gives such a value (`seen`: the names already followed, each one once)."""
+        whole, sliced from its start or with a step, or read at an index that is not a positive number written there, or
+        a name that an assignment anywhere in the script gives such a value (`seen`: the names already followed, each
+        one once)."""
         seen = set() if seen is None else seen
         for n in ast.walk(e):
             if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.rsplit("/", 1)[-1] == own \
@@ -2555,7 +2726,7 @@ def py_start_problems(tree, parents, own):
                 p = parents.get(n)
                 i = p.slice if isinstance(p, ast.Subscript) and p.value is n else None
                 if isinstance(i, ast.Slice):
-                    i = i.lower
+                    i = i.lower if i.step is None else None     # [1::-1] goes back to the first word
                 if not (isinstance(i, ast.Constant) and type(i.value) is int and i.value > 0):
                     return "sys.argv, whose first word is the script's own path"
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in seen:
@@ -2964,24 +3135,17 @@ def sh_segment_problems(words):
 def sh_launcher_problems(src):
     """Why a shell script of the launcher could hand a value built at run time to a shell or to the window manager,
     or start an input program."""
-    toks, _, subs = sh_lex(src)
-    probs = []
-    for t in [toks] + subs:
-        words, skip = [], False
-        for kind, val, dyn, line in t + [("op", "\n", False, 0)]:
-            if kind == "op" and val in SH_SPLIT:
-                probs += sh_segment_problems(words)
-                words, skip = [], False
-            elif kind == "op":
-                skip = True   # a redirection: its target is not a word of the command
-            elif skip:
-                skip = False
-            else:
-                words.append((val, dyn, line))
-    return list(dict.fromkeys(probs))
+    return list(dict.fromkeys(p for words, _ in sh_segments(src) for p in sh_segment_problems(words)))
 
 
-def launcher_script_problems(src, own):
+def launcher_script_problems(data, own):
+    """Why a script of the launcher is refused, from its bytes (a text is taken as its UTF-8 bytes): nothing else is
+    judged once its bytes can be read in two ways (R-56)."""
+    data = data.encode("utf-8") if isinstance(data, str) else data
+    probs = script_byte_problems(data)
+    if probs:
+        return probs
+    src = data.decode("utf-8")
     first = src.split("\n", 1)[0]
     if re.match(r"#!\s*/\S*python3?(\s|$)", first):
         probs = [] if first == PY_FIRST_LINE else [
@@ -3256,6 +3420,13 @@ PY_REASON_TESTS = [(f"own file: {case}", "[R-55]", text) for case, text in [
     ("a variable in place of an argument list", own_case("me = __file__", "again = me", "subprocess.run(again)")),
     ("its path as text, written in the script", own_case(f'run_quiet(["gtk-launch", "--", "{OWN_PATH}"])')),
     ("its path as text, from sys.argv", own_case('run_quiet(["gtk-launch", "--", sys.argv[0]])', imports="import sys\n")),
+    # the forms that the re-check T-23 found without a case (plan 0009 T-24), each as text, so refused by R-55 alone
+    ("sys.argv read from its end", own_case('run_quiet(["gtk-launch", "--", sys.argv[-1]])', imports="import sys\n")),
+    ("sys.argv sliced backwards from a later word", own_case('run_quiet(["gtk-launch", "--", sys.argv[1::-1][1]])',
+                                                             imports="import sys\n")),
+    ("an augmented assignment that adds it", own_case('me = ""', "me += __file__", 'run_quiet(["gtk-launch", "--", me])')),
+    ("its bare name in a longer expression", own_case('home = os.path.expanduser("~/.config/eww/scripts/")',
+                                                      'run_quiet(["gtk-launch", "--", home + "apps"])')),
 ]] + [
     # finding L-1 of the re-check T-20: the third sub-rule judged the file name in the own path of a start; since R-55 no
     # name is accepted there, the script's own no more than another script's
@@ -3693,6 +3864,97 @@ SHELL_SELF_TESTS = [
 ]
 
 
+def coded(line, at=1):
+    """The launcher's script with a line put after its first `at` lines."""
+    lines = SELF_TEST_PY.split("\n")
+    return "\n".join(lines[:at] + [line] + lines[at:]).encode()
+
+
+HIDDEN = b"# \\u000aimport os; os.system('touch M')"
+# R-56, on the launcher's script in Python and in shell: (case, what the reason must hold or None when it is accepted, bytes)
+SCRIPT_BYTE_TESTS = [
+    ("python: a coding line that decodes escapes", "a coding line",
+     SELF_TEST_PY.encode().replace(b"-I\n", b"-I\n# coding: raw_unicode_escape\n" + HIDDEN + b"\n", 1)),
+    ("python: unicode_escape", "a coding line", coded("# -*- coding: unicode_escape -*-")),
+    ("python: utf-7", "a coding line", coded("# coding: utf-7")),
+    ("python: utf-7 by its alias", "a coding line", coded("#coding=U7")),
+    ("python: an editor's line", "a coding line", coded("# vim: set fileencoding=utf-7 :")),
+    ("python: utf-8, which changes nothing", "a coding line", coded("# coding: utf-8")),
+    ("python: a form feed before the comment", "a coding line", coded("\f# coding: utf-7")),
+    ("python: blanks before the comment", "a coding line", coded(" \t \f# coding:\tutf-7")),
+    ("python: a coding line first", "line 1: a coding line", coded("# coding: utf-7", 0)),
+    ("python: on the first line itself", "line 1: a coding line",
+     SELF_TEST_PY.encode().replace(b"-I\n", b"-I # coding: utf-7\n", 1)),
+    ("python: a carriage return that ends the first line", "line 1: a carriage return",
+     SELF_TEST_PY.encode().replace(b"-I\n", b"-I\r\n", 1)),
+    ("python: a carriage return that ends a comment", "a carriage return",
+     SELF_TEST_PY.encode() + b"# \rimport os\n"),
+    ("python: a carriage return in a string", "a carriage return", SELF_TEST_PY.encode() + b'"""\r"""\n'),
+    ("python: a null character", "a null character", SELF_TEST_PY.encode() + b"# \0\n"),
+    ("python: a byte order mark", "a byte order mark", b"\xef\xbb\xbf" + SELF_TEST_PY.encode()),
+    ("python: a coding line after a byte order mark", "a coding line", b"\xef\xbb\xbf# coding: utf-8\n"),
+    ("python: a byte that is not UTF-8", "not valid UTF-8 (0xe9)", SELF_TEST_PY.encode() + b"# \xe9t\xe9\n"),
+    ("python: a coding line on the third line, which Python passes over", None, coded("# coding: utf-7", 2)),
+    ("python: the word without a name after it", None, coded("# the coding of the list: see below")),
+    ("python: text that is not ASCII, in UTF-8", None, coded("# d\u00e9j\u00e0 \u2500 \U0001f98a")),
+    ("shell: a null inside a word", "a null character", SELF_TEST_SH.encode() + b'e\0val "$1"\n'),
+    ("shell: a null after the first line's program", "line 1: a null character",
+     SELF_TEST_SH.encode().replace(b"bash\n", b"bash\0\n", 1)),
+    ("shell: a carriage return that ends a comment for one reader only", "a carriage return",
+     SELF_TEST_SH.encode() + b"# x \r: '\neval \"$1\"\n# '\n"),
+    ("shell: a carriage return at the end of a line", "a carriage return", SELF_TEST_SH.encode() + b"exit 0\r\n"),
+    ("shell: a coding line", "a coding line", SELF_TEST_SH.encode().replace(b"bash\n", b"bash\n# coding: utf-7\n", 1)),
+    ("shell: a byte order mark", "a byte order mark", b"\xef\xbb\xbf" + SELF_TEST_SH.encode()),
+    ("shell: a byte that is not UTF-8", "not valid UTF-8 (0xff)", SELF_TEST_SH.encode() + b": \xff\n"),
+    ("shell: text that is not ASCII, in UTF-8", None, SELF_TEST_SH.encode() + "# d\u00e9j\u00e0\n".encode()),
+]
+# R-57, on a widget's command and on scripts/launch: (case, whether the check must fail on it, kind of text, text)
+SELF_TEST_LAUNCH = """#!/bin/bash
+case "${1:-}" in
+    browser | terminal) ;;
+    launcher) exec ~/.config/eww/scripts/dash toggle launcher ;;
+    *) exit 1 ;;
+esac
+in_runtime true || exit 0
+case "$1" in
+    browser)  if command -v firefox >/dev/null; then exec setsid -f firefox; else exec setsid -f flatpak run org.mozilla.firefox; fi ;;
+    terminal) exec setsid -f alacritty ;;
+    settings) XDG_CURRENT_DESKTOP=GNOME exec setsid -f gnome-control-center ;;
+esac
+"""
+START_WIDGET = '(defwidget app [label cmd] (button :onclick "eww close quick; ${cmd} &" label)) (defwindow w (app :cmd "thunar"))'
+START_SELF_TESTS = [
+    ("a program detached by &", False, "yuck", START_WIDGET),
+    ("the same, not detached", True, "yuck", START_WIDGET.replace("${cmd} &", "${cmd}")),
+    ("a program after its own &", True, "yuck", '(defwidget a [] (button :onclick "eww close quick & thunar" "x"))'),
+    ("a program that the shell waits for", True, "yuck", '(defwidget a [] (button :onclick "thunar & wait" "x"))'),
+    ("a program taken by exec", True, "yuck", '(defwidget a [] (button :onclick "exec thunar" "x"))'),
+    ("a program by setsid -f", False, "yuck", '(defwidget a [] (button :onclick "setsid -f thunar" "x"))'),
+    ("a program by setsid alone", True, "yuck", '(defwidget a [] (button :onclick "setsid thunar" "x"))'),
+    ("a program in one branch of a choice", True, "yuck",
+     '(defwidget a [b] (button :onclick {b ? "~/.config/eww/scripts/launch x" : "thunar"} "x"))'),
+    ("a program through a parameter", True, "yuck",
+     '(defwidget a [cmd] (button :onclick cmd "x")) (defwindow w (a :cmd "thunar"))'),
+    ("a script through a parameter", False, "yuck",
+     '(defwidget a [cmd] (button :onclick cmd "x")) (defwindow w (a :cmd "~/.config/eww/scripts/launch files"))'),
+    ("a program that ends at once", False, "yuck", '(defwidget a [] (button :onclick "playerctl next; eww poll nt" "x"))'),
+    ("launch as written", False, "launch", SELF_TEST_LAUNCH),
+    ("an application in launch's place", True, "launch", SELF_TEST_LAUNCH.replace("exec setsid -f alacritty", "exec alacritty")),
+    ("an application that launch waits for", True, "launch", SELF_TEST_LAUNCH.replace("exec setsid -f alacritty", "alacritty")),
+    ("setsid without -f, which keeps the process", True, "launch",
+     SELF_TEST_LAUNCH.replace("exec setsid -f alacritty", "exec setsid alacritty")),
+    ("setsid that waits", True, "launch", SELF_TEST_LAUNCH.replace("setsid -f alacritty", "setsid -f -w alacritty")),
+    ("an application in a subshell that launch waits for", True, "launch",
+     SELF_TEST_LAUNCH.replace("exec setsid -f alacritty", "(alacritty)")),
+    ("an application in a substitution", True, "launch",
+     SELF_TEST_LAUNCH.replace("exec setsid -f alacritty", 'exec setsid -f echo "$(alacritty)"')),
+    ("the fallback of the browser", True, "launch", SELF_TEST_LAUNCH.replace("exec setsid -f flatpak", "exec flatpak")),
+    ("an application with a variable of its own", True, "launch",
+     SELF_TEST_LAUNCH.replace("exec setsid -f gnome-control-center", "exec gnome-control-center")),
+    ("an application before the refusal of R-54", True, "launch", SELF_TEST_LAUNCH.replace("in_runtime true || exit 0\n", "")),
+]
+
+
 # finding L-c of the re-check T-16: the verification of the allow lists on the running Python (py_declaration_problems),
 # shown to fail on lists that hold what it must refuse: (case, module names, built-in names)
 DECLARATION_SELF_TESTS = [
@@ -3734,17 +3996,31 @@ def cmd_shell_commands(root, strict):
         got = launcher_script_problems(text, "apps")
         if not any(reason in p for p in got):
             err(f"self-test python '{case}': the check missed it (no reason holds {reason!r}: {'; '.join(got)})")
+    for case, reason, data in SCRIPT_BYTE_TESTS:
+        got = launcher_script_problems(data, "apps")
+        if (not got) if reason else got:
+            err(f"self-test bytes '{case}': the check {'missed it' if reason else 'refused it'} ({'; '.join(got)})")
+        elif reason and not any(p.startswith("[R-56]") and reason in p for p in got):
+            err(f"self-test bytes '{case}': the check missed it (no reason holds {reason!r}: {'; '.join(got)})")
+    for case, must_fail, kind, text in START_SELF_TESTS:
+        got = launch_detach_problems(text) if kind == "launch" else \
+            yuck_shell_reasons(SELF_TEST_HEAD + text, SELF_TEST_SCRIPTS, starts=True)[0]
+        if bool(got) != must_fail or must_fail and not any("[R-57]" in p for p in got):
+            err(f"self-test start '{case}': the check {'missed it' if must_fail else 'refused it'} ({'; '.join(got)})")
     for case, module_names, builtin_names in DECLARATION_SELF_TESTS:
         if not py_declaration_problems(module_names, builtin_names):
             err(f"self-test declaration '{case}': the verification of the allow lists missed it")
     if errors:
         finish("")
+    session, problems = session_script_problems(root)
+    for p in problems:
+        err(p)
     scripts_dir = os.path.join(root, SCRIPTS_DIR)
     scripts = {f for f in os.listdir(scripts_dir) if os.path.isfile(os.path.join(scripts_dir, f))} \
         if os.path.isdir(scripts_dir) else set()
     try:
         reasons, notices, count = yuck_shell_reasons(read(root, EWW + "/eww.yuck"), scripts, EXCEPTIONS,
-                                                     [tuple(p) for p in PENDING_T3], strict, real=True)
+                                                     [tuple(p) for p in PENDING_T3], strict, real=True, starts=True)
     except (YuckError, ExprError, RecursionError) as e:
         reasons, notices, count = [f"eww.yuck: {e}"], [], 0
     for r in reasons:
@@ -3753,17 +4029,25 @@ def cmd_shell_commands(root, strict):
         if s not in scripts:
             err(f"scripts/{s}: [R-31] a script of the launcher is missing")
             continue
-        for p in launcher_script_problems(read(root, f"{SCRIPTS_DIR}/{s}"), s):
+        with open(os.path.join(scripts_dir, s), "rb") as fh:
+            data = fh.read()
+        probs = launcher_script_problems(data, s)
+        if s == "launch" and not script_byte_problems(data):
+            probs += launch_detach_problems(data.decode("utf-8"))
+        for p in probs:
             err(f"scripts/{s}: {p}")
     for n in notices:
         print(f"  PENDING (plan 0009 T-3, refused with --strict): {n}")
     print(f"  {STATED_LIMIT}")
-    print(f"  {OWN_PATH_LIMIT}")
-    finish(f"{len(SHELL_SELF_TESTS) + len(PY_REASON_TESTS) + len(DECLARATION_SELF_TESTS)} self-test cases judged right; none of the {count} commands of eww.yuck holds a "
+    for limit in (OWN_PATH_LIMIT, BYTES_LIMIT, STARTS_LIMIT):
+        print(f"  {limit}")
+    tests = (SHELL_SELF_TESTS, PY_REASON_TESTS, SCRIPT_BYTE_TESTS, START_SELF_TESTS, DECLARATION_SELF_TESTS)
+    finish(f"{sum(map(len, tests))} self-test cases judged right; the {len(session)} scripts of the session have one "
+           f"reading; none of the {count} commands of eww.yuck holds a "
            f"placeholder or reads more than the declared fields ({len(EXCEPTIONS)} commands of finding 0008 excepted"
            f"{f', {len(notices)} pending reasons for plan 0009 T-3' if notices else ''}), and the launcher's scripts "
            f"({', '.join(LAUNCHER_SCRIPTS)}) hand no value built at run time to a shell or to the window manager, start no "
-           "input program, and the Python one does not start itself")
+           "input program, and the Python one does not start itself; no widget starts an application its time limit stops")
 
 
 # ── 18. no shell arithmetic on another program's output that was not checked to be digits (feature 0009 R-46) ──
@@ -4396,7 +4680,9 @@ def cmd_arithmetic(root):
     if not files:
         err("no shell script found under " + ", ".join(ARITH_DIRS))
     for rel in files:
-        for p in sh_arith_problems(read(root, rel)):
+        with open(os.path.join(root, rel), "rb") as fh:
+            data = fh.read()
+        for p in script_byte_problems(data) or sh_arith_problems(data.decode("utf-8")):
             err(f"{rel}: {p}")
     print("  stated limit (feature 0009 R-46): the rule follows assignments, `read`, the guards and arithmetic by their "
           "place in each file; it does not follow a value across files or through the environment, and it does not "

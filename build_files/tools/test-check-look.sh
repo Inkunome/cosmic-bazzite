@@ -18,7 +18,9 @@
 # plan 0009 T-15: launcher-static-forms (R-31, finding M-2 of the re-check T-12: every form the re-check passed, and the
 # others of their class, made in the real scripts/apps; OLD_CHECK=<check-look.py> also runs each with that copy of the
 # check, which must accept it, to see the case fail on the check before T-15). Added by plan 0009 T-22:
-# launcher-never-starts-itself (R-55, and the isolated mode of the launcher's first line).
+# launcher-never-starts-itself (R-55, and the isolated mode of the launcher's first line). Added by plan 0009 T-24:
+# scripts-read-as-they-run (R-56) and dock-starts-detached (R-57); OLD_CHECK_T24=<check-look.py of 40299af> also runs
+# with that copy the forms marked `old`, which it must accept.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -275,15 +277,15 @@ edit "$(S dash)" 'swaymsg -q mode default
 check converted
 refused "scripts/dash hands the window manager a value" 'scripts/dash: \[R-31\] line [0-9]+: hands the window manager a value built at run time'
 fresh_converted
-edit "$(S launch)" '    files)    exec thunar ;;' '    files)    exec bash -c "thunar $2" ;;'
+edit "$(S launch)" '    files)    exec setsid -f thunar ;;' '    files)    exec bash -c "thunar $2" ;;'
 check converted
 refused "scripts/launch starts bash -c with a string built at run time" 'scripts/launch: \[R-31\] line [0-9]+: starts a shell with a command string built at run time'
 fresh_converted
-edit "$(S launch)" '    files)    exec thunar ;;' '    files)    echo "$2" | sh ;;'
+edit "$(S launch)" '    files)    exec setsid -f thunar ;;' '    files)    echo "$2" | sh ;;'
 check converted
 refused "scripts/launch pipes a value into a shell" 'scripts/launch: \[R-31\] line [0-9]+: starts a shell that reads its script'
 fresh_converted
-edit "$(S launch)" '    files)    exec thunar ;;' "    files)    sh -c 'thunar \"\$1\"' sh \"\$2\" ;;"
+edit "$(S launch)" '    files)    exec setsid -f thunar ;;' "    files)    exec setsid -f sh -c 'thunar \"\$1\"' sh \"\$2\" ;;"
 check converted
 accepted "scripts/launch starts sh -c with a fixed script that takes the value as \$1"
 
@@ -352,6 +354,33 @@ broken '        how = own_file_in_start(c)' '        how = None' \
     "the script's own file in no start" "python 'own file: its path as text, from sys\.argv'"
 broken '        probs = [] if first == PY_FIRST_LINE else [' '        probs = [] if True else [' \
     "the first line, exactly" "python 'a first line without the isolated mode'"
+# plan 0009 T-24: the spellings of R-55 that the re-check T-23 found without a case, R-56 and R-57
+broken '                if not (isinstance(i, ast.Constant) and type(i.value) is int and i.value > 0):' \
+    '                if isinstance(i, ast.Constant) and i.value == 0 or i is None:' \
+    "sys.argv read at anything but a positive number" "python 'own file: sys\.argv read from its end'"
+broken 'i = i.lower if i.step is None else None ' 'i = i.lower ' \
+    "sys.argv sliced with a step" "python 'own file: sys\.argv sliced backwards from a later word'"
+broken '(ast.Assign, ast.AugAssign, ast.AnnAssign, ast.NamedExpr)' '(ast.Assign, ast.AnnAssign, ast.NamedExpr)' \
+    "an augmented assignment" "python 'own file: an augmented assignment that adds it'"
+broken 'and ("/" in n.value or head or n is not e):' 'and ("/" in n.value or head):' \
+    "the bare name in a longer expression" "python 'own file: its bare name in a longer expression'"
+broken '        if CODING_LINE.match(' '        if False and CODING_LINE.match(' \
+    "a coding line" "bytes 'python: a coding line that decodes escapes'"
+broken 'CODING_LINE = re.compile(rb"[ \t\f]*#' 'CODING_LINE = re.compile(rb"[ \t]*#' \
+    "a form feed before a coding line" "bytes 'python: a form feed before the comment'"
+broken 'data.split(b"\n")[:2], 1)' 'data.split(b"\n")[1:2], 2)' \
+    "a coding line on the first line" "bytes 'python: a coding line first'"
+broken '    if CR in data:' '    if False:' "a carriage return" "bytes 'python: a carriage return that ends the first line'"
+broken '    if NUL in data:' '    if False:' "a null character" "bytes 'shell: a null inside a word'"
+broken '    if data.startswith(BOM):' '    if False:' "a byte order mark" "bytes 'python: a byte order mark'"
+broken '        if not plain or end == "&" or' '        if not plain or end in ("&", "\n") or' \
+    "a program followed by another command" "start 'a program after its own &'" 
+broken 'or plain[:2] == ["setsid", "-f"]' 'or plain[:1] == ["setsid"]' "setsid -f of a widget" "start 'a program by setsid alone'"
+broken 'and not plain[3].startswith("-")) ' ') ' "no other option of setsid in launch" "start 'setsid that waits'"
+broken '        pattern = depth < 0 ' '        pattern = end == ")" ' "a subshell of launch" \
+    "start 'an application in a subshell that launch waits for'"
+broken '    if src.count(LAUNCH_APPLICATIONS) != 1:' '    if LAUNCH_APPLICATIONS not in src: return []
+    if False:' "the refusal of R-54 before the applications" "start 'an application before the refusal of R-54'"
 # the window-manager mistake again, for the case below
 cp "$tmp/tools/converted.py" "$tmp/tools/broken.py"
 edit "$tmp/tools/broken.py" '        if name in WM_COMMANDS and any(d for _, d, _ in words[j + 1:]):' '        if False:'
@@ -708,6 +737,91 @@ for line in '#!/usr/bin/python3' '#!/usr/bin/python3 -E' '#!/usr/bin/python3 -I 
         if ((rc == 0)); then ok "the check of OLD_CHECK_T22 accepted it: $line"; else no "the check of OLD_CHECK_T22 refused it already: $line"; fi
     fi
 done
+
+case_ scripts-read-as-they-run
+# R-56 (plan 0009 T-24): each form is made, in bytes, in a real script of the session; the check must refuse it naming
+# R-56, the script and the line. The first is the reproduction F-1 of the re-check T-23.
+if [[ -n ${OLD_CHECK_T24:-} ]]; then cp "$OLD_CHECK_T24" "$tmp/tools/old.py"; fi
+# byte_form old|- WHAT FILE OLD NEW PATTERN: the first OLD of FILE (from system_files) becomes NEW, both with Python's
+# escapes for the bytes the shell cannot hold
+SYS=build_files/system_files
+byte_form() {
+    local old=$1 what=$2 file=$3 pattern=$6
+    fresh_converted
+    if [[ ! -e $tmp/r/$SYS/$file ]]; then mkdir -p "$(dirname "$tmp/r/$SYS/$file")"; cp "$root/$SYS/$file" "$tmp/r/$SYS/$file"; fi
+    python3 -I -c 'import sys
+p = sys.argv[1]
+old, new = (a.encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1") for a in sys.argv[2:4])
+s = open(p, "rb").read()
+if old not in s: sys.exit(f"test-check-look: {old!r} is not in {p}")
+open(p, "wb").write(s.replace(old, new, 1))' "$tmp/r/$SYS/$file" "$4" "$5" || no "the edit above could not be made"
+    check converted --strict
+    refused "$file: $what" "$file: \[R-56\] $pattern"
+    if [[ $old == old && -n ${OLD_CHECK_T24:-} ]]; then
+        check old --strict
+        if ((rc == 0)); then ok "the check of OLD_CHECK_T24 accepted it: $what"
+        else no "the check of OLD_CHECK_T24 refused it already: $what"; fi
+    fi
+}
+E=etc/skel/.config/eww/scripts
+HIDES="import os; os.system('echo SHELL-STARTED')"
+# the reproduction whole: the script in ASCII only, so that the coding line can read it, and it runs the hidden line
+fresh_converted
+python3 -I -c 'import sys
+p, hidden = sys.argv[1:3]
+s = "".join(c if ord(c) < 128 else "-" for c in open(p, encoding="utf-8").read())
+s = s.replace("-I\n", "-I\n# coding: raw_unicode_escape\n", 1)
+s = s.replace("import configparser\n", "# \\u000a" + hidden + "\nimport configparser\n", 1)
+open(p, "w", encoding="ascii").write(s)' "$(S apps)" "$HIDES; raise SystemExit"
+if [[ $(HOME="$tmp" "$(S apps)" x 2>/dev/null) == SHELL-STARTED ]]; then ok "the reproduction runs its hidden line"; else no "the reproduction does not run its hidden line, so it shows nothing"; fi
+check converted --strict
+refused "F-1: a coding line that hides a start in a comment" 'scripts/apps: \[R-56\] line 2: a coding line'
+if [[ -n ${OLD_CHECK_T24:-} ]]; then
+    check old --strict
+    if ((rc == 0)); then ok "the check of OLD_CHECK_T24 accepted it: F-1"; else no "the check of OLD_CHECK_T24 refused it already: F-1"; fi
+fi
+byte_form old "a coding line, utf-8" $E/apps '-I\n' '-I\n# coding: utf-8\n' 'line 2: a coding line'
+byte_form old "a coding line after a form feed" $E/apps '-I\n' '-I\n\f# -*- coding: utf-8 -*-\n' 'line 2: a coding line'
+byte_form old "a carriage return that ends the first line (F-3)" $E/apps '-I\n' '-I\r\n' 'line 1: a carriage return'
+byte_form old "a carriage return in a comment" $E/apps '-I\n' '-I\n# x\r# y\n' 'line 2: a carriage return'
+byte_form - "a null" $E/apps '-I\n' '-I\n# \0\n' 'line 2: a null character'
+byte_form - "a byte order mark" $E/apps '#!' '\xef\xbb\xbf#!' 'line 1: a byte order mark'
+byte_form old "a null inside eval (F-2)" $E/launch 'in_runtime true ||' 'e\0val "$2"\nin_runtime true ||' 'line [0-9]+: a null character'
+byte_form old "a carriage return that hides eval (F-2)" $E/dash 'got=0\n' "# x \\r: '\\neval \"\$1\"\\n# '\\ngot=0\\n" 'line [0-9]+: a carriage return'
+# the session's other scripts, which only this rule reads
+byte_form old "a null" $E/audio '#!/bin/bash\n' '#!/bin/bash\ne\0val "$1"\n' 'line 2: a null character'
+byte_form old "a null at the end of the first line" $E/audio '#!/bin/bash\n' '#!/bin/bash\0\n' 'line 1: a null character'
+byte_form old "a byte that is not UTF-8" $E/power '#!/bin/bash\n' '#!/bin/bash\n# \xff\n' 'line 2: a byte that is not valid UTF-8 \(0xff\)'
+byte_form old "a coding line" $E/privacy 'python3\n' 'python3\n#coding=utf-7\n' 'line 2: a coding line'
+byte_form old "a carriage return" usr/bin/ink-sync '#!/bin/bash\n' '#!/bin/bash\n: \r\n' 'line 2: a carriage return'
+byte_form old "a coding line" usr/bin/ink-lock 'python3\n' 'python3\n# coding: utf-7\n' 'line 2: a coding line'
+byte_form old "a carriage return in a file that only its name says a script" etc/profile.d/ink-ssh.sh '\n' '\r\n' 'line 1: a carriage return'
+fresh_converted
+ln -s nowhere "$(S extra)"
+check converted
+refused "a link that leads nowhere" 'scripts/extra: \[R-56\] not a regular file'
+fresh_converted
+mkdir -p "$tmp/elsewhere"
+ln -s "$tmp/elsewhere" "$tmp/r/$SYS/etc/more"
+check converted
+refused "a link to a folder, which the check does not enter" 'etc/more: \[R-56\] not a regular file'
+
+case_ dock-starts-detached
+# R-57 (plan 0009 T-24): an application started as the process of a widget's command, which its time limit stops
+start_form() {   # start_form WHAT FILE OLD NEW PATTERN
+    fresh_converted
+    edit "$2" "$3" "$4"
+    check converted --strict
+    refused "$1" "$5"
+    if [[ -n ${OLD_CHECK_T24:-} ]]; then
+        check old --strict
+        if ((rc == 0)); then ok "the check of OLD_CHECK_T24 accepted it: $1"; else no "the check of OLD_CHECK_T24 refused it already: $1"; fi
+    fi
+}
+start_form "launch: the terminal in its place, as shipped before" "$(S launch)" 'exec setsid -f alacritty' 'exec alacritty' 'scripts/launch: \[R-57\] exec alacritty: '
+start_form "launch: the browser's fallback in its place" "$(S launch)" 'exec setsid -f flatpak' 'exec flatpak' 'scripts/launch: \[R-57\] exec flatpak run'
+start_form "eww.yuck: the quick settings' applications without &" "$(Y)" '${cmd} &' '${cmd}' 'in widget app: \[R-57\] it starts \$\{\.\.\.\}'
+start_form "eww.yuck: the dock starts a program itself" "$(Y)" '{builtin ? "~/.config/eww/scripts/launch ${id}" :' '{builtin ? "alacritty" :' 'in widget dock-item: \[R-57\] it starts alacritty'
 
 case_ ffi-declaration
 # finding L-4 of the re-check T-7: the foreign-function exception holds types only in a symbol's declaration
