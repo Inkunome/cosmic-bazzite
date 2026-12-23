@@ -7,7 +7,6 @@ set -ouex pipefail
 COPRS=(
     varlad/zellij
     swayfx/swayfx
-    leloubil/wl-clip-persist
 )
 
 ### Install packages
@@ -23,7 +22,6 @@ dnf5 install -y --setopt=install_weak_deps=False \
     ibm-plex-sans-fonts \
     ibm-plex-mono-fonts \
     zellij \
-    wl-clip-persist \
     swayfx \
     gtk-layer-shell \
     libdbusmenu-gtk3 \
