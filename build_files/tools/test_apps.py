@@ -1114,8 +1114,8 @@ class Search(Base):
 
     def test_what_the_removal_of_a_writable_file_leaves(self):
         """R-54 (plan 0009 T-22): the two cases a command cannot be made to meet at will, on the script's functions: a
-        file that another command replaced after it was opened (the new file, whose lock may be held, stays, and the
-        name is opened again), and a file of another user (left, and not used)."""
+        file that another command replaced or removed after it was opened (a new file, whose lock may be held, stays,
+        and the name is opened again), and a file of another user (left, and not used)."""
         mod = load_module()
         run = self.e.env["XDG_RUNTIME_DIR"]
         path = os.path.join(run, "zqx-file")
@@ -1135,6 +1135,14 @@ class Search(Base):
         new = create()
         self.assertTrue(mod.remove_writable(dfd, "zqx-file", fd, st))
         self.assertEqual(os.lstat(path).st_ino, new)
+        # the name gone meanwhile (another command removed the same file first): it is to be opened again
+        # (plan 0009 T-24, a mutation survivor of the re-check T-23)
+        held = os.open(path, os.O_RDWR)
+        self.addCleanup(os.close, held)
+        os.unlink(path)
+        self.assertTrue(mod.remove_writable(dfd, "zqx-file", held, os.fstat(held)))
+        self.assertFalse(os.path.lexists(path))
+        new = create()
         with unittest.mock.patch.object(mod.os, "getuid", return_value=os.getuid() + 1):
             self.assertIsNone(mod.runtime_file(dfd, "zqx-file"))
         self.assertEqual(os.lstat(path).st_ino, new)

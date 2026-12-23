@@ -44,6 +44,12 @@
 #                     an ink-dash.lock.reap that its group or others may write to (left by an earlier version): the
 #                     file is created again, private, the lock removed and the launcher opened; a link, a folder, a
 #                     pipe, a file in use and a file of another user stay as they are (DASH=<file> as above)
+#                     since plan 0009 T-24 (the mutation survivors of the re-check T-23): a private removal file is kept, a
+#                     file put in the place of the one opened is kept, and the other user's file is one that others may
+#                     write to
+#   launch-applications (feature 0009 R-57, plan 0009 T-24) `launch` ends at once and leaves each application running in a
+#                     session of its own, outside its caller's process group; the browser falls back to its Flatpak; the
+#                     settings are given the desktop's name they need (LAUNCH=<file> runs the case with another copy)
 #   rt-open-restores  (plan 0009 T-22, finding L-4 of the re-check T-20) rt_open goes back to the folder it was called in
 #                     and keeps the mask, whether it opened the file or not
 #   dash-lock-runtime (feature 0009 R-53) `dash` creates the lock of the session's commands only in the runtime folder,
@@ -84,6 +90,7 @@ GUARD=${GUARD:-$root/build_files/system_files/etc/skel/.config/eww/scripts/ewwgu
 PANIC=${PANIC:-$root/build_files/system_files/etc/skel/.config/eww/scripts/panic}
 DASH=${DASH:-$root/build_files/system_files/etc/skel/.config/eww/scripts/dash}
 SCREENS="$root/build_files/system_files/etc/skel/.config/eww/scripts/screens"
+LAUNCH=${LAUNCH:-$root/build_files/system_files/etc/skel/.config/eww/scripts/launch}
 APPS=${APPS:-$root/build_files/system_files/etc/skel/.config/eww/scripts/apps}
 RT_SCRIPTS=${RT_SCRIPTS:-$root/build_files/system_files/etc/skel/.config/eww/scripts}
 RT_GAMEGUARD=${RT_GAMEGUARD:-$root/build_files/system_files/usr/bin/ink-gameguard}
@@ -530,7 +537,31 @@ for mode in 664 620 602 666; do
         ok "a removal file of mode $mode: created again, private and empty; the left-over lock removed, the launcher opened"
     else no "a removal file of mode $mode: opened=$(opened && echo yes || echo no), $(cd "$dw/run" && stat -c '%n %a %s' ink-* | tr '\n' ';')"; fi
 done
-# what is not a regular file of this user stays as it is, and so does the lock: the open is not made
+# a private one is used as it is: the same file after the lock was removed under it
+dw_reset
+: >"$REAP"; chmod 0600 "$REAP"
+before=$(stat -c %i "$REAP")
+dw_open env
+if opened && [[ ! -e $WLOCK && $(stat -c '%i %a' "$REAP" 2>/dev/null) == "$before 600" && ! -e $dw/rm.log ]]; then
+    ok "a private removal file: the same one is used, never removed; the left-over lock removed, the launcher opened"
+else no "a private removal file: opened=$(opened && echo yes || echo no), removals tried [$(cat "$dw/rm.log" 2>/dev/null)], it is now [$(stat -c '%i %a' "$REAP" 2>&1)], was [$before 600]"; fi
+# remove_writable, dash's own text, when another command replaces the file between its opening and the flock: the file now
+# there, which that command may hold, stays
+fn=$(sed -n -e '/^rt_private() /p' -e '/^remove_writable() {/,/^}/p' "$DASH")
+dw_reset
+echo old >"$REAP"; chmod 0664 "$REAP"
+# shellcheck disable=SC2016 # expanded by the shell that runs the functions
+got=$(cd "$dw/run" && bash -c "$fn"'
+flock() { mv ink-dash.lock.reap opened; echo new >ink-dash.lock.reap; chmod 0664 ink-dash.lock.reap; command flock "$@"; }
+remove_writable ink-dash.lock.reap || :
+cat ink-dash.lock.reap' 2>&1) || true
+if [[ $got == new && -e $dw/run/opened ]]; then ok "a removal file replaced after it was opened: the new one stays"
+else no "a removal file replaced after it was opened: [$got] is left"; fi
+# what is not a regular file of this user stays as it is, and so does the lock: the open is not made. The other user's
+# file is one of the kernel's that everybody may write to (root's, 0666), where there is one
+foreign=/etc/passwd
+for f in /proc/sys/kernel/ns_last_pid /proc/pressure/cpu; do if [[ -f $f && ! -O $f && $(stat -c %a "$f") == 666 ]]; then foreign=$f; break; fi; done
+[[ $foreign != /etc/passwd ]] || echo "  note: no file of another user that others may write to: the owner's test of dash is not shown to matter"
 echo old >"$tmp/dw.other"
 for kind in link folder pipe "in use" "another user's"; do
     dw_reset
@@ -544,17 +575,54 @@ for kind in link folder pipe "in use" "another user's"; do
         "another user's")   # a file of root's bind-mounted there, in a namespace where root is not mapped
             : >"$REAP"
             # shellcheck disable=SC2016 # expanded by the shell in the namespace
-            run=(unshare --user --map-current-user --keep-caps --mount bash -c 'mount --bind /etc/passwd "$0" && [[ ! -O $0 ]] || exit 9; "$@"; stat -c "%a %s" "$0" >"$0.seen"' "$REAP") ;;
+            run=(unshare --user --map-current-user --keep-caps --mount bash -c 'mount --bind "$1" "$0" && [[ ! -O $0 ]] || exit 9; shift; "$@"; stat -c "%a %s" "$0" >"$0.seen"' "$REAP" "$foreign") ;;
     esac
     before=$(stat -c '%i %a %s %F' "$REAP")
     dw_open "${run[@]}"
     [[ $kind == "in use" ]] && exec 7<&-
-    if [[ $kind == "another user's" && $(cat "$REAP.seen" 2>/dev/null) != "$(stat -c '%a %s' /etc/passwd)" ]]; then
+    if [[ $kind == "another user's" && $(cat "$REAP.seen" 2>/dev/null) != "$(stat -c '%a %s' "$foreign")" ]]; then
         no "a removal file that is $kind: the case could not be set up, or the file was changed"
     elif ! opened && [[ $dw_rc != 124 && ! -e $dw/rm.log && -d $WLOCK && $(stat -c '%i %a %s %F' "$REAP") == "$before" && $(stat -c '%a %s' "$dw/target") == "664 4" ]]; then
         ok "a removal file that is $kind: left as it is, its removal not even tried, its target untouched; the left-over lock stays"
     else no "a removal file that is $kind: opened=$(opened && echo yes || echo no), ended with $dw_rc, removals tried [$(cat "$dw/rm.log" 2>/dev/null)], it is now [$(stat -c '%i %a %s %F' "$REAP" 2>&1)], was [$before]"; fi
 done
+
+case_ launch-applications
+# launch beside a stand-in of each application, on a search path that holds nothing else but what launch itself needs:
+# each writes its number, its session's, its arguments and its desktop's name, then waits until the test ends it. The
+# test waits for a condition, never for a time
+la="$tmp/la"
+mkdir -p "$la/bin" "$la/run"
+chmod 0700 "$la/run"
+for f in stat setsid; do ln -s "$(command -v "$f")" "$la/bin/$f"; done
+la_app() {
+    # shellcheck disable=SC2016 # expanded by the stand-in
+    printf '#!/bin/bash\n%s\n' 'read -r _ _ _ _ group session _ </proc/$$/stat
+echo "$$ $group $session [${0##*/} $*] [${XDG_CURRENT_DESKTOP:-}]" >'"'$la/seen.tmp' && /usr/bin/mv '$la/seen.tmp' '$la/seen'
+exec /usr/bin/sleep 60" >"$la/bin/$1"
+    chmod 0755 "$la/bin/$1"
+}
+la_seen() { [[ -s $la/seen ]]; }
+la_until() { local end=$((SECONDS + $1)); shift; until "$@"; do ((SECONDS >= end)) && return 1; sleep 0.1; done; }
+# la_case WHAT LAUNCH'S-WORD WANTED: launch ends by itself while the application it started still runs, in its own session
+la_case() {
+    local rc=0 pid group session rest
+    rm -f "$la/seen"
+    PATH="$la/bin" XDG_RUNTIME_DIR="$la/run" XDG_CURRENT_DESKTOP=sway /usr/bin/timeout 8 /bin/bash "$LAUNCH" "$2" </dev/null >/dev/null 2>&1 || rc=$?
+    la_until 10 la_seen || { no "$1: nothing was started (launch ended with $rc)"; return; }
+    read -r pid group session rest <"$la/seen"
+    if [[ $rc == 0 && $rest == "$3" && $pid == "$group" && $pid == "$session" ]] && kill -0 "$pid" 2>/dev/null; then
+        ok "$1: launch ended, $rest still runs in a session of its own"
+    else no "$1: launch ended with $rc (124: it had not ended after 8 s); started $rest, wanted $3; process $pid, group $group, session $session"; fi
+    kill "$pid" 2>/dev/null || true
+}
+for f in flatpak alacritty thunar gnome-control-center; do la_app "$f"; done
+la_case "the browser with no Firefox installed" browser "[flatpak run org.mozilla.firefox] [sway]"
+la_app firefox
+la_case "the browser" browser "[firefox ] [sway]"
+la_case "the terminal" terminal "[alacritty ] [sway]"
+la_case "the files" files "[thunar ] [sway]"
+la_case "the settings" settings "[gnome-control-center ] [GNOME]"
 
 case_ panic-keeps-its-watcher
 # The recovery lists every process (ps -eo) and signals the orphaned scripts of eww: it runs here only inside a user and
