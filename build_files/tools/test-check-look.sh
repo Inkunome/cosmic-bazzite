@@ -906,12 +906,13 @@ script_form old "the same, its name by an escape" usr/bin/ink-lock 'import glob,
 ' 'import glob, json, os, re, shlex, subprocess, sys
 os.environ["LC\x5fALL"] = "zh_CN.gb18030"
 ' '\[R-59\] line [0-9]+: the name of a locale variable written in pieces'
-# the reproduction M-1 runs its hidden line where that locale is installed; M-2 runs the other file
+# the reproduction M-1 runs its hidden line where that locale is installed; M-2 runs the other file. With no
+# runtime folder, launch starts no application (R-54) when the hidden line does not run.
 fresh_converted
 if locale -a 2>/dev/null | grep -qix 'zh_CN\.gb18030'; then
     edit "$(S launch)" "$R" "LC_ALL=zh_CN.gb18030
 $CUT$R"
-    if [[ $("$(S launch)" terminal 'echo HIDDEN-RAN; exit') == HIDDEN-RAN ]]; then ok "the locale's reproduction runs its hidden line"
+    if [[ $(XDG_RUNTIME_DIR='' "$(S launch)" terminal 'echo HIDDEN-RAN; exit') == HIDDEN-RAN ]]; then ok "the locale's reproduction runs its hidden line"
     else no "the locale's reproduction does not run its hidden line, so it shows nothing"; fi
 else echo "  SKIPPED: the locale zh_CN.gb18030 is not installed here, so its reproduction is not run"; fi
 fresh_converted
