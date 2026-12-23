@@ -91,7 +91,16 @@ esac
 [[ -n ${WAYLAND_DISPLAY:-} ]] || cannot "no Wayland session (WAYLAND_DISPLAY is not set)"
 [[ -n ${SWAYSOCK:-} ]] || cannot "no window manager socket (SWAYSOCK is not set)"
 for t in eww swaymsg wtype wl-copy ss python3 gtk-launch xdg-terminal-exec getent; do command -v "$t" >/dev/null || cannot "$t not found"; done
-if ss -xlH 2>/dev/null | grep -q 'eww-server_'; then
+# holds PATTERN COMMAND...: the command's whole output holds a line that matches. Never `COMMAND | grep -q`: grep leaves at
+# the first match, eww's client then ends with 101 (broken pipe) when it had more to write, and pipefail reads that as
+# "not listed" (3 readings of 120 in the headless session, plan 0009 T-22)
+holds() {
+    local pattern=$1 out
+    shift
+    out=$("$@" 2>/dev/null) || true
+    grep -q -- "$pattern" <<<"$out"
+}
+if holds 'eww-server_' ss -xlH; then
     cannot "an eww daemon already runs here; this test never starts a second one (stop the session's own first)"
 fi
 [[ $HOME == /* && -d $HOME ]] || cannot "HOME is not an absolute folder"
@@ -200,7 +209,7 @@ paste() {
     until_ "$W" clip_is "$(clip_sum "$1")" || echo "note: the clipboard did not serve the text within ${W} s" >&2
     keys -M ctrl v -m ctrl
 }
-launcher_open() { eww active-windows 2>/dev/null | grep -q '^launcher:'; }
+launcher_open() { holds '^launcher:' eww active-windows; }
 launcher_closed() { ! launcher_open; }
 # still_open: the launcher is listed, read again for a few seconds so that one slow answer of eww is not taken for a
 # closed launcher (a launcher that closed does not reopen by itself); when it is not, say what eww and sway answered
@@ -212,7 +221,7 @@ still_open() {
         "$(swaymsg -t get_binding_state 2>/dev/null | tr -d '\n ')" >&2
     return 1
 }
-mode_is() { swaymsg -t get_binding_state 2>/dev/null | grep -q "\"name\": \"$1\""; }
+mode_is() { holds "\"name\": \"$1\"" swaymsg -t get_binding_state; }
 # open_launcher: the launcher's window is listed (what items 1 to 5 need). The window manager's mode is waited for too,
 # but only noted when it does not come: dash enters it only when `eww active-windows` lists the window right after
 # `eww open`, and a first open on a daemon that just started, on a loaded machine, can come before the listing; dash
@@ -416,7 +425,7 @@ start "qxj player's" "Qxj Player's Game" qxj || true
 expect_args qxj qxj
 # the usual applications: the session's terminal entry, when it is installed
 if [[ -f /usr/share/applications/Alacritty.desktop ]]; then
-    has_term() { swaymsg -t get_tree 2>/dev/null | grep -q '"app_id": "Alacritty"'; }
+    has_term() { holds '"app_id": "Alacritty"' swaymsg -t get_tree; }
     search "alacritty" "Alacritty" && { keys -k Return; }
     if until_ "$W" has_term; then swaymsg -q '[app_id="Alacritty"] kill' >/dev/null 2>&1 || true
     else why+=("the terminal (Alacritty) did not start"); fi
@@ -447,7 +456,7 @@ close_launcher
     || why+=("the dock lists [$(names_of dock_apps | tr '\n' '|')], not [Terminal|Qxj Player's Game]")
 for w in dock strip; do
     eww open "$w" --id "qxtry-$w" --arg mon=0 >/dev/null 2>&1 || why+=("eww could not open the $w")
-    eww active-windows 2>/dev/null | grep -q "^qxtry-$w:" || why+=("the $w is not open")
+    holds "^qxtry-$w:" eww active-windows || why+=("the $w is not open")
     eww close "qxtry-$w" >/dev/null 2>&1 || true
 done
 [[ $(cat "$INK/pinned" "$INK/dock" | sha256sum) == "$lists_sum" ]] || why+=("a list file was changed")
