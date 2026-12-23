@@ -75,9 +75,12 @@ esac
 # result and Enter start none (the launcher's script, start()). Every application below comes after this line, so that
 # one added later is refused too; launch keeps no file in that folder.
 in_runtime true || exit 0
+# feature 0009 R-57: each application is started by `setsid -f`, in a session of its own, and launch ends at once. The
+# widget program stops the process of a button's command 10 s after the click; an application that took launch's place
+# (`exec alacritty`) was that process. It is also outside the widget program's process group, which a recovery ends.
 case "$1" in
-    browser)  if command -v firefox >/dev/null; then exec firefox; else exec flatpak run org.mozilla.firefox; fi ;;
-    terminal) exec alacritty ;;
-    files)    exec thunar ;;
-    settings) XDG_CURRENT_DESKTOP=GNOME exec gnome-control-center ;;
+    browser)  if command -v firefox >/dev/null; then exec setsid -f firefox; else exec setsid -f flatpak run org.mozilla.firefox; fi ;;
+    terminal) exec setsid -f alacritty ;;
+    files)    exec setsid -f thunar ;;
+    settings) XDG_CURRENT_DESKTOP=GNOME exec setsid -f gnome-control-center ;;
 esac

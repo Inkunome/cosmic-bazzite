@@ -254,7 +254,13 @@ for e in json.load(sys.stdin): print(e["name"])'; }
 recorded() { python3 -I -c 'import sys
 print("\n".join(a.replace("\n", "\\n") for a in open(sys.argv[1], "rb").read().decode().split("\0")[:-1]))' "$dir/rec/$1"; }
 # a notification shown or expired whose summary or body holds the text (mako's JSON lists)
-notified() { command -v makoctl >/dev/null && { makoctl list -j; makoctl history -j; } 2>/dev/null | grep -Fq -- "$1"; }
+# (read whole first, for the reason holds gives)
+notified() {
+    local out
+    command -v makoctl >/dev/null || return 1
+    out=$({ makoctl list -j; makoctl history -j; } 2>/dev/null) || true
+    grep -Fq -- "$1" <<<"$out"
+}
 
 fails=0
 result() {   # result ITEM WHY...: ok when no reason is given
