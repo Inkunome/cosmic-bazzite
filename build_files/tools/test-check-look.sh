@@ -17,7 +17,8 @@
 # stated-limit (R-43), ffi-declaration (finding L-4), arithmetic and arithmetic-on-window-manager-output (R-46). Added by
 # plan 0009 T-15: launcher-static-forms (R-31, finding M-2 of the re-check T-12: every form the re-check passed, and the
 # others of their class, made in the real scripts/apps; OLD_CHECK=<check-look.py> also runs each with that copy of the
-# check, which must accept it, to see the case fail on the check before T-15).
+# check, which must accept it, to see the case fail on the check before T-15). Added by plan 0009 T-22:
+# launcher-never-starts-itself (R-55, and the isolated mode of the launcher's first line).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -213,7 +214,8 @@ refused "an exception for something else than a workspace or output name" '\[R-3
 
 case_ launcher-shell-string
 # R-31 as replaced on 2026-11-25: scripts/apps starts no shell at all, not even with a fixed command string
-SAY='[os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps"), "clear-message", text]'
+# (the start of say() that clears the confirmation line)
+SAY='["eww-wayland", "update", "lmsg="]'
 fresh_converted
 edit "$(S apps)" "$SAY" "[\"sh\", \"-c\", 'sleep 2.5; [ \"\$(eww get lmsg)\" = \"\$1\" ] && eww update lmsg=\"\"', \"sh\", text]"
 check converted
@@ -326,6 +328,30 @@ broken '            return (f"the argument list {name} read other than' '       
     "an argument list read only by its start or its append" "python 'F-1 D: an alias changes the argument list'"
 broken '        if any(form_ok(form, written[1:], appended, f) for form in forms):' '        if True:' \
     "the arguments of each program by its forms" "python 'F-1: eww get given an option after its command'"
+# plan 0009 T-22: the three sub-rules no self-test showed failing (finding L-1 of the re-check T-20), the third being
+# the file name in the own path of a start, which R-55 replaced by no own path at all; R-55 itself; the first line (L-5)
+broken '        if e.id not in params or len(bindings(f, e.id)) != 1 or not callee_only(f.name):' \
+    '        if e.id not in params or len(bindings(f, e.id)) != 1:' \
+    "a written value through a parameter only when every call of its function is seen" \
+    "python 'a parameter taken for a written value although its function is also handed to another function'"
+broken '        elif len(bindings(f, p)) != 1 or len(loads(f, p)) != 1:' '        elif len(bindings(f, p)) != 1:' \
+    "a wrapper reads its argument list once" "python 'a wrapper that reads its argument list a second time, to change it'"
+broken '            prog = self_path(head)
+            if prog is not None:' '            prog = self_path(head)
+            if prog == own:
+                continue
+            if prog is not None:' \
+    "no start of the script by its own folder" "python 'the script itself by its own folder'"
+broken '            prog = self_path(head)
+            if prog is not None:' '            prog = self_path(head)
+            if prog == "dash":
+                continue
+            if prog is not None:' \
+    "no start of another script by the script's own folder" "python 'another script of the session by the script.s own folder'"
+broken '        how = own_file_in_start(c)' '        how = None' \
+    "the script's own file in no start" "python 'own file: its path as text, from sys\.argv'"
+broken '        probs = [] if first == PY_FIRST_LINE else [' '        probs = [] if True else [' \
+    "the first line, exactly" "python 'a first line without the isolated mode'"
 # the window-manager mistake again, for the case below
 cp "$tmp/tools/converted.py" "$tmp/tools/broken.py"
 edit "$tmp/tools/broken.py" '        if name in WM_COMMANDS and any(d for _, d, _ in words[j + 1:]):' '        if False:'
@@ -525,11 +551,17 @@ check converted
 accepted "Enter's command handing the text to search (the other allowed word)"
 
 case_ stated-limit
-# R-43: the check prints what it does not read
+# R-43: the check prints what it does not read, its three limits (the third added on 2026-12-13, plan 0009 T-22)
 fresh_converted
 check converted
-if ((rc == 0)) && grep -q "stated limit (feature 0009 R-43): .*does not read the session's other scripts, which receive no text of an input and no token, nor the programs that produce the fields declared safe" "$tmp/out"
-then ok "the check prints its stated limit"; else no "no stated limit printed (status $rc)"; fi
+for limit in "the session's other scripts, which receive no text of an input and no token" \
+             "nor the programs that produce the fields declared safe" \
+             "nor what a file that the launcher's script writes is used for afterwards, a desktop entry that it would write and then start included"; do
+    if ((rc == 0)) && grep -qE "^  stated limit \(feature 0009 R-43\): .*it does not read .*$limit" "$tmp/out"
+    then ok "the check prints its stated limit: ${limit#nor }"; else no "not printed (status $rc): $limit"; fi
+done
+if ((rc == 0)) && grep -q "^  stated limit (feature 0009 R-55): .*it does not see a path that is computed otherwise .*nor a file of another name that leads to the script" "$tmp/out"
+then ok "the check prints which starts of the script itself it cannot see"; else no "no stated limit for R-55 (status $rc)"; fi
 
 case_ launcher-static-forms
 # R-31 (finding M-2 of the re-check T-12): each form is made in the real scripts/apps, in notify() (the anchor is its
@@ -632,6 +664,50 @@ fi
 fresh_converted
 check converted
 accepted "the shipped scripts/apps, every start in it within PY_PROGRAM_FORMS"
+
+case_ launcher-never-starts-itself
+# R-55 (plan 0009 T-22): each form is made in the real scripts/apps (in notify(), or in say() for the start it had), and
+# the check must refuse it naming R-55. OLD_CHECK_T22=<check-look.py of 3f9ab68> also runs with that copy the forms
+# marked `old`, which it must accept: the script's start of itself as shipped then, the re-check T-20's reproduction A01
+# (the script writes its own file, then starts it), and its own path given as text to a program of the allow list.
+if [[ -n ${OLD_CHECK_T22:-} ]]; then cp "$OLD_CHECK_T22" "$tmp/tools/old.py"; fi
+own_form() {   # own_form old|- WHAT LINE...: the lines, in notify()
+    local old=$1 what=$2
+    shift 2
+    fresh_converted
+    edit "$(S apps)" "$NOTIFY" "$(in_notify "$@")"
+    check converted
+    refused "scripts/apps: $what" 'scripts/apps: \[R-55\] line [0-9]+: a start given the script.s own file'
+    if [[ $old == old && -n ${OLD_CHECK_T22:-} ]]; then
+        check old
+        if ((rc == 0)); then ok "the check of OLD_CHECK_T22 accepted it: $what"
+        else no "the check of OLD_CHECK_T22 refused it already: $what"; fi
+    fi
+}
+HERE='os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps")'
+own_form old "its start of itself as shipped before" "subprocess.Popen([$HERE, \"clear-message\", title])"
+own_form old "A01: it writes its own file, then starts it" 'with open(os.path.abspath(__file__), "w") as f:' \
+    '    f.write("#!/bin/sh\ntouch \"$HOME/MARK_A01\"\n")' "subprocess.run([$HERE, \"clear-message\", \"x\"], timeout=5)"
+own_form old "its own path as text for an allowed program" 'run_quiet(["gtk-launch", "--", sys.argv[0]])'
+own_form - "its path written in the script" 'run_quiet(["/etc/skel/.config/eww/scripts/apps", "nav", "next"])'
+own_form - "its path held in a variable" 'me = os.path.expanduser("~/.config/eww/scripts/apps")' 'run_quiet([me, "nav", "next"])'
+own_form - "sys.argv[0]" 'run_quiet([sys.argv[0], "nav", "next"])'
+own_form - "__file__" 'run_quiet([__file__, "nav", "next"])'
+own_form - "the interpreter given its path" 'run_quiet(["/usr/bin/python3", "-I", __file__, "nav", "next"])'
+own_form - "its path as the executable" 'subprocess.run(["swaymsg", "-q", "mode", "default"], executable=__file__)'
+# finding L-5 of the re-check T-20: the isolated mode of the first line
+for line in '#!/usr/bin/python3' '#!/usr/bin/python3 -E' '#!/usr/bin/python3 -I -i'; do
+    fresh_converted
+    edit "$(S apps)" '#!/usr/bin/python3 -I
+' "$line
+"
+    check converted
+    refused "scripts/apps: the first line $line" 'scripts/apps: \[R-31\] the first line is .*: without the isolated mode'
+    if [[ -n ${OLD_CHECK_T22:-} ]]; then
+        check old
+        if ((rc == 0)); then ok "the check of OLD_CHECK_T22 accepted it: $line"; else no "the check of OLD_CHECK_T22 refused it already: $line"; fi
+    fi
+done
 
 case_ ffi-declaration
 # finding L-4 of the re-check T-7: the foreign-function exception holds types only in a symbol's declaration

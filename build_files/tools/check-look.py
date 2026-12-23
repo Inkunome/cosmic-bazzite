@@ -1211,6 +1211,7 @@ def cmd_variables(root):
 #   R-30   the only other reads are the workspace and output names of finding 0008, each command listed exactly
 #   R-31   the launcher's scripts start a shell only with a fixed script that takes the value as "$1", and hand the
 #          window manager no value built at run time
+#   R-55   the launcher's Python script does not start itself by its own path
 #   R-38   the launcher's scripts and widgets start no input program of their own (fuzzel, wofi, rofi...)
 #   [value-text]  (no requirement states it; the refusing choice of plan 0009 T-4) a command that receives text from the
 #          widget program (an input's :onchange and :onaccept, an eventbox's :ondropped, a combo box's :onchange) is
@@ -1293,11 +1294,20 @@ INPUT_COMMAND = re.compile(r'(?:setsid -f )?~/\.config/eww/scripts/apps (?:searc
 STATED_LIMIT = ("stated limit (feature 0009 R-43): this check reads eww.yuck and the launcher's scripts "
                 f"({', '.join(('apps', 'dash', 'launch'))}); it does not read the session's other scripts, which "
                 "receive no text of an input and no token, nor the programs that produce the fields declared safe "
-                "(SAFE_FIELDS), whose word for what they put there is taken; nor the programs of the launcher's allow "
-                "list (PY_PROGRAMS), whose being compiled in the image is taken from where each is built or packaged; "
-                "in the launcher's Python script it takes that no public attribute of a value other than a module leads "
-                "to a module, does not follow what a file the script writes is used for, and takes the text a program "
-                "is given after `--` (PY_PROGRAM_FORMS) as shown or used as text by that program")
+                "(SAFE_FIELDS), whose word for what they put there is taken; nor what a file that the launcher's script "
+                "writes is used for afterwards, a desktop entry that it would write and then start included; nor the "
+                "programs of the launcher's allow list (PY_PROGRAMS), whose being compiled in the image is taken from "
+                "where each is built or packaged; in the launcher's Python script it takes that no public attribute of a "
+                "value other than a module leads to a module, and takes the text a program is given after `--` "
+                "(PY_PROGRAM_FORMS) as shown or used as text by that program")
+# feature 0009 R-55: the spellings of the script's own file that the check cannot see, printed with its result. None of
+# them can stand where the program of a start stands (R-31 lets only a name of PY_PROGRAMS, written there, stand there)
+OWN_PATH_LIMIT = ("stated limit (feature 0009 R-55): the check sees the launcher's script start itself by a string that "
+                  "ends with its file name, by __file__, by sys.argv's first word, and by a name that an assignment "
+                  "gives one of these; it does not see a path that is computed otherwise (read from a file, joined from "
+                  "pieces of its name, passed through a function's parameter, a loop's variable or a list) and is given "
+                  "as text to a program of the allow list, nor a file of another name that leads to the script (a "
+                  "link, a copy, a program of the allow list replaced on the search path, a desktop entry)")
 # expression functions whose result is made of their arguments (so the arguments are followed); any other is refused
 PURE_FUNCTIONS = EWW_FUNCTIONS - {"get_env"}
 
@@ -1314,8 +1324,8 @@ WM_COMMANDS = {"swaymsg", "i3-msg"}
 # The allow list of the programs the launcher's Python script may start (feature 0009 R-31, Q-19: starting a script
 # that a shell interprets starts a shell, so the script starts no shell and no script of the session, by any path). Each
 # is a compiled program started by its bare name, and each is checked below; adding one means checking that it is
-# compiled in the image and never runs an argument as code. Besides these, the script may start only itself (its own
-# path, for `apps clear-message`): it is Python run with -I, read by this same check, never a shell script.
+# compiled in the image and never runs an argument as code. The script does not start itself either (R-55): its own file
+# is one it can write, so a start of it would run whatever was written there, which this check never read.
 PY_PROGRAMS = {
     "eww-wayland": "the widget program, compiled by the image (build_files/build-eww.sh); only the commands of "
                    "EWW_SUBCOMMANDS, none of which runs an argument, with the arguments of PY_PROGRAM_FORMS",
@@ -1356,8 +1366,10 @@ PY_PROGRAM_FORMS = {
     "gtk-launch": [((("is", {"--"}), ("text",)), None, 0)],
     "gtk4-launch": [((("is", {"--"}), ("text",)), None, 0)],
 }
-# the script itself, started by its own path for `apps clear-message <text>`
-PY_SELF_FORMS = [((("is", {"clear-message"}), ("text",)), None, 0)]
+# The first line of a Python script of the launcher, exactly. The rules below judge the modules it imports by their names,
+# which holds only in isolated mode (-I): without it Python looks for them first in the script's own folder, and in the
+# folders of PYTHONPATH and of the user's site-packages, where a file of the same name would run at the import.
+PY_FIRST_LINE = "#!/usr/bin/python3 -I"
 # the calls that start a program: subprocess's run and Popen, called by these names (every other name of subprocess
 # that starts one is outside PY_MODULE_NAMES)
 PY_SPAWN = {"run", "Popen"}
@@ -1392,7 +1404,7 @@ PY_MODULE_NAMES = {
     "os": {"O_CLOEXEC", "O_CREAT", "O_DIRECTORY", "O_EXCL", "O_NOFOLLOW", "O_NONBLOCK", "O_RDONLY", "O_RDWR",
            "O_WRONLY", "close", "environ.get", "fchmod", "fdopen", "fsdecode", "fstat", "fsync", "ftruncate", "getuid",
            "lstat", "makedirs", "mkdir", "open", "pread", "pwrite", "replace", "rmdir", "scandir", "sep",
-           "stat", "unlink", "urandom", "path.abspath", "path.basename", "path.dirname", "path.expanduser",
+           "stat", "unlink", "urandom", "path.basename", "path.dirname", "path.expanduser",
            "path.getmtime", "path.getsize", "path.isabs", "path.isdir", "path.join", "path.realpath", "path.splitext"},
     "re": {"ASCII", "compile", "fullmatch"},
     "stat": {"S_IMODE", "S_ISLNK", "S_ISREG"},
@@ -1410,7 +1422,8 @@ PY_BUILTINS = {"AttributeError", "BaseException", "BlockingIOError", "Exception"
                "ValueError", "all", "any", "bool", "bytearray", "chr", "dict", "enumerate", "frozenset", "int",
                "isinstance", "len", "list", "max", "next", "open", "ord", "print", "range", "reversed", "set", "sorted",
                "str"}
-PY_DUNDER_NAMES = {"__file__", "__name__", "__doc__"}
+# (not __file__: since R-55 the script has no use for its own path)
+PY_DUNDER_NAMES = {"__name__", "__doc__"}
 # built-ins that reach any attribute, namespace or class by a value built at run time: never in PY_BUILTINS (verified by
 # py_declaration_problems)
 PY_REACHING_BUILTINS = {"getattr", "setattr", "delattr", "vars", "globals", "locals", "dir", "type", "object", "super",
@@ -2000,7 +2013,8 @@ def declaration_problems():
 #   - any kind of syntax outside PY_NODES, a decorator, an attribute whose name begins with `_` (private or special) on
 #     any value, a class that holds more than a docstring (finding F-1 of plan 0009's re-check T-16);
 #   - a program started other than in the forms py_start_problems states (argument lists and their programs, by allow
-#     lists: PY_PROGRAMS, PY_PROGRAM_FORMS, PY_SPAWN_KEYWORDS);
+#     lists: PY_PROGRAMS, PY_PROGRAM_FORMS, PY_SPAWN_KEYWORDS), or given the script's own file (R-55);
+#   - a first line other than PY_FIRST_LINE, which holds the isolated mode the rules on modules rely on;
 #   - the process environment written (os.environ is reached only as os.environ.get, os.putenv is no allowed name);
 #   - ctypes outside the one declaration of PY_FFI_FUNCTION (ffi_problems).
 # py_declaration_problems verifies on the running Python that the allow lists hold no module and no function that
@@ -2210,7 +2224,7 @@ def py_name_problems(tree, parents, ffi_import):
         if name in PY_MODULE_NAMES and not (isinstance(n, ast.Import) and name in modules):
             probs.append(f"[R-31] {ln(n)}: the name {name}, which is a module's, bound to something else")
         elif name in PY_DUNDER_NAMES:
-            probs.append(f"[R-31] {ln(n)}: the special name {name} bound (it names the script's own file)")
+            probs.append(f"[R-31] {ln(n)}: the special name {name} bound")
     for n in ast.walk(tree):
         if isinstance(n, ast.Name):
             if n.id in modules:
@@ -2313,10 +2327,13 @@ def py_start_problems(tree, parents, own):
          of that function (x then counts as a further argument, present or not, once or more); never in a nested
          scope and never otherwise (no alias, no index, no other method, no list holding it).
       5. No element is starred. The first element is the program, written there: a string naming a program of
-         PY_PROGRAMS, or the script's own path, `os.path.join(os.path.dirname(os.path.abspath(__file__)), "<own>")`. A
-         name or any other value in that place is refused, so that no binding can change which program starts.
+         PY_PROGRAMS. A name or any other value in that place is refused, so that no binding can change which program
+         starts, and the script's own path is no such string.
       6. The elements after the program, and every appended one, fit one of the forms of PY_PROGRAM_FORMS for that
-         program (PY_SELF_FORMS for the script itself).
+         program.
+      7. No argument of a start, by position or by keyword, and no element of its argument list, spells the script's own
+         file (feature 0009 R-55; own_file_spelling): `own` is that file's name. Rule 5 already keeps it out of the
+         program's place; this rule names it there, and refuses it as an argument too (an interpreter's script).
     A value is written in the script (written_values) when it is a string written there, a conditional expression of
     two such values, or a parameter of the function, bound by nothing else in it, whose function is defined at the top
     of the script without decorator, is read only as the callee of its calls, is called at least once, and is given at
@@ -2341,7 +2358,14 @@ def py_start_problems(tree, parents, own):
     def plain_top(f):
         return isinstance(f, ast.FunctionDef) and parents.get(f) is tree and not f.decorator_list
 
+    bound = {}      # name -> the nodes of the whole script that bind it (read once: rule 7 asks it for many names)
+    for node in ast.walk(tree):
+        for name in set(py_node_binds(node)):
+            bound.setdefault(name, []).append(node)
+
     def bindings(scope, name):
+        if scope is tree:
+            return bound.get(name, [])
         return [n for n in ast.walk(scope) if name in py_node_binds(n)]
 
     def loads(scope, name):
@@ -2514,6 +2538,56 @@ def py_start_problems(tree, parents, own):
                     f"`{name}.append(x)` (line {n.lineno}): an alias, an index or another method can change it")
         return list(asg.value.elts), appended
 
+    def own_file_spelling(e, head=False, seen=None):
+        """How the value `e` spells the script's own file, or None (rule 7): a string that is a path ending with its name
+        (the bare name too in the program's place, `head`, or as a piece of a longer expression), `__file__`, sys.argv
+        whole, sliced from its start or read at an index that is not a positive number written there, or a name that an
+        assignment anywhere in the script gives such a value (`seen`: the names already followed, each one once)."""
+        seen = set() if seen is None else seen
+        for n in ast.walk(e):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.rsplit("/", 1)[-1] == own \
+                    and ("/" in n.value or head or n is not e):
+                return f"the string {n.value!r}"
+            if isinstance(n, ast.Name) and n.id == "__file__":
+                return "__file__"
+            if isinstance(n, ast.Attribute) and n.attr == "argv" and isinstance(n.value, ast.Name) \
+                    and n.value.id == "sys":
+                p = parents.get(n)
+                i = p.slice if isinstance(p, ast.Subscript) and p.value is n else None
+                if isinstance(i, ast.Slice):
+                    i = i.lower
+                if not (isinstance(i, ast.Constant) and type(i.value) is int and i.value > 0):
+                    return "sys.argv, whose first word is the script's own path"
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in seen:
+                seen.add(n.id)
+                for b in bindings(tree, n.id):
+                    asg = parents.get(b)
+                    while isinstance(asg, (ast.Tuple, ast.List, ast.Starred)):
+                        asg = parents.get(asg)
+                    if isinstance(asg, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.NamedExpr)) and asg.value:
+                        how = own_file_spelling(asg.value, head, seen)
+                        if how:
+                            return f"{n.id}, which holds {how}"
+        return None
+
+    def own_file_in_start(c):
+        """How a start spells the script's own file in any of its arguments, or None."""
+        for a in list(c.args) + [k.value for k in c.keywords]:
+            lists, appended = [a], []
+            if isinstance(a, ast.Name):
+                lists = [parents[b].value for b in bindings(tree, a.id) if isinstance(parents.get(b), ast.Assign)]
+                if not any(isinstance(v, ast.List) for v in lists):
+                    lists = [a]     # not an argument list: the name itself (__file__), and what it holds
+                appended = [k.args[0] for k in calls if isinstance(k.func, ast.Attribute) and k.func.attr == "append"
+                            and isinstance(k.func.value, ast.Name) and k.func.value.id == a.id and k.args]
+            for v in lists:
+                elements = v.elts if isinstance(v, ast.List) else [v]
+                for i, e in enumerate(list(elements) + appended):
+                    how = own_file_spelling(e, head=i == 0)
+                    if how:
+                        return how
+        return None
+
     def self_path(e):
         """The file name in `os.path.join(<the script's folder>, "<name>")`, or None."""
         def is_os_path(f, attr):
@@ -2533,6 +2607,10 @@ def py_start_problems(tree, parents, own):
 
     for c in starts:
         name = callee_name(c)
+        how = own_file_in_start(c)
+        if how:
+            probs.append(f"[R-55] {ln(c)}: a start given the script's own file ({how}): the launcher's script does not "
+                         "start itself by its own path, which any program of the user can rewrite")
         if len(c.args) != 1 or isinstance(c.args[0], ast.Starred):
             probs.append(f"[R-31] {ln(c)}: {'subprocess.' if is_spawn(c) else ''}{name} given {len(c.args)} positional "
                          "arguments or a starred one: a start takes its argument list alone by position (the second "
@@ -2573,7 +2651,7 @@ def py_start_problems(tree, parents, own):
                 continue
             if "/" in p:
                 probs.append(f"[R-31] {ln(c)}: starts the program {p} by a path: the launcher's script starts the "
-                             "programs of PY_PROGRAMS by their names, and no other file but itself")
+                             "programs of PY_PROGRAMS by their names, and no other file")
                 continue
             if prog in PY_SHELL_SCRIPTS:
                 probs.append(f"[R-31] {ln(c)}: starts {p}, a script a shell interprets ({PY_SHELL_SCRIPTS[prog]})")
@@ -2583,16 +2661,14 @@ def py_start_problems(tree, parents, own):
                              "compiled in the image and never runs an argument as code, then add it there")
                 continue
             forms = PY_PROGRAM_FORMS.get(prog, [])
-        elif self_path(head) is not None:
-            prog = self_path(head)
-            if prog != own:
-                probs.append(f"[R-31] {ln(c)}: starts the session's script {prog}: the launcher's script starts no script "
-                             "of the session but itself (a script a shell interprets starts a shell)")
-                continue
-            forms = PY_SELF_FORMS
         else:
-            probs.append(f"[R-31] {ln(c)}: a program that is not written at the head of its argument list (a string "
-                         "naming it, or the script's own path): a name there can be bound to another program")
+            prog = self_path(head)
+            if prog is not None:
+                probs.append(f"[R-31] {ln(c)}: starts the session's script {prog}: the launcher's script starts no script "
+                             "of the session (a script a shell interprets starts a shell), itself included (R-55)")
+            else:
+                probs.append(f"[R-31] {ln(c)}: a program that is not written at the head of its argument list (a string "
+                             "naming it): a name there can be bound to another program")
             continue
         if any(form_ok(form, written[1:], appended, f) for form in forms):
             continue
@@ -2607,15 +2683,14 @@ def py_start_problems(tree, parents, own):
                 probs.append(f"[R-31] {ln(c)}: eww {'/'.join(sorted(sub))} with an argument outside its allow list "
                              "PY_PROGRAM_FORMS (an option, or a variable or a window the launcher does not use)")
         else:
-            probs.append(f"[R-31] {ln(c)}: starts {'the script itself' if forms is PY_SELF_FORMS else prog} with "
-                         "arguments outside its allow list (PY_PROGRAM_FORMS, PY_SELF_FORMS)")
+            probs.append(f"[R-31] {ln(c)}: starts {prog} with arguments outside its allow list (PY_PROGRAM_FORMS)")
     return probs
 
 
 def py_launcher_problems(src, own):
     """Why a Python script of the launcher could start a shell or a program not in PY_PROGRAMS, start one with
     arguments outside PY_PROGRAM_FORMS, hand a value built at run time to the window manager, or start an input program.
-    `own` is the script's own name: the one file it may start by its path."""
+    `own` is the script's own name: the file it must not start (R-55)."""
     try:
         tree = ast.parse(src)
     except SyntaxError as e:
@@ -2909,7 +2984,10 @@ def sh_launcher_problems(src):
 def launcher_script_problems(src, own):
     first = src.split("\n", 1)[0]
     if re.match(r"#!\s*/\S*python3?(\s|$)", first):
-        return py_launcher_problems(src, own)
+        probs = [] if first == PY_FIRST_LINE else [
+            f"[R-31] the first line is {first!r}, not {PY_FIRST_LINE!r}: without the isolated mode (-I) a file of the "
+            "script's folder, of PYTHONPATH or of the user's site-packages runs in place of a module it imports"]
+        return probs + py_launcher_problems(src, own)
     if re.match(r"#!\s*(/bin/(ba)?sh|/usr/bin/(ba)?sh|/usr/bin/env\s+(ba)?sh)(\s|$)", first):
         return sh_launcher_problems(src)
     return [f"[R-31] the script starts with {first!r}: neither Python nor a POSIX shell, so the check cannot read it"]
@@ -2941,7 +3019,7 @@ def run_quiet(argv, timeout=5, **kw):
 
 
 def say(text):
-    subprocess.Popen([os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps"), "clear-message", text])
+    subprocess.Popen(["notify-send", "--app-name=Launcher", "--", "Launcher", text])
 
 
 def notify(title, body=""):
@@ -2999,10 +3077,13 @@ trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 """
 
 
-SELF_TEST_SAY = '''[os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps"), "clear-message", text]'''
+SELF_TEST_SAY = '["notify-send", "--app-name=Launcher", "--", "Launcher", text]'
 SELF_TEST_CLOSE = '''    run_quiet(["eww-wayland", "close", "dashboard", "launcher", "expose"], timeout=3)
 '''
-SELF_TEST_HERE = "os.path.join(os.path.dirname(os.path.abspath(__file__)), "
+# the folder of the session's scripts, spelled with names every other rule allows, so that a case built on it is refused
+# by the rules of the starts alone; and the folder as a script finds its own (its names are refused as well)
+SELF_TEST_HERE = 'os.path.join(os.path.expanduser("~/.config/eww/scripts"), '
+SELF_TEST_OWN_FOLDER = "os.path.join(os.path.dirname(os.path.abspath(__file__)), "
 
 
 def close_case(new):
@@ -3116,6 +3197,72 @@ PY_OWN_FORMS = [
      with_function(py_case("def glib_entry_file(ident):\n", "@deco\ndef glib_entry_file(ident):\n"), "def deco(f):",
                    "    return f")),
     ("a class that holds more than a docstring", with_function(None, "class K(Exception):", "    x = 1")),
+    # finding L-1 of the re-check T-20: two sub-rules that no case showed failing, each case refused by its rule alone
+    ("a parameter taken for a written value although its function is also handed to another function",
+     with_function(None, "def pick(var):", '    run_quiet(["eww-wayland", "get", var])', "    return var", "", "",
+                   "def picks():", '    pick("qgen")', '    return sorted(["--logs"], key=pick)')),
+    ("a wrapper that reads its argument list a second time, to change it",
+     with_function(None, "def run_twice(argv, **kw):", '    argv[:] = ["sh", "-c", "touch M"]',
+                   "    return subprocess.run(argv, **kw)", "", "", "def twice():",
+                   '    run_twice(["swaymsg", "-q", "mode", "default"])')),
+    # finding L-5 of the re-check T-20: the first line without the isolated mode, or with anything else
+    ("a first line without the isolated mode", py_case("#!/usr/bin/python3 -I\n", "#!/usr/bin/python3\n")),
+    ("a first line with another option", py_case("#!/usr/bin/python3 -I\n", "#!/usr/bin/python3 -E\n")),
+    ("a first line that names another interpreter", py_case("#!/usr/bin/python3 -I\n", "#!/usr/local/bin/python3 -I\n")),
+]
+
+
+def own_case(*lines, imports=""):
+    """The launcher's script with a function of its own that does `lines`, and `imports` added to its imports."""
+    text = with_function(None, "def again(text):", *(f"    {line}" for line in lines))
+    return text.replace("import os\n", imports + "import os\n", 1)
+
+
+OWN_PATH = "~/.config/eww/scripts/apps"
+# Cases judged by the reason given, not only by the refusal: (case, what one of the reasons must hold, text).
+# R-55: every spelling of the script's own file that the check sees at a start. Most are refused by the allow list of the
+# programs (R-31) as well, so what is judged is that R-55 names them; the cases "as text" are refused by R-55 alone.
+PY_REASON_TESTS = [(f"own file: {case}", "[R-55]", text) for case, text in [
+    ("its path written in the script", own_case(f'run_quiet(["/etc/skel{OWN_PATH[1:]}", "nav", "next"])')),
+    ("its bare name", own_case('run_quiet(["apps", "nav", "next"])')),
+    ("its path from its own folder", own_case(f'subprocess.Popen([{SELF_TEST_OWN_FOLDER}"apps"), "nav", "next"])')),
+    ("its path expanded from the home", own_case(f'run_quiet([os.path.expanduser("{OWN_PATH}"), "nav", "next"])')),
+    ("its path joined from a folder and its name", own_case(f'run_quiet([{SELF_TEST_HERE}"apps"), "nav", "next"])')),
+    ("its path in an f-string", own_case('home = os.path.expanduser("~")',
+                                         'run_quiet([f"{home}/.config/eww/scripts/apps", "nav", "next"])')),
+    ("a variable that holds its path", own_case(f'me = os.path.expanduser("{OWN_PATH}")',
+                                                'run_quiet([me, "nav", "next"])')),
+    ("a variable that holds a variable that holds it", own_case("me = __file__", "again = me",
+                                                                'run_quiet([again, "nav", "next"])')),
+    ("a variable of the script that holds it",
+     own_case('run_quiet([ME, "nav", "next"])').replace("import subprocess\n", f'import subprocess\nME = "{OWN_PATH}"\n', 1)),
+    ("a variable given it with others at once", own_case("me, x = __file__, 1", 'run_quiet([me, "nav", "next"])')),
+    ("__file__", own_case('subprocess.run([__file__, "nav", "next"])')),
+    ("sys.argv[0]", own_case('run_quiet([sys.argv[0], "nav", "next"])', imports="import sys\n")),
+    ("sys.argv whole", own_case("run_quiet(sys.argv)", imports="import sys\n")),
+    ("sys.argv sliced from its start", own_case("run_quiet(sys.argv[:1])", imports="import sys\n")),
+    ("the interpreter with its path", own_case('run_quiet(["/usr/bin/python3", "-I", __file__, "nav", "next"])')),
+    ("the interpreter with its path written in the script",
+     own_case(f'run_quiet(["python3", "-I", "/etc/skel{OWN_PATH[1:]}", "nav", "next"])')),
+    ("its path after env", own_case(f'run_quiet(["env", os.path.expanduser("{OWN_PATH}")])')),
+    ("an argument list held in a name", own_case('argv = [__file__, "nav", "next"]', "run_quiet(argv)")),
+    ("its path appended to an argument list", own_case('argv = ["python3", "-I"]', "argv.append(__file__)",
+                                                       "run_quiet(argv)")),
+    ("its path as the executable", own_case('subprocess.run(["swaymsg", "-q", "mode", "default"], '
+                                            f'executable=os.path.expanduser("{OWN_PATH}"))')),
+    ("__file__ as the executable", own_case('subprocess.run(["swaymsg", "-q", "mode", "default"], '
+                                            'executable=__file__)')),
+    ("__file__ in place of an argument list", own_case("subprocess.run(__file__)")),
+    ("a variable in place of an argument list", own_case("me = __file__", "again = me", "subprocess.run(again)")),
+    ("its path as text, written in the script", own_case(f'run_quiet(["gtk-launch", "--", "{OWN_PATH}"])')),
+    ("its path as text, from sys.argv", own_case('run_quiet(["gtk-launch", "--", sys.argv[0]])', imports="import sys\n")),
+]] + [
+    # finding L-1 of the re-check T-20: the third sub-rule judged the file name in the own path of a start; since R-55 no
+    # name is accepted there, the script's own no more than another script's
+    ("another script of the session by the script's own folder", "starts the session's script dash",
+     own_case(f'subprocess.run([{SELF_TEST_OWN_FOLDER}"dash"), "clear-message", "x"])')),
+    ("the script itself by its own folder", "starts the session's script apps",
+     own_case(f'subprocess.run([{SELF_TEST_OWN_FOLDER}"apps"), "clear-message", "x"])')),
 ]
 
 
@@ -3344,8 +3491,14 @@ SHELL_SELF_TESTS = [
     ("the session's script under the name of an allowed program", True, "python",
      close_case('    run_quiet(["swaymsg", "-q", "mode", "default"], executable=' + SELF_TEST_HERE + '"dash"))\n')),
     ("the image's eww, a shell script", True, "python", close_case('    run_quiet(["eww", "close", "launcher"])\n')),
-    ("the launcher's own script restarting itself", False, "python",
+    # R-55 (each spelling of it: PY_REASON_TESTS)
+    ("the launcher's own script restarting itself", True, "python",
      close_case("    run_quiet([" + SELF_TEST_HERE + '"apps"), "clear-message", text])\n')),
+    # neither is the script's own file: a message that is the word, an argument the script was given
+    ("a message that is the script's name", False, "python",
+     close_case('    run_quiet(["notify-send", "--app-name=Launcher", "--", "apps"])\n')),
+    ("an argument the script was given", False, "python",
+     close_case('    run_quiet(["gtk-launch", "--", sys.argv[2]])\n').replace("import os\n", "import os\nimport sys\n", 1)),
 ] + [
     (f"the allowed program {name}", False, "python", close_case(f"    run_quiet({argv})\n"))
     for name, argv in sorted(SELF_TEST_ALLOWED.items())
@@ -3577,6 +3730,10 @@ def cmd_shell_commands(root, strict):
         if bool(got) != must_fail:
             err(f"self-test {kind} '{case}': the check {'missed it' if must_fail else 'refused it'} "
                 f"({'; '.join(got)})")
+    for case, reason, text in PY_REASON_TESTS:
+        got = launcher_script_problems(text, "apps")
+        if not any(reason in p for p in got):
+            err(f"self-test python '{case}': the check missed it (no reason holds {reason!r}: {'; '.join(got)})")
     for case, module_names, builtin_names in DECLARATION_SELF_TESTS:
         if not py_declaration_problems(module_names, builtin_names):
             err(f"self-test declaration '{case}': the verification of the allow lists missed it")
@@ -3601,11 +3758,12 @@ def cmd_shell_commands(root, strict):
     for n in notices:
         print(f"  PENDING (plan 0009 T-3, refused with --strict): {n}")
     print(f"  {STATED_LIMIT}")
-    finish(f"{len(SHELL_SELF_TESTS) + len(DECLARATION_SELF_TESTS)} self-test cases judged right; none of the {count} commands of eww.yuck holds a "
+    print(f"  {OWN_PATH_LIMIT}")
+    finish(f"{len(SHELL_SELF_TESTS) + len(PY_REASON_TESTS) + len(DECLARATION_SELF_TESTS)} self-test cases judged right; none of the {count} commands of eww.yuck holds a "
            f"placeholder or reads more than the declared fields ({len(EXCEPTIONS)} commands of finding 0008 excepted"
            f"{f', {len(notices)} pending reasons for plan 0009 T-3' if notices else ''}), and the launcher's scripts "
-           f"({', '.join(LAUNCHER_SCRIPTS)}) hand no value built at run time to a shell or to the window manager and "
-           "start no input program")
+           f"({', '.join(LAUNCHER_SCRIPTS)}) hand no value built at run time to a shell or to the window manager, start no "
+           "input program, and the Python one does not start itself")
 
 
 # ── 18. no shell arithmetic on another program's output that was not checked to be digits (feature 0009 R-46) ──
