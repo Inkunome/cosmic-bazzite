@@ -34,11 +34,18 @@
 #                     an orphaned shell of eww began (`sh -c` -> `dash toggle` -> `dash close` -> `exec panic`: every
 #                     ancestor kept, the toggle and the shell go on after it); run in a process namespace of its own,
 #                     so that the recovery lists and signals only the processes of the case (PANIC=<file> runs the
-#                     case with another copy of the recovery, to see it fail on the old one)
+#                     case with another copy of the recovery, to see it fail on the old one); since plan 0009 T-22 also
+#                     with the watcher the child of an orphaned script of eww, which is stopped without it
 #   dash-lock-removal (finding L-3 of the re-check T-12) `dash close` removes a lock of the session's commands left over
 #                     for more than 10 s only while holding the flock of ink-dash.lock.reap in the runtime folder, as
 #                     the launcher's script does: while the test holds it the left-over lock stays; once free, it is
 #                     removed (DASH=<file> runs the case with another copy of dash)
+#   dash-writable-reap (plan 0009 T-22, finding L-3 of the re-check T-20) `dash open launcher` with a left-over lock and
+#                     an ink-dash.lock.reap that its group or others may write to (left by an earlier version): the
+#                     file is created again, private, the lock removed and the launcher opened; a link, a folder, a
+#                     pipe, a file in use and a file of another user stay as they are (DASH=<file> as above)
+#   rt-open-restores  (plan 0009 T-22, finding L-4 of the re-check T-20) rt_open goes back to the folder it was called in
+#                     and keeps the mask, whether it opened the file or not
 #   dash-lock-runtime (feature 0009 R-53) `dash` creates the lock of the session's commands only in the runtime folder,
 #                     entered without following a link, owned by the user and writable by nobody else: with no runtime
 #                     folder, an empty or a relative one, a link (also written with a trailing slash), a folder others
@@ -48,7 +55,7 @@
 #                     each runs; with the user's own folder (also written with a trailing slash) the lock is held
 #                     while the close is asked and released after (DASH=<file> runs the case with another copy of dash)
 #   runtime-helper-copies  (feature 0009 R-54, plan 0009 T-21) every script of the session that keeps a file in the
-#                     runtime folder carries the same text of its helpers as dash
+#                     runtime folder carries the same text of its helpers as dash, and changes none outside it
 #   runtime-files     (feature 0009 R-54, plan 0009 T-21) each file the session's commands keep to coordinate (the
 #                     screens' lock, signature and monitor map, the window pill's locks and last place, the guards'
 #                     locks and the launcher's mark, the flyouts' ticket, caffeine's state, the pointer position, the
@@ -485,6 +492,70 @@ dash_close
 if [[ ! -e $DLOCK ]]; then ok "once the flock is free: the left-over lock removed (and the lock dash took, released)"
 else no "once the flock is free: the left-over lock is still there"; fi
 
+case_ dash-writable-reap
+# `dash open launcher` beside stand-ins of the scripts it starts and of the widget program (which lists the launcher as
+# open), with a left-over lock 20 s old and, in the place of ink-dash.lock.reap, each kind of file
+dw="$tmp/dw"
+mkdir -p "$dw/s" "$dw/bin" "$dw/run"
+chmod 0700 "$dw/run"
+cp "$DASH" "$dw/s/dash"
+for f in apps expose; do printf '%s\n' '#!/bin/sh' ':' >"$dw/s/$f"; done
+# shellcheck disable=SC2016 # written for the stand-ins, expanded when they run
+{
+    printf '%s\n' '#!/bin/sh' '[ "$1" = map ] && echo "HEADLESS-1 0"' >"$dw/s/screens"
+    printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>'$dw/eww.log'" '[ "$1" = active-windows ] && echo "launcher: launcher-wide"' \
+        'exit 0' >"$dw/bin/eww"
+    printf '%s\n' '#!/bin/sh' '[ "$2" = get_outputs ] && echo '"'"'[{"name":"HEADLESS-1","active":true,"focused":true,"rect":{"width":1920,"height":1080}}]'"'" \
+        'exit 0' >"$dw/bin/swaymsg"
+    printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>'$dw/rm.log'" 'exec /usr/bin/rm "$@"' >"$dw/bin/rm"
+}
+chmod 0755 "$dw/s/"* "$dw/bin/"*
+WLOCK="$dw/run/ink-dash.lock.d" REAP="$dw/run/ink-dash.lock.reap"
+# (dw_rc is 124 when the open did not end by itself: it waits for its lock 2 s and what the 20 tries take)
+dw_open() {
+    dw_rc=0
+    PATH="$dw/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$dw/run" timeout 20 "$@" bash "$dw/s/dash" open launcher </dev/null >/dev/null 2>&1 || dw_rc=$?
+}
+dw_reset() {
+    rm -rf "$dw/run/"* "$dw/target" "$dw/eww.log" "$dw/rm.log"
+    mkdir "$WLOCK"
+    touch -d '20 seconds ago' "$WLOCK"
+}
+opened() { grep -q '^open launcher-wide --id launcher ' "$dw/eww.log" 2>/dev/null; }
+for mode in 664 620 602 666; do
+    dw_reset
+    echo old >"$REAP"; chmod "$mode" "$REAP"
+    dw_open env
+    if opened && [[ ! -e $WLOCK && $(stat -c %a "$REAP") == 600 && ! -s $REAP ]]; then
+        ok "a removal file of mode $mode: created again, private and empty; the left-over lock removed, the launcher opened"
+    else no "a removal file of mode $mode: opened=$(opened && echo yes || echo no), $(cd "$dw/run" && stat -c '%n %a %s' ink-* | tr '\n' ';')"; fi
+done
+# what is not a regular file of this user stays as it is, and so does the lock: the open is not made
+echo old >"$tmp/dw.other"
+for kind in link folder pipe "in use" "another user's"; do
+    dw_reset
+    echo old >"$dw/target"; chmod 0664 "$dw/target"
+    run=(env)
+    case $kind in
+        link) ln -s "$dw/target" "$REAP" ;;
+        folder) mkdir "$REAP"; chmod 0775 "$REAP" ;;
+        pipe) mkfifo "$REAP"; chmod 0664 "$REAP" ;;
+        "in use") echo old >"$REAP"; chmod 0664 "$REAP"; exec 7<"$REAP"; flock 7 ;;
+        "another user's")   # a file of root's bind-mounted there, in a namespace where root is not mapped
+            : >"$REAP"
+            # shellcheck disable=SC2016 # expanded by the shell in the namespace
+            run=(unshare --user --map-current-user --keep-caps --mount bash -c 'mount --bind /etc/passwd "$0" && [[ ! -O $0 ]] || exit 9; "$@"; stat -c "%a %s" "$0" >"$0.seen"' "$REAP") ;;
+    esac
+    before=$(stat -c '%i %a %s %F' "$REAP")
+    dw_open "${run[@]}"
+    [[ $kind == "in use" ]] && exec 7<&-
+    if [[ $kind == "another user's" && $(cat "$REAP.seen" 2>/dev/null) != "$(stat -c '%a %s' /etc/passwd)" ]]; then
+        no "a removal file that is $kind: the case could not be set up, or the file was changed"
+    elif ! opened && [[ $dw_rc != 124 && ! -e $dw/rm.log && -d $WLOCK && $(stat -c '%i %a %s %F' "$REAP") == "$before" && $(stat -c '%a %s' "$dw/target") == "664 4" ]]; then
+        ok "a removal file that is $kind: left as it is, its removal not even tried, its target untouched; the left-over lock stays"
+    else no "a removal file that is $kind: opened=$(opened && echo yes || echo no), ended with $dw_rc, removals tried [$(cat "$dw/rm.log" 2>/dev/null)], it is now [$(stat -c '%i %a %s %F' "$REAP" 2>&1)], was [$before]"; fi
+done
+
 case_ panic-keeps-its-watcher
 # The recovery lists every process (ps -eo) and signals the orphaned scripts of eww: it runs here only inside a user and
 # process namespace of its own (the first process is the case's own shell), where it can list and signal nothing else.
@@ -497,6 +568,7 @@ if unshare --user --map-current-user --pid --fork --mount-proc true 2>/dev/null;
     cp "$GUARD" "$pk/eww/scripts/ewwguard"
     printf '%s\n' '#!/bin/bash' "echo apply >>'$pk/screens.log'" >"$pk/eww/scripts/screens"
     printf '%s\n' '#!/bin/bash' 'exec sleep 60' >"$pk/eww/scripts/media"
+    printf '%s\n' '#!/bin/bash' "'$pk/eww/scripts/ewwguard' & wait" >"$pk/eww/scripts/workspaces"
     # a stand-in of the session's dash: `dash toggle` runs `dash close`, which hands over to the recovery as the real one
     # does when eww does not answer (`exec panic`), then the toggle goes on
     cat >"$pk/eww/scripts/dash" <<'DASH'
@@ -522,6 +594,9 @@ setsid -f "$S/media" </dev/null >/dev/null 2>&1          # an orphaned script of
 if [[ $how == child ]]; then
     # its parent stands for the window manager: a shell whose command line does not name a script of eww
     G="$S/ewwguard" bash -c '"$G" & wait' </dev/null >/dev/null 2>"$pk/guard-$how.err" &
+elif [[ $how == below ]]; then
+    # its parent is an orphaned script of eww, which the recovery stops with what it started
+    setsid -f "$S/workspaces" </dev/null >/dev/null 2>"$pk/guard-$how.err"
 else
     setsid -f "$S/ewwguard" </dev/null >/dev/null 2>"$pk/guard-$how.err"
 fi
@@ -529,8 +604,9 @@ for _ in $(seq 1 50); do g=$(pgrep -x ewwguard) && m=$(pgrep -f "$S/media") && b
 gp=$(ps -o ppid= -p "$g" | tr -d ' ')
 echo "parent $gp"
 case $how in
-    # the recovery started by another process than the watcher (the recovery key), the watcher an orphan
-    other) "$S/panic" </dev/null >/dev/null 2>&1 ;;
+    # the recovery started by another process than the watcher (the recovery key), the watcher an orphan, or the child of
+    # one
+    other | below) "$S/panic" </dev/null >/dev/null 2>&1 ;;
     # the recovery started at the end of a chain that an orphaned shell of eww began (a button's `sh -c` left when eww
     # was stopped): that shell, its `dash toggle`, then `dash close`, which becomes the recovery
     shell) setsid -f bash -c "\"$S/dash\" toggle; echo 'shell went on' >>'$AFTER'" </dev/null >/dev/null 2>&1 ;;
@@ -549,12 +625,13 @@ alive "$g" && echo "watcher alive" || echo "watcher gone"
 [[ -s $pk/screens.log ]] && echo "bar asked" || echo "bar not asked"
 [[ -d $XDG_RUNTIME_DIR/ink-dash.lock.d ]] && echo "lock kept" || echo "lock removed"
 alive "$m" && echo "orphan alive" || echo "orphan stopped"
+if [[ $how == below ]]; then alive "$gp" && echo "parent alive" || echo "parent stopped"; fi
 pgrep -x panic >/dev/null && echo "recovery running" || echo "recovery ended"
 [[ -e $XDG_RUNTIME_DIR/ink-eww-stuck ]] && echo "mark kept" || echo "mark removed"
 INNER
-    for how in orphan child other shell; do
+    for how in orphan child other shell below; do
         out=$(timeout 30 unshare --user --map-current-user --pid --fork --mount-proc bash "$pk/inner.sh" "$pk" "$how" 2>&1 || true)
-        parent=$(sed -n 's/^parent //p' <<<"$out")
+        parent=$(sed -n 's/^parent \([0-9]*\)$/\1/p' <<<"$out")
         wants=("watcher alive" "bar asked" "lock removed" "orphan stopped" "recovery ended" "mark removed")
         case $how in
             orphan) what="a watcher whose parent is the first process" ;;
@@ -563,8 +640,10 @@ INNER
             other) what="a recovery started by another process, the watcher an orphan" ;;
             shell) what="a recovery at the end of a chain an orphaned shell of eww began, the watcher an orphan"
                    wants+=("toggle went on" "shell went on") ;;
+            # finding L-4 of the re-check T-20: a process to keep below one that is stopped with its descendants
+            below) what="a watcher that is the child of an orphaned script of eww"; wants+=("parent stopped") ;;
         esac
-        if [[ $how == child ]]; then
+        if [[ $how == child || $how == below ]]; then
             [[ $parent =~ ^[0-9]+$ && $parent != 1 ]] || no "$what: its parent is [$parent]"
         else
             [[ $parent == 1 ]] || no "$what: the watcher's parent is [$parent], not 1 (the case does not set up what it tests)"
@@ -700,17 +779,59 @@ else
 fi
 
 case_ runtime-helper-copies
-# every script of the session that keeps a file in the runtime folder carries the same text of its helpers, dash's
+# every script of the session that keeps a file in the runtime folder carries the same text of its helpers, dash's; so
+# does launch, which only asks whether there is a usable one (plan 0009 T-22). None of them, dash included, changes a
+# helper outside that text (finding L-4 of the re-check T-20: a second definition after it was not seen): in the rest of
+# the script no line defines, removes or aliases one of their names (what is not seen: a definition through eval or a
+# sourced file)
 rt_block() { sed -n '/^# ── the session.s runtime folder (feature 0009 R-53, R-54)/,/^# ── end of the session.s runtime folder ──$/p' "$1"; }
 rt_ref=$(rt_block "$DASH")
 if [[ -z $rt_ref ]]; then
     no "dash holds no copy of the runtime folder's helpers"
 else
-    for f in "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,popopen,caffeine,wslayout} "$RT_GAMEGUARD"; do
+    for f in "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,popopen,caffeine,wslayout,launch} "$RT_GAMEGUARD"; do
         if [[ $(rt_block "$f") == "$rt_ref" ]]; then ok "${f##*/}: the same helpers as dash"
         else no "${f##*/}: its runtime folder's helpers differ from dash's, or are missing"; fi
     done
+    # rt_changed FILE: the lines outside the text that define (`name()`, `function name`), remove or alias a helper
+    rt_names='(rt_[a-z_]+|in_runtime)'
+    rt_changed() {
+        sed '/^# ── the session.s runtime folder (feature 0009 R-53, R-54)/,/^# ── end of the session.s runtime folder ──$/d' "$1" |
+            grep -vE '^[[:space:]]*#' |
+            grep -nE "(^|[^A-Za-z0-9_])${rt_names}[[:space:]]*\([[:space:]]*\)|(^|[^A-Za-z0-9_])(function|unset|alias|declare|typeset|local)[[:space:]].*${rt_names}([^A-Za-z0-9_]|\$)"
+    }
+    for f in "$DASH" "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,popopen,caffeine,wslayout,launch} "$RT_GAMEGUARD"; do
+        if out=$(rt_changed "$f"); then no "${f##*/}: a helper changed outside their text: $out"
+        else ok "${f##*/}: no helper changed outside their text"; fi
+    done
+    # the search itself, on what it must find
+    # shellcheck disable=SC2016 # lines of a script, not run here
+    for line in 'rt_usable() { [[ -n $1 ]]; }' 'if true; then rt_enter () { :; }; fi' 'function rt_private { :; }' \
+                'in_runtime() { "$@"; }' 'unset -f rt_usable' 'shopt -s expand_aliases; alias rt_usable=true'; do
+        { cat "$DASH"; printf '%s\n' "$line"; } >"$tmp/redefined"
+        if rt_changed "$tmp/redefined" >/dev/null; then ok "seen: $line"; else no "not seen: $line"; fi
+    done
 fi
+
+case_ rt-open-restores
+# rt_open (its text in dash) goes back to the folder it was called in and leaves the mask as it was, whether it opened
+# the file or not (finding L-4 of the re-check T-20); and what it opened is the runtime folder's file, private
+ro="$tmp/ro"
+mkdir -p "$ro/run" "$ro/shared" "$ro/cwd"
+chmod 0700 "$ro/run"; chmod 0777 "$ro/shared"
+ln -s "$ro/target" "$ro/run/ink-link"
+for spec in "8 $ro/run ink-a opened" "9 $ro/run ink-b opened" "9 $ro/run ink-link refused" "8 $ro/shared ink-c refused" \
+            "9 $ro/none ink-d refused"; do
+    read -r fd rt name want <<<"$spec"
+    # shellcheck disable=SC2016 # expanded by the shell that runs the helpers
+    got=$(cd "$ro/cwd" && XDG_RUNTIME_DIR="$rt" bash -c 'umask 027; eval "$1"; if rt_open "$2" "$3"; then r=opened; else r=refused; fi
+        echo "$r $PWD $(pwd -P) $(umask)"; [[ $r == refused ]] || readlink "/proc/$$/fd/$2"' _ "$(rt_block "$DASH")" "$fd" "$name")
+    expected="$want $ro/cwd $(cd "$ro/cwd" && pwd -P) 0027"
+    [[ $want == refused ]] || expected+=$'\n'"$(cd "$rt" && pwd -P)/$name"
+    if [[ $got == "$expected" ]] && { [[ $want == refused ]] || [[ $(stat -c %a "$rt/$name") == 600 ]]; } && [[ ! -e $ro/target ]]; then
+        ok "rt_open $fd $name in ${rt#"$ro"/}: $want, back in the folder it was called in, the mask as it was"
+    else no "rt_open $fd $name in ${rt#"$ro"/}: [$got], not [$expected]"; fi
+done
 
 case_ runtime-files
 # feature 0009 R-54: each file the session's commands keep to coordinate among themselves is created only in the runtime

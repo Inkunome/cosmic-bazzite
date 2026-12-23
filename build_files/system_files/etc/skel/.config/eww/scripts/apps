@@ -10,8 +10,6 @@
   apps dock-sync         push them to eww (variable dock_apps); the screens script runs it before opening a dock
   apps dock-toggle <token>  add an application to the dock, or remove it from the dock
   apps nav next|prev|right|left   move the selection in the open launcher
-  apps clear-message <text>   (started by this script) clear the confirmation line after a few seconds if it still
-                         holds <text>
 
 Enter in the search field runs `apps run <the field's text>` (the field's own command: the window manager binds no
 Return in the launcher's modes). It starts the entry drawn as selected in the list the launcher shows, and only when
@@ -29,8 +27,11 @@ designates an application of the index held at that moment. An application is st
 one argument after `--`, to the system's desktop-entry launcher (gtk-launch), as a process of its own, and only when the
 file that launcher will start for that identifier is the file of the entry the index holds: this script never reads an
 entry's command, never builds a command line, starts no shell and never hands text to the window manager. It
-starts only compiled programs: eww-wayland (the image's `eww` is a shell script in front of it), swaymsg,
-notify-send, gtk-launch or gtk4-launch, and itself; it closes the launcher itself, as `dash close` does.
+starts only compiled programs, each by its name: eww-wayland (the image's `eww` is a shell script in front of it),
+swaymsg, notify-send, gtk-launch or gtk4-launch. It never starts itself (feature 0009 R-55): its own file is one that
+any program of the user can rewrite, so what a confirmation needs later (clearing the line) is done by the process that
+showed it. It closes the launcher itself, as `dash close` does. With no usable runtime folder it starts no application,
+whether Enter or a click asks (R-54, start()).
 """
 import configparser
 import fcntl
@@ -653,24 +654,17 @@ def selected():
 
 
 def say(text):
-    """Show a short confirmation in the open launcher (variable lmsg, drawn by a label), and clear it after a few
-    seconds unless a newer message replaced it: this script started again as a process of its own (`clear-message`),
-    with the text as one argument. No shell (feature 0009 R-31)."""
+    """Show a short confirmation in the open launcher (variable lmsg, drawn by a label), then wait MESSAGE_SECONDS and
+    clear it, unless a newer message replaced it. This process does the waiting: the script starts neither itself nor
+    a shell for it (feature 0009 R-55, R-31). It is the last thing a command does (nothing of a command comes after it,
+    and no lock is held). eww runs each command in a thread of its own and stops it after the widget's :timeout (10 s
+    for every button that calls this script; Enter runs detached): a command stopped before the clearing, because
+    building the index took most of those 10 s, leaves its message until the next one."""
     text = label_text(plain(text, 4 * TEXT_MAX))
     run_quiet(["eww-wayland", "update", f"lmsg={text}"])
-    try:
-        subprocess.Popen([os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps"), "clear-message", text],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
-    except OSError:
-        pass
-
-
-def cmd_clear_message(text):
     time.sleep(MESSAGE_SECONDS)
     if eww_get_exact("lmsg") == text:
         run_quiet(["eww-wayland", "update", "lmsg="])
-    return 0
 
 
 def markup_escaped(text):
@@ -758,21 +752,50 @@ def runtime_file(dfd, name):
     reading and writing without following a link and created readable and writable by this user only, when it is a
     regular file of this user that nobody else may write to; None otherwise. Every file this script shares with the
     session's other commands to coordinate (a lock, the record of the last start) is opened by this function only, so
-    it is never created or used anywhere but in the runtime folder (feature 0009 R-54)."""
+    it is never created or used anywhere but in the runtime folder (feature 0009 R-54).
+
+    A regular file of this user that its group or others may write to was left by an earlier version of the session's
+    commands, which created it under the session's mask: it is removed, its content never read, and created again,
+    private (remove_writable). Anything else of that name (a link, which is not followed; a file of another user; a
+    folder, a pipe, a device) is left as it is and not used."""
     if dfd is None:
         return None
-    try:
-        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022:
-            return fd
-    except OSError:
-        pass
-    os.close(fd)
+    for _ in range(2):
+        try:
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+        except OSError:
+            return None
+        again = False
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+                if not st.st_mode & 0o022:
+                    return fd
+                again = remove_writable(dfd, name, fd, st)
+        except OSError:
+            pass
+        os.close(fd)
+        if not again:
+            return None
     return None
+
+
+def remove_writable(dfd, name, fd, st):
+    """Remove the file `name` of the runtime folder `dfd`, opened as `fd` with the status `st`, which others than this
+    user may write to. Only while holding its flock, tried and not waited for: a command that holds it is using the
+    file as a lock, and with the name removed under it a second command could take the new file's lock beside it. Only
+    while the name is still that very file: another command may have replaced it already. True when the name no longer
+    is that file, so that it can be opened again; False when it was left there."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        now = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
+            os.unlink(name, dir_fd=dfd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def leave_stuck_mark(dfd):
@@ -975,10 +998,19 @@ def start(apps, app):
     """Hand the identifier, as one argument after `--`, to the desktop-entry launcher, which reads the entry and starts
     the application with no shell; tell the person when it reports a failure.
 
-    Before that, the file the desktop-entry launcher will start for the identifier is asked of GLib: when it is not the
+    Every start of an application goes through this function (Enter, and a click on a tile, on a result or on the
+    dock), and the first thing it does is to require the session's runtime folder: with none that is usable
+    (runtime_folder()), nothing starts, nothing is closed and nothing is said (feature 0009 R-54). The desktop-entry
+    launcher is started nowhere else in this script (test_apps.py verifies both).
+
+    Then the file the desktop-entry launcher will start for the identifier is asked of GLib: when it is not the
     file of the entry the index holds (a file in a subfolder, a hidden entry, a doubled suffix, another data folder),
     or when that cannot be established, nothing starts and the token is refused as one that designates no application.
     When GLib finds no entry it can start (a program that cannot be found), nothing starts and the person is told."""
+    dfd = runtime_folder()
+    if dfd is None:
+        return 0
+    os.close(dfd)
     if special_file_on_the_way(app["id"]):
         return refuse(apps, True)
     try:
@@ -1205,8 +1237,6 @@ def main(argv):
             step = 1 if args and args[0] in ("next", "right") else -1 if args and args[0] in ("prev", "left") else 0
             run_quiet(["eww-wayland", "update", f"sel={((sel or 0) + step) % len(items)}"])
         return 0
-    if cmd == "clear-message" and len(args) == 1:
-        return cmd_clear_message(args[0])
     sys.stderr.write(__doc__)
     return 2
 

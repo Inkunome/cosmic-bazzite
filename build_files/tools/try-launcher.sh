@@ -511,12 +511,16 @@ others=$(find "$INK" -mindepth 1 -maxdepth 1 ! -name pinned ! -name dock | head 
 printf 'qxtry-k1\n' >"$dir/managed-pinned"
 rm -f -- "$INK/pinned"
 ln -s "$dir/managed-pinned" "$INK/pinned"
-"$CFG/scripts/apps" toggle-pin qxtry-k2 >/dev/null 2>&1 || true
-[[ -L $INK/pinned && $(readlink "$INK/pinned") == "$dir/managed-pinned" ]] || why+=("the link was replaced")
-[[ $(cat "$dir/managed-pinned") == "qxtry-k1" ]] || why+=("the file behind the link was changed")
+# (the command shows its message, waits, clears it and ends: R-55, the script starts no copy of itself for that)
+"$CFG/scripts/apps" toggle-pin qxtry-k2 >/dev/null 2>&1 &
+said_pid=$!
 lmsg_is() { [[ $(eww get lmsg 2>/dev/null) == "$1" ]]; }
 until_ "$W" lmsg_is "the pinned list is managed elsewhere: it was not changed" \
     || why+=("the confirmation line says [$(eww get lmsg 2>/dev/null)]")
+wait "$said_pid" || true
+lmsg_is "" || why+=("the confirmation line still says [$(eww get lmsg 2>/dev/null)] once the command has ended")
+[[ -L $INK/pinned && $(readlink "$INK/pinned") == "$dir/managed-pinned" ]] || why+=("the link was replaced")
+[[ $(cat "$dir/managed-pinned") == "qxtry-k1" ]] || why+=("the file behind the link was changed")
 rm -f -- "$INK/pinned"
 result "7 (a list file replaced by a rename with its mode; a list file that is a link left alone, and said so)" "${why[@]}"
 
@@ -548,9 +552,11 @@ e = json.load(sys.stdin)[0]
 print(e["name"]); print(e["ltext"]); print(e["initial"])' 2>/dev/null) || fields=""
 [[ $fields == "$BS_NAME"$'\n''Qxl a\\nb \\q end'$'\n''Q' ]] || why+=("pushed [${fields//$'\n'/|}]")
 if [[ -n $shot ]] && command -v grim >/dev/null; then grim "${shot%.png}-names.png" && echo "note item 9: screenshot ${shot%.png}-names.png"; fi
-"$CFG/scripts/apps" toggle-pin qxtry-bs >/dev/null 2>&1 || true
+"$CFG/scripts/apps" toggle-pin qxtry-bs >/dev/null 2>&1 &
+said_pid=$!
 until_ "$W" lmsg_is 'pinned Qxl a\\nb \\q end to the launcher' || why+=("the confirmation line holds [$(eww get lmsg 2>/dev/null)]")
 if [[ -n $shot ]] && command -v grim >/dev/null; then grim "${shot%.png}-confirm.png"; fi
+wait "$said_pid" || true
 close_launcher
 rm -f -- "$INK/pinned"
 result "9 (a name with a backslash and a letter: labels given it with the backslash doubled, so drawn as written)" "${why[@]}"

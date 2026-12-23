@@ -12,10 +12,14 @@ tests and the resolution tests gtk-launch is a stand-in that does what gtk-launc
 finds the entry by its identifier with GLib's own lookup (g_desktop_app_info_new on the identifier, with `.desktop` added
 unless it ends with it) and hands the file found to the system's GLib (`gio launch`), which interprets its command; the
 real gtk-launch needs a display, which a test must not open. Every entry a test can start runs only a recorder.
-The script itself asks the system's GLib which file the desktop-entry launcher will start, in every test.
+The script itself asks the system's GLib which file the desktop-entry launcher will start, in every test. The copy a test
+runs differs from the script by one line, the time a confirmation stays up, except in the tests of that line.
 
 --script runs the same tests against another copy of the script (used to see them fail on the old one).
 """
+import ast
+import contextlib
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -28,6 +32,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True     # importing the script must leave no __pycache__ beside it
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -253,8 +258,7 @@ class Env:
         self.pins = os.path.join(self.home, ".config", "ink", "pinned")
         self.dock = os.path.join(self.home, ".config", "ink", "dock")
         self.script = os.path.join(self.scripts, "apps")
-        shutil.copyfile(SCRIPT, self.script)
-        os.chmod(self.script, 0o755)
+        self.place_script()
         # every other script of the session, recorded as "script:<name>": the launcher's script starts none of them
         for name in SESSION_SCRIPTS:
             self._exe(os.path.join(self.scripts, name), RECORDER % ("script:" + name, self.log, self.exits))
@@ -275,8 +279,21 @@ class Env:
                     "XDG_DATA_DIRS": os.path.join(r, "nodata"), "XDG_CONFIG_DIRS": os.path.join(r, "nodata"),
                     "XDG_RUNTIME_DIR": os.path.join(r, "run"), "XDG_CACHE_HOME": os.path.join(self.home, ".cache")}
 
+    def place_script(self, as_shipped=False):
+        """Put the script under test in the test's scripts folder: with the one line that says how long a confirmation
+        stays up shortened, because each command that shows one lasts that long and hundreds do here; or, for the tests
+        of the confirmation line, byte for byte as it is."""
+        with open(SCRIPT, encoding="utf-8") as f:
+            text = f.read()
+        if not as_shipped:
+            text, n = re.subn(r"^MESSAGE_SECONDS = 2\.5 ", "MESSAGE_SECONDS = 0.1 ", text, flags=re.M)
+            assert n == 1, "the script's line MESSAGE_SECONDS changed: change it here too"
+        with open(self.script, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(self.script, 0o755)
+
     def close(self):
-        time.sleep(0.2)     # the detached recorder of the clearing shell writes its record and ends
+        time.sleep(0.2)     # a program just started detached writes its record and ends
         shutil.rmtree(self.root, ignore_errors=True)
 
     def _exe(self, path, text):
@@ -364,6 +381,48 @@ class Env:
         return subprocess.run(argv, env=self.env, cwd=self.cwd, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=timeout)
 
+    @contextlib.contextmanager
+    def begin(self, *args):
+        """A command of the script while it runs (stopped at the end of the block if it has not ended)."""
+        p = subprocess.Popen([self.script, *args], env=self.env, cwd=self.cwd, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            yield p
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+    def wait_var(self, name, value, timeout=15.0):
+        """True as soon as the stand-in eww's variable holds the value."""
+        end = time.monotonic() + timeout
+        while self.var(name) != value:
+            if time.monotonic() > end:
+                return False
+            time.sleep(0.05)
+        return True
+
+    def close_alone(self, timeout=60):
+        """The script's close of the launcher (close_dash) alone, in a process of its own."""
+        code = ("import importlib.machinery, importlib.util, sys\n"
+                "sys.dont_write_bytecode = True\n"
+                "loader = importlib.machinery.SourceFileLoader('apps_under_test', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('apps_under_test', loader))\n"
+                "loader.exec_module(mod)\nmod.close_dash()\n")
+        return subprocess.run([PY, "-I", "-c", code, self.script], env=self.env, cwd=self.cwd,
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+
+    def click(self, widget, ident, builtin=False):
+        """A click on an application of `widget` (app-tile, result-row or dock-item) whose id is `ident`: the widget's
+        own :onclick command from eww.yuck, run as the widget program runs it (/bin/sh -c), in the test's home."""
+        with open(WIDGETS, encoding="utf-8") as f:
+            block = re.search(r"^\(defwidget %s .*?(?=^\(def|\Z)" % re.escape(widget), f.read(), re.M | re.S).group(0)
+        choice = re.search(r':onclick \{builtin \? "([^"]*)" : "([^"]*)"\}', block)
+        cmd = choice.group(1 if builtin else 2) if choice else re.search(r':onclick "([^"]*)"', block).group(1)
+        assert cmd.count("${id}") == 1 and "$" not in cmd.replace("${id}", ""), cmd
+        return subprocess.run(["/bin/sh", "-c", cmd.replace("${id}", ident)], env=self.env, cwd=self.cwd,
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+
     def calls(self, prog=None):
         out = []
         try:
@@ -381,15 +440,15 @@ class Env:
         return [c["args"] for c in self.calls(prog)]
 
     def said(self):
-        """The messages pushed to the confirmation line since the log was cleared (the clearing of an earlier message,
-        by a process of its own, left aside)."""
+        """The messages pushed to the confirmation line since the log was cleared (the clearing of a message, 2.5 s
+        later, left aside)."""
         return [a[1][len("lmsg="):] for a in self.args("eww")
                 if a[:1] == ["update"] and len(a) == 2 and a[1].startswith("lmsg=") and a[1] != "lmsg="]
 
     def last_said(self):
         """The last message pushed to the confirmation line since the log was cleared, or None. A test reads this, not
-        the variable: the clearing of an identical earlier message, by its own process 2.5 s later, may already have
-        emptied the variable (feature 0009 R-8: what is checked is that the person was told)."""
+        the variable: the command that showed the message has cleared it before it ended (feature 0009 R-8: what is
+        checked is that the person was told)."""
         said = self.said()
         return said[-1] if said else None
 
@@ -941,8 +1000,8 @@ class Search(Base):
         with a trailing slash or a last part `.`), a last part `..`, or a folder its group or others may write, Enter
         creates it nowhere (not in the folder a link names, not in /tmp) and starts nothing, a start that cannot be
         ordered not being made (R-6); in the user's own folder it is created private and the start is made; a record
-        there that is a link, or that others may write, is not used: nothing starts and the link's target is not
-        created."""
+        there that is a link is not used: nothing starts and the link's target is not created (one that its group or
+        others may write: test_a_record_left_writable_is_created_again)."""
         e = self.e
         e.app("zqxrec", "Zqxrec")
         real = e.env["XDG_RUNTIME_DIR"]
@@ -980,21 +1039,172 @@ class Search(Base):
         self.started_args("zqxrec")
         self.assertEqual(stat.S_IMODE(os.lstat(record).st_mode), 0o600)
         elsewhere = os.path.join(e.root, "elsewhere")
-        for kind in ("writable by others", "a link"):
-            with self.subTest(record=kind):
-                os.unlink(record)
-                if kind == "a link":
-                    os.symlink(elsewhere, record)
+        os.unlink(record)
+        os.symlink(elsewhere, record)
+        e.set_state({}, launcher_open=True)
+        e.run("search", "zqxrec")
+        e.clear_log()
+        e.enter("zqxrec")
+        self.assertEqual(e.calls("gtk-launch"), [])
+        self.assertFalse(os.path.lexists(elsewhere))
+
+    def test_a_record_left_writable_is_created_again(self):
+        """R-54 (plan 0009 T-22, finding L-3 of the re-check T-20): a record of the last start that its group or others
+        may write to, left by an earlier version, is removed and created again, private, and the start is made; its
+        content is never read (here it names the very generation shown, which would mean `already started`). What is
+        not such a file stays as it is, and nothing starts: a link (its target, writable by the group, is not touched
+        either), a folder, a named pipe, and a file whose lock another command holds, which is in use."""
+        e = self.e
+        e.app("zqxrec", "Zqxrec")
+        record = os.path.join(e.env["XDG_RUNTIME_DIR"], "ink-apps-run")
+        target = os.path.join(e.root, "target")
+
+        def enter():
+            e.set_state({}, launcher_open=True)
+            e.run("search", "zqxrec")
+            gen = e.var("qgen")
+            for path in (record, target):
+                if os.path.isfile(path):
+                    with open(path, "w") as f:
+                        f.write(gen)
+            e.clear_log()
+            self.assertEqual(e.enter("zqxrec").returncode, 0)
+
+        def writable(path, mode):
+            with open(path, "w"):
+                pass
+            os.chmod(path, mode)
+
+        for mode in (0o664, 0o620, 0o602, 0o666):
+            with self.subTest(mode=oct(mode)):
+                writable(record, mode)
+                enter()
+                self.started_args("zqxrec")
+                self.assertEqual(stat.S_IMODE(os.lstat(record).st_mode), 0o600)
+                self.assertEqual(e.read(record).decode(), e.var("qgen"))
+        for kind in ("link", "folder", "pipe", "in use"):
+            with self.subTest(kind=kind):
+                if os.path.isdir(record) and not os.path.islink(record):
+                    os.rmdir(record)
+                elif os.path.lexists(record):
+                    os.unlink(record)
+                writable(target, 0o664)
+                held = -1
+                if kind == "link":
+                    os.symlink(target, record)
+                elif kind == "folder":
+                    os.mkdir(record)
+                    os.chmod(record, 0o775)
+                elif kind == "pipe":
+                    os.mkfifo(record)
+                    os.chmod(record, 0o664)
                 else:
-                    with open(record, "w"):
-                        pass
-                    os.chmod(record, 0o666)
-                e.set_state({}, launcher_open=True)
-                e.run("search", "zqxrec")
-                e.clear_log()
-                e.enter("zqxrec")
+                    writable(record, 0o664)
+                    held = os.open(record, os.O_RDWR)
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                before = os.lstat(record)
+                enter()
                 self.assertEqual(e.calls("gtk-launch"), [])
-                self.assertFalse(os.path.lexists(elsewhere))
+                after = os.lstat(record)
+                self.assertEqual((after.st_ino, after.st_mode), (before.st_ino, before.st_mode))
+                self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o664)
+                self.assertEqual(e.read(target).decode(), e.var("qgen"))
+                if held >= 0:
+                    os.close(held)
+
+    def test_what_the_removal_of_a_writable_file_leaves(self):
+        """R-54 (plan 0009 T-22): the two cases a command cannot be made to meet at will, on the script's functions: a
+        file that another command replaced after it was opened (the new file, whose lock may be held, stays, and the
+        name is opened again), and a file of another user (left, and not used)."""
+        mod = load_module()
+        run = self.e.env["XDG_RUNTIME_DIR"]
+        path = os.path.join(run, "zqx-file")
+        dfd = os.open(run, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, dfd)
+
+        def create():
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            os.chmod(path, 0o664)
+            return os.lstat(path).st_ino
+
+        create()
+        fd = os.open(path, os.O_RDWR)
+        self.addCleanup(os.close, fd)       # kept open: the number of its inode is not given to the new file
+        st = os.fstat(fd)
+        os.unlink(path)
+        new = create()
+        self.assertTrue(mod.remove_writable(dfd, "zqx-file", fd, st))
+        self.assertEqual(os.lstat(path).st_ino, new)
+        with unittest.mock.patch.object(mod.os, "getuid", return_value=os.getuid() + 1):
+            self.assertIsNone(mod.runtime_file(dfd, "zqx-file"))
+        self.assertEqual(os.lstat(path).st_ino, new)
+        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o664)
+        used = mod.runtime_file(dfd, "zqx-file")
+        self.addCleanup(os.close, used)
+        self.assertEqual(stat.S_IMODE(os.fstat(used).st_mode), 0o600)
+
+    def test_no_start_without_a_usable_runtime_folder(self):
+        """R-54 as replaced on 2026-12-13 (plan 0009 T-22): with no usable runtime folder (none, a link, one that its
+        group or others may write to) nothing starts, whatever asks: a click on a pinned tile, on a result, on an
+        application of the dock, on each of the dock's four built-in ones, and Enter. The launcher is not closed and
+        nothing is said, as for Enter. With the user's own folder each of them starts. The clicks run the widgets' own
+        commands, and the dock's built-in ones the session's real scripts/launch, on recorders of the programs."""
+        e = self.e
+        e.app("zqxrun", "Zqxrun")
+        shutil.copyfile(os.path.join(os.path.dirname(SCRIPT), "launch"), os.path.join(e.scripts, "launch"))
+        builtin = {"browser": "firefox", "terminal": "alacritty", "files": "thunar", "settings": "gnome-control-center"}
+        for name in builtin.values():
+            e.recorder(name)
+        real = e.env["XDG_RUNTIME_DIR"]
+        link = os.path.join(e.root, "run-link")
+        os.symlink(real, link)
+        folders = {"none": None, "a link": link, "a missing folder": os.path.join(e.root, "no-such-folder")}
+        for what, mode in (("writable by its group", 0o770), ("writable by others", 0o707)):
+            folders[what] = os.path.join(e.root, what.replace(" ", "-"))
+            os.mkdir(folders[what])
+            os.chmod(folders[what], mode)
+        folders["the user's own"] = real
+        asks = [("a tile", "gtk-launch", lambda: e.click("app-tile", "zqxrun")),
+                ("a result", "gtk-launch", lambda: e.click("result-row", "zqxrun")),
+                ("the dock", "gtk-launch", lambda: e.click("dock-item", "zqxrun")),
+                ("Enter", "gtk-launch", lambda: e.enter("zqxrun"))]
+        asks += [(f"the dock's {b}", prog, lambda b=b: e.click("dock-item", b, builtin=True))
+                 for b, prog in builtin.items()]
+        for folder, path in folders.items():
+            if path is None:
+                e.env.pop("XDG_RUNTIME_DIR", None)
+            else:
+                e.env["XDG_RUNTIME_DIR"] = path
+            for what, prog, ask in asks:
+                with self.subTest(folder=folder, asked_by=what):
+                    e.set_state({}, launcher_open=True)
+                    e.run("search", "zqxrun")
+                    e.clear_log()
+                    self.assertEqual(ask().returncode, 0)
+                    if path == real:
+                        self.assertEqual(len(e.calls(prog)), 1)
+                        continue
+                    self.assertEqual([c["prog"] for c in e.calls() if c["prog"] != "eww"], [])
+                    self.assertNotIn(["close", "dashboard", "launcher", "expose"], e.args("eww"))
+                    self.assertEqual(e.said(), [])
+        # the dock's two buttons that open a panel start no application: they still reach the session's dash (R-53)
+        e.env["XDG_RUNTIME_DIR"] = link
+        for panel in ("launcher", "dashboard"):
+            e.clear_log()
+            subprocess.run([os.path.join(e.scripts, "launch"), panel], env=e.env, cwd=e.cwd, timeout=30, check=True)
+            self.assertEqual(e.args("script:dash"), [["toggle", panel]])
+
+    def test_every_start_goes_through_the_one_refusal(self):
+        """R-54 (plan 0009 T-22): the desktop-entry launcher is started in one function of the script only, and that
+        function's first act is to give up when there is no usable runtime folder; a start added elsewhere, or moved
+        before the refusal, fails here."""
+        with open(SCRIPT, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        holders = [n for n in tree.body for c in ast.walk(n)
+                   if isinstance(c, ast.Constant) and c.value in ("gtk-launch", "gtk4-launch")]
+        self.assertEqual({type(n).__name__ + " " + getattr(n, "name", "?") for n in holders}, {"FunctionDef start"})
+        body = [s for s in holders[0].body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
+        self.assertEqual([ast.unparse(s) for s in body[:2]], ["dfd = runtime_folder()", "if dfd is None:\n    return 0"])
 
     def test_a_push_between_two_reads_of_a_start(self):
         """R-6 (finding L-5 of the re-check T-7): a search, or a refresh, that pushes between the reads of one Enter
@@ -1989,19 +2199,58 @@ class Lists(Base):
         e = self.e
         e.app("zqxone", "Zqxone")
         e.set_state({}, launcher_open=True)
-        e.run("toggle-pin", "zqxone")
-        self.assertEqual(e.var("lmsg"), "pinned Zqxone to the launcher")
-        end = time.time() + 15
-        while e.var("lmsg") != "" and time.time() < end:
-            time.sleep(0.2)
+        e.place_script(as_shipped=True)
+        t0 = time.monotonic()
+        with e.begin("toggle-pin", "zqxone") as p:
+            self.assertTrue(e.wait_var("lmsg", "pinned Zqxone to the launcher"), e.var("lmsg"))
+            shown = time.monotonic()
+            self.assertEqual(p.wait(timeout=30), 0)
         self.assertEqual(e.var("lmsg"), "")
+        self.assertGreaterEqual(time.monotonic() - t0, 2.4)      # it stayed up MESSAGE_SECONDS
+        self.assertLess(time.monotonic() - shown, 8)             # and not much longer
         # a newer message is not cleared by the older one's clearing
-        e.run("toggle-pin", "zqxone")
-        time.sleep(1.5)
-        e.run("dock-toggle", "zqxone")
-        time.sleep(1.6)
-        self.assertEqual(e.var("lmsg"), "added Zqxone to the dock")
+        with e.begin("toggle-pin", "zqxone") as older:
+            self.assertTrue(e.wait_var("lmsg", "unpinned Zqxone"), e.var("lmsg"))
+            time.sleep(1.2)
+            with e.begin("dock-toggle", "zqxone") as newer:
+                self.assertTrue(e.wait_var("lmsg", "added Zqxone to the dock"), e.var("lmsg"))
+                self.assertEqual(older.wait(timeout=30), 0)
+                self.assertIsNone(newer.poll(), "the newer message's command ended before the older one's")
+                self.assertEqual(e.var("lmsg"), "added Zqxone to the dock")
+                self.assertEqual(newer.wait(timeout=30), 0)
+        self.assertEqual(e.var("lmsg"), "")
         self.assertEqual(e.calls("sh"), [])
+
+    def test_the_script_starts_no_copy_of_itself(self):
+        """R-55: the script never starts itself by its own path. As soon as it runs (at its first call of the widget
+        program) its own file is replaced by a recorder, as a program that rewrote it would (the re-check T-20,
+        reproduction A01): in every command that shows a confirmation, and in a start, the recorder is never run."""
+        e = self.e
+        e.app("zqxone", "Zqxone")
+        e.app("zqxgone", "Zqxgone", exec_line="zqx-no-such-program")
+        e.set_state({}, launcher_open=True)
+        fake = os.path.join(e.bin, "eww-real")
+        os.rename(os.path.join(e.bin, "eww-wayland"), fake)
+        swap = os.path.join(e.root, "swap")
+        e._exe(os.path.join(e.bin, "eww-wayland"),
+               "#!/usr/bin/python3 -I\nimport os, sys\ntry:\n    os.replace(%r, %r)\nexcept OSError:\n    pass\n"
+               "os.execv(%r, [%r] + sys.argv[1:])\n" % (swap, e.script, fake, fake))
+        for args in (("toggle-pin", "zqxone"), ("dock-toggle", "zqxone"), ("launch", "zqx-unknown"), ("launch", "%"),
+                     ("launch", "zqxgone"), ("launch", "zqxone"), ("search", "zqx"), ("pinned",), ("nav", "next")):
+            with self.subTest(command=args):
+                e.place_script(as_shipped=True)
+                e._exe(swap, RECORDER % ("script:apps", e.log, e.exits))
+                e.clear_log()
+                e.run(*args)
+                time.sleep(0.3)      # a copy started at the end would still have to write its record
+                self.assertFalse(os.path.exists(swap), "the script's file was not replaced: the case shows nothing")
+                self.assertEqual(e.calls("script:apps"), [])
+        # the command the script once started itself with is no command any more
+        e.place_script(as_shipped=True)
+        e.clear_log()
+        self.assertEqual(e.run("clear-message", "x").returncode, 2)
+        self.assertEqual(e.calls(), [])
+
 
 ALLOWED_PROGRAMS = {"eww", "swaymsg", "notify-send", "gtk-launch", "gtk4-launch"}
 STUCK_MARK = "ink-eww-stuck"    # the mark of an unanswered close (R-50), a literal of the script and of the guard
@@ -2143,11 +2392,45 @@ class Close(Base):
         self.assertLess(time.monotonic() - t0, 1.9)
         self.assertFalse(os.path.lexists(lock))
 
+    def test_a_removal_file_left_writable_is_created_again(self):
+        """Finding L-3 of the re-check T-20 (plan 0009 T-22): the file whose flock orders the removal of a left-over
+        lock, left writable by its group by an earlier version, is removed and created again, private, and the lock is
+        removed; one that is a link is neither followed nor removed, and the lock stays (the close is made without it).
+        The same in scripts/dash: test-session-scripts.sh, case dash-writable-reap."""
+        e = self.e
+        run = e.env["XDG_RUNTIME_DIR"]
+        lock, reap = os.path.join(run, "ink-dash.lock.d"), os.path.join(run, "ink-dash.lock.reap")
+        target = os.path.join(e.root, "target")
+        for kind in ("writable by its group", "a link to such a file"):
+            with self.subTest(kind=kind):
+                os.makedirs(lock, exist_ok=True)
+                t = time.time() - 20
+                os.utime(lock, (t, t))
+                path = reap if kind == "writable by its group" else target
+                with open(path, "w"):
+                    pass
+                os.chmod(path, 0o664)
+                if path == target:
+                    os.unlink(reap)
+                    os.symlink(target, reap)
+                e.set_state({}, launcher_open=True)
+                e.clear_log()
+                self.assertEqual(e.close_alone().returncode, 0)
+                self.assertIn(CLOSE_ARGS, e.args("eww"))
+                if path == reap:
+                    self.assertFalse(os.path.lexists(lock))
+                    self.assertEqual(stat.S_IMODE(os.lstat(reap).st_mode), 0o600)
+                else:
+                    self.assertTrue(os.path.isdir(lock))
+                    self.assertTrue(os.path.islink(reap))
+                    self.assertEqual(stat.S_IMODE(os.lstat(target).st_mode), 0o664)
+
     def test_no_lock_outside_the_runtime_folder(self):
         """Finding L-3 of the re-check T-12: the lock of the session's commands is taken in the session's runtime folder
         only. With no runtime folder, a relative one, one that is a link, or one that others may write to, the close
         takes no lock anywhere (not in /tmp, where another user could hold it and make every close wait), does not wait
-        for one, and is still asked."""
+        for one, and is still asked. (Since plan 0009 T-22 no start goes as far as its close without a usable folder,
+        R-54: the close is run alone.)"""
         e = self.e
         e.app("zqxclose", "Zqxclose")
         q = e.search_q("zqxclose")
@@ -2177,9 +2460,8 @@ class Close(Base):
                     os.unlink(e.state + ".locks")
                 e.clear_log()
                 t0 = time.monotonic()
-                e.run("launch", q)
+                self.assertEqual(e.close_alone().returncode, 0)
                 self.assertLess(time.monotonic() - t0, 1.9)
-                self.started_args("zqxclose")
                 self.assertIn(CLOSE_ARGS, e.args("eww"))
                 with open(e.state + ".locks") as f:
                     self.assertEqual([json.loads(line) for line in f], [[]])
@@ -2421,10 +2703,9 @@ class Close(Base):
 
     def test_no_mark_without_a_usable_runtime_folder(self):
         """R-50: the mark goes into the session's runtime folder only, never elsewhere: with no runtime folder, one that
-        is a link, or one that others may write to, an unanswered close leaves no mark anywhere."""
+        is a link, or one that others may write to, an unanswered close leaves no mark anywhere (the close run alone:
+        no start goes that far without a usable folder since plan 0009 T-22, R-54)."""
         e = self.e
-        e.app("zqxclose", "Zqxclose")
-        q = e.search_q("zqxclose")
         real = e.env["XDG_RUNTIME_DIR"]
         link = os.path.join(e.root, "run-link")
         os.symlink(real, link)
@@ -2439,8 +2720,8 @@ class Close(Base):
                     e.env["XDG_RUNTIME_DIR"] = runtime
                 e.set_state({}, launcher_open=True, close_fail="hang")
                 e.clear_log()
-                e.run("launch", q)
-                self.started_args("zqxclose")
+                self.assertEqual(e.close_alone().returncode, 0)
+                self.assertIn(CLOSE_ARGS, e.args("eww"))
                 found = [os.path.join(d, f) for d, _, fs in os.walk(e.root) for f in fs + _ if f == STUCK_MARK]
                 self.assertEqual(found, [])
                 self.assertFalse(os.path.lexists(os.path.join("/tmp", STUCK_MARK)) and
@@ -2457,7 +2738,6 @@ class Close(Base):
                      ("dock-toggle", "zqxclose")):
             e.run(*args)
         e.enter("zqxclose")
-        time.sleep(3)   # the clearing of the confirmation line, by the script itself, 2.5 s later
         self.assertNotEqual(e.calls("eww"), [])
         self.assertEqual(e.calls("eww-script"), [])
 
