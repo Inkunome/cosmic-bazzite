@@ -77,7 +77,8 @@ esac
 in_runtime true || exit 0
 # feature 0009 R-57: each application is started by `setsid -f`, in a session of its own, and launch ends at once. The
 # widget program stops the process of a button's command 10 s after the click; an application that took launch's place
-# (`exec alacritty`) was that process. It is also outside the widget program's process group, which a recovery ends.
+# (`exec alacritty`) was that process. A recovery (panic) kills the widget program by its name, then the session's scripts
+# left without a parent, with what they started: an application started this way is none of these.
 case "$1" in
     browser)  if command -v firefox >/dev/null; then exec setsid -f firefox; else exec setsid -f flatpak run org.mozilla.firefox; fi ;;
     terminal) exec setsid -f alacritty ;;
