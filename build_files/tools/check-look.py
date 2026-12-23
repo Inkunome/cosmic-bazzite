@@ -1323,7 +1323,9 @@ BYTES_LIMIT = ("stated limit (feature 0009 R-56): the scripts are read as bytes 
                f"every file of {', '.join(d.removeprefix('build_files/system_files/') for d in (SCRIPTS_DIR, 'build_files/system_files/usr/bin'))}, "
                "and elsewhere in the session's files those that begin with #!, are named as a script or may be executed; a "
                "command written in a configuration file (sway/config, eww.yuck), a script made at run time or one that the "
-               "image's build writes (/usr/bin/eww, written by build_files/build-eww.sh) is not one of them")
+               "image's build writes (/usr/bin/eww, written by build_files/build-eww.sh) is not one of them; a link to a file is followed on the "
+               "machine that runs the check, not in the image, and one that leads nowhere is refused only in those two "
+               "folders or when it is named as a script")
 # feature 0009 R-58, R-59 and the shell rule of R-31: what they do not see, printed with the check's result
 FIRST_LINE_LIMIT = ("stated limit (feature 0009 R-58): the first line of a script is compared, not what it leads to: the "
                     "python3 that /usr/bin/env finds on the search path, and a program that starts a script by naming "
@@ -1331,10 +1333,14 @@ FIRST_LINE_LIMIT = ("stated limit (feature 0009 R-58): the first line of a scrip
 LOCALE_LIMIT = ("stated limit (feature 0009 R-59): the check sees the name of a locale variable only where it is written "
                 "whole, quotes and backslashes apart; it does not see a name made at run time or of pieces (through a "
                 "variable, an expansion or an escape such as \\x5f), nor a locale set outside the scripts it reads: by a file "
-                "that a script sources, by a configuration file (sway/config, eww.yuck, environment.d) or by the system")
-SHELL_LIMIT = ("stated limit (feature 0009 R-31): the reading of shell text is partial: the words, quotes, expansions and "
-               "substitutions of launch and dash are read, not the whole grammar of the shell; a $ just before "
-               "a quote ($'...', $\"...\"), here-documents and aliases are refused there because they are not read; a command whose name is held by a "
+                "that a script sources, by a configuration file (sway/config, eww.yuck, environment.d) or by the system; and it "
+                "takes an accepted text such as LC_ALL=C for an assignment of that value wherever it stands (inside an "
+                "expansion, an array, a string or a dictionary that is not an environment), also after `export` or `env` "
+                "was redefined and when its name is used again, where another locale can be set")
+SHELL_LIMIT = ("stated limit (feature 0009 R-31): the reading of shell text is partial: in launch and dash, a $ just before a "
+               "quote ($'...', $\"...\"), here-documents and aliases are refused because they are not read; quotes inside "
+               "${...} and nested backquotes are not followed, so what stands in them or after them can be misread; "
+               "`source`, `.` and `trap` are seen only as the first word of a command; a command whose name is held by a "
                "variable or made by a brace expansion ({eval,...}) is not seen as the command that it runs")
 # feature 0009 R-57: what the rule on the starts of the widgets takes for granted, printed with its result
 STARTS_LIMIT = ("stated limit (feature 0009 R-57): the check sees that a widget starts a program detached, or one that it "
@@ -2202,7 +2208,8 @@ def first_line_problems(rel, data, executable):
     if first in FIRST_LINES:
         return []
     return [f"[R-58] line 1: {first[:80]!r} is not one of the first lines of a program of the session "
-            f"({', '.join(f.decode() for f in FIRST_LINES)}): the kernel would run something that this check does not read"]
+            f"({', '.join(f.decode() for f in FIRST_LINES)}): the kernel would run something that this check does not read; a "
+            "file that is only sourced is listed in SOURCED_FILES of check-look.py"]
 
 
 # ── the locale of the session's scripts (R-59) ──
@@ -4063,6 +4070,8 @@ SCRIPT_BYTE_TESTS = [
 ]
 # R-58: (case, whether the check must fail, path from system_files, whether it may be executed, bytes)
 SELF_TEST_PROGRAM, SELF_TEST_SOURCED = "usr/bin/ink-x", "etc/profile.d/ink-ssh.sh"
+# the list itself, written a second time so that a line is added to it on purpose only
+SELF_TEST_FIRST_LINES = {b"#!/bin/bash", b"#!/usr/bin/env python3", b"#!/usr/bin/python3", b"#!/usr/bin/python3 -I"}
 FIRST_LINE_TESTS = [(f"listed: {f.decode()}", False, SELF_TEST_PROGRAM, True, f + b"\n:\n") for f in FIRST_LINES] + [
     ("the first line alone, with no line feed", False, SELF_TEST_PROGRAM, True, SH_FIRST_LINE),
     ("a program whose git mode is not executable", True, SELF_TEST_PROGRAM, False, b"echo x\n"),
@@ -4140,6 +4149,9 @@ LOCALE_TESTS = [
     ("python: a name in two strings", True, "python", f'os.environ["LC" "_ALL"] = "{GB}"\n'),
     ("python: a name by an escape", True, "python", f'os.environ["LC\\x5fALL"] = "{GB}"\n'),
     ("python: the same beside an accepted one", True, "python", f'e = {{"LC_ALL": "C", "LC\\x5fALL": "{GB}"}}\n'),
+    ("python: the same beside an accepted one, in one string", True, "python",
+     f"""s = '"LC_ALL": "C", "LC\\x5fALL": "{GB}"'\n"""),
+    ("python: a text that cannot be parsed", True, "python", "def (\n"),
     ("python: the same in bytes", True, "python", f'os.environb[b"LC\\x5fALL"] = b"{GB}"\n'),
     ("python: a name in letters that look otherwise", True, "python", f'dict(e, \uff2c\uff23_ALL="{GB}")\n'),
 ]
@@ -4246,6 +4258,9 @@ def cmd_shell_commands(root, strict):
             err(f"self-test bytes '{case}': the check {'missed it' if reason else 'refused it'} ({'; '.join(got)})")
         elif reason and not any(p.startswith("[R-56]") and reason in p for p in got):
             err(f"self-test bytes '{case}': the check missed it (no reason holds {reason!r}: {'; '.join(got)})")
+    if set(FIRST_LINES) != SELF_TEST_FIRST_LINES:
+        err(f"self-tests: the first lines tried ({sorted(SELF_TEST_FIRST_LINES)}) are not the list FIRST_LINES "
+            f"({sorted(FIRST_LINES)})")
     for case, must_fail, rel, executable, data in FIRST_LINE_TESTS:
         got = first_line_problems(f"{SESSION_FILES}/{rel}", data, executable)
         if bool(got) != must_fail:
@@ -4932,7 +4947,8 @@ def cmd_arithmetic(root):
         err(f"no shell script found under {SESSION_FILES}")
     print("  stated limit (feature 0009 R-46): the rule follows assignments, `read`, the guards and arithmetic by their "
           "place in each file; it does not follow a value across files or through the environment, and it does not "
-          f"tell whether a value checked by {ARITH_SIGNED_GUARD} can be negative by its meaning (a coordinate)")
+          f"tell whether a value checked by {ARITH_SIGNED_GUARD} can be negative by its meaning (a coordinate); the files that "
+          "are only sourced (SOURCED_FILES) are not judged")
     finish(f"{len(ARITH_SELF_TESTS)} self-test cases and {len(ARITH_GUARD_RUNS)} runs of the guards judged right; the "
            f"{len(files)} shell scripts of the session use in arithmetic no value of another program's output that "
            f"{ARITH_GUARD} or {ARITH_SIGNED_GUARD} did not check first")

@@ -608,7 +608,10 @@ then ok "the check prints which starts of the script itself it cannot see"; else
 # plan 0009 T-26
 for limit in "R-31): the reading of shell text is partial" "R-56): .*(/usr/bin/eww, written by build_files/build-eww.sh)" \
              "R-58): the first line of a script is compared, not what it leads to" \
-             "R-59): .*it does not see a name made at run time or of pieces"; do
+             "R-59): .*it does not see a name made at run time or of pieces" \
+             "R-31): .*quotes inside [$][{][.]*[}] and nested backquotes are not followed" \
+             "R-56): .*a link to a file is followed on the machine that runs the check" \
+             "R-59): .*takes an accepted text such as LC_ALL=C for an assignment of that value wherever it stands"; do
     if grep -q "^  stated limit (feature 0009 $limit" "$tmp/out"; then ok "the check prints: $limit"; else no "not printed: $limit"; fi
 done
 
@@ -956,7 +959,7 @@ new_file() {   # new_file WHAT FILE MODE TEXT(printf) PATTERN
     check converted --strict
     refused "$1" "$SYS/$2: $5"
 }
-for x in sh bash fish py; do new_file "a file named .$x, elsewhere" "etc/more/x.$x" 0644 '# x\n' '\[R-58\] line 1: '; done
+for x in sh bash fish py; do new_file "a file named .$x, elsewhere" "etc/more/x.$x" 0644 '# x\n' '\[R-58\] line 1: .* is listed in SOURCED_FILES of check-look\.py'; done
 new_file "a file that may be executed, elsewhere" usr/libexec/x 0755 'x\n' '\[R-58\] line 1: '
 new_file "a file that begins with #!, elsewhere" usr/libexec/x 0644 '#!/bin/sh\n' '\[R-58\] line 1: '
 new_file "a file that begins with #! after a byte order mark" usr/libexec/x 0644 '\xef\xbb\xbf#!/bin/bash\n' '\[R-56\] line 1: a byte order mark'
@@ -997,6 +1000,10 @@ rm -rf "$tmp/a" && mkdir -p "$tmp/a/build_files" && cp -r "$root/$SF" "$tmp/a/$S
 arith
 accepted "the session's shell scripts as they are"
 if grep -q "stated limit (feature 0009 R-46)" "$tmp/out"; then ok "the rule prints its stated limit"; else no "no stated limit for R-46"; fi
+if grep -q "stated limit (feature 0009 R-46): .*only sourced (SOURCED_FILES) are not judged" "$tmp/out"; then ok "and that sourced files are not judged"; else no "sourced files not named in the limit for R-46"; fi
+ln -s nowhere "$tmp/a/$SF/etc/skel/.config/eww/scripts/extra"
+arith
+refused "a link that leads nowhere, by the rule on arithmetic too" 'scripts/extra: \[R-56\] not a regular file'
 for spec in "etc/skel/.config/eww/scripts/winpill|    signed_digits_only ox oy tx ty || { hide; return; }" \
             "etc/skel/.config/eww/scripts/winpill|    digits_only tw tl || { hide; return; }" \
             "etc/skel/.config/eww/scripts/winpill|    signed_digits_only ux uy || { hide; return; }" \
