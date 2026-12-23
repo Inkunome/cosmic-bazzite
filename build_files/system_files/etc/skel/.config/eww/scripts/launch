@@ -76,7 +76,7 @@ esac
 # one added later is refused too; launch keeps no file in that folder.
 in_runtime true || exit 0
 case "$1" in
-    browser)  command -v firefox >/dev/null && exec firefox || exec flatpak run org.mozilla.firefox ;;
+    browser)  if command -v firefox >/dev/null; then exec firefox; else exec flatpak run org.mozilla.firefox; fi ;;
     terminal) exec alacritty ;;
     files)    exec thunar ;;
     settings) XDG_CURRENT_DESKTOP=GNOME exec gnome-control-center ;;
