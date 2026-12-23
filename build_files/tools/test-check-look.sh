@@ -20,7 +20,8 @@
 # check, which must accept it, to see the case fail on the check before T-15). Added by plan 0009 T-22:
 # launcher-never-starts-itself (R-55, and the isolated mode of the launcher's first line). Added by plan 0009 T-24:
 # scripts-read-as-they-run (R-56) and dock-starts-detached (R-57); OLD_CHECK_T24=<check-look.py of 40299af> also runs
-# with that copy the forms marked `old`, which it must accept.
+# with that copy the forms marked `old`, which it must accept. Added by plan 0009 T-26: first-line-and-locale (R-58, R-59, and the smaller points of the
+# re-check T-25) and files-read; OLD_CHECK_T26=<check-look.py of 247fcb7> does the same there.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -381,6 +382,19 @@ broken '        pattern = depth < 0 ' '        pattern = end == ")" ' "a subshel
     "start 'an application in a subshell that launch waits for'"
 broken '    if src.count(LAUNCH_APPLICATIONS) != 1:' '    if LAUNCH_APPLICATIONS not in src: return []
     if False:' "the refusal of R-54 before the applications" "start 'an application before the refusal of R-54'"
+# plan 0009 T-26: R-58 and R-59, and what the reader of the launcher's shell scripts refuses to read
+broken '    if first in FIRST_LINES:' '    if first.startswith(FIRST_LINES):' "the whole first line" "first line 'another file named after the shell'"
+broken 'if executable or first.startswith(b"#!") else []' 'if first.startswith(b"#!") else []' "a sourced file is not executable" \
+    "first line 'a sourced file that may be executed'"
+broken '    if rel in SOURCED_FILES:' '    if rel.endswith(SCRIPT_NAMES):' "sourced files by their path" "first line 'a sourced file that is not listed'"
+broken '        if bad:' '        if False:' "a locale's form" "locale 'a plain assignment'"
+broken '|LOCPATH|GCONV_PATH|BASH_ENV|setlocale' '' "the names that choose a locale otherwise" "locale 'the folder of the locales'"
+broken '        elif max(len(LOCALE_NAME.findall(whole)), len(LOCALE_NAME.findall(bare(whole)))) > len(names):' '        elif False:' \
+    "a name in pieces" "locale 'a name in quotes'"
+broken '    if python and not out:' '    if False:' "a name by an escape of Python" "locale 'python: a name by an escape'"
+broken 'WIDGET_SCRIPT = re.compile(re.escape(SCRIPTS_HOME) + r"[A-Za-z0-9_-]+")' 'WIDGET_SCRIPT = re.compile(re.escape(SCRIPTS_HOME) + r".+")' \
+    "a script by its plain name" "start 'a program by a path through the scripts' folder'"
+broken '    return unread + list(' '    return list(' "what the reader of shell text does not read" "shell 'eval by an alias'"
 # the window-manager mistake again, for the case below
 cp "$tmp/tools/converted.py" "$tmp/tools/broken.py"
 edit "$tmp/tools/broken.py" '        if name in WM_COMMANDS and any(d for _, d, _ in words[j + 1:]):' '        if False:'
@@ -591,6 +605,12 @@ for limit in "the session's other scripts, which receive no text of an input and
 done
 if ((rc == 0)) && grep -q "^  stated limit (feature 0009 R-55): .*it does not see a path that is computed otherwise .*nor a file of another name that leads to the script" "$tmp/out"
 then ok "the check prints which starts of the script itself it cannot see"; else no "no stated limit for R-55 (status $rc)"; fi
+# plan 0009 T-26
+for limit in "R-31): the reading of shell text is partial" "R-56): .*(/usr/bin/eww, written by build_files/build-eww.sh)" \
+             "R-58): the first line of a script is compared, not what it leads to" \
+             "R-59): .*it does not see a name made at run time or of pieces"; do
+    if grep -q "^  stated limit (feature 0009 $limit" "$tmp/out"; then ok "the check prints: $limit"; else no "not printed: $limit"; fi
+done
 
 case_ launcher-static-forms
 # R-31 (finding M-2 of the re-check T-12): each form is made in the real scripts/apps, in notify() (the anchor is its
@@ -823,6 +843,130 @@ start_form "launch: the browser's fallback in its place" "$(S launch)" 'exec set
 start_form "eww.yuck: the quick settings' applications without &" "$(Y)" '${cmd} &' '${cmd}' 'in widget app: \[R-57\] it starts \$\{\.\.\.\}'
 start_form "eww.yuck: the dock starts a program itself" "$(Y)" '{builtin ? "~/.config/eww/scripts/launch ${id}" :' '{builtin ? "alacritty" :' 'in widget dock-item: \[R-57\] it starts alacritty'
 
+case_ first-line-and-locale
+# R-58 and R-59 (plan 0009 T-26): each form is made in a real script of the session, and the strict check refuses it;
+# OLD_CHECK_T26=<check-look.py of 247fcb7> also runs with that copy the forms marked `old`, which it must accept.
+# script_form old|- WHAT FILE OLD NEW PATTERN: OLD of FILE (from system_files, once in it) becomes NEW
+if [[ -n ${OLD_CHECK_T26:-} ]]; then cp "$OLD_CHECK_T26" "$tmp/tools/old26.py"; fi
+judge_form() {   # judge_form old|- WHAT PATTERN
+    check converted --strict
+    refused "$2" "$3"
+    if [[ $1 == old && -n ${OLD_CHECK_T26:-} ]]; then
+        check old26 --strict
+        if ((rc == 0)); then ok "the check of OLD_CHECK_T26 accepted it: $2"
+        else no "the check of OLD_CHECK_T26 refused it already: $2"; fi
+    fi
+}
+script_form() {
+    fresh_converted
+    if [[ ! -e $tmp/r/$SYS/$3 ]]; then mkdir -p "$(dirname "$tmp/r/$SYS/$3")"; cp -p "$root/$SYS/$3" "$tmp/r/$SYS/$3"; fi
+    edit "$tmp/r/$SYS/$3" "$4" "$5"
+    judge_form "$1" "$3: $2" "${3#etc/skel/.config/eww/}: $6"      # step 1 names a launcher's script from there
+}
+B='#!/bin/bash
+'
+R='in_runtime true || exit 0
+'
+CUT=': 中\
+eval "$2"
+'
+script_form - "a plain eval (the control)" $E/launch "$R" "eval \"\$2\"
+$R" '\[R-31\] line [0-9]+: eval runs'
+script_form old "another file named by the first line" $E/launch "$B" '#!/bin/bash /tmp/other
+' '\[R-58\] line 1: '
+script_form old "an option on the first line" $E/dash "$B" '#!/bin/bash -i
+' '\[R-58\] line 1: '
+script_form old "bash through env -S" $E/audio "$B" '#!/usr/bin/env -S bash
+' '\[R-58\] line 1: '
+script_form old "another shell" usr/bin/ink-sync "$B" '#!/bin/sh
+' '\[R-58\] line 1: '
+script_form old "no first line" usr/bin/ink-ssh-load "$B" '' '\[R-58\] line 1: '
+script_form old "a program for python to run" $E/battery '#!/usr/bin/env python3
+' '#!/usr/bin/python3 -cimport os
+' '\[R-58\] line 1: '
+script_form old "a sourced file given a first line" etc/profile.d/ink-ssh.sh '# the user' "$B# the user" '\[R-58\] a file listed as only sourced'
+script_form old "a locale where the second byte of a character is a backslash" $E/launch "$R" "LC_ALL=zh_CN.gb18030
+$CUT$R" '\[R-59\] line [0-9]+: LC_ in a form'
+script_form old "the same by LANG and export" $E/dash 'got=0
+' "export LANG=zh_CN.gb18030
+${CUT}got=0
+" '\[R-59\] line [0-9]+: LANG in a form'
+script_form old "the same by read" $E/launch "$R" "read -r LC_CTYPE <<<zh_CN.gb18030
+$CUT$R" '\[R-59\] line [0-9]+: LC_ in a form'
+script_form old "a locale in a script that only this rule reads" $E/power "$B" "${B}LC_ALL=zh_CN.gb18030
+" '\[R-59\] line 2: '
+script_form old "the locale of one command" $E/audio 'LC_ALL=C awk' 'LC_ALL=fr_FR awk' '\[R-59\] line [0-9]+: LC_ in a form'
+script_form old "a locale in a sourced file" etc/profile.d/ink-ssh.sh '# the user' 'export LC_ALL=zh_CN.gb18030
+# the user' '\[R-59\] line 1: '
+script_form old "a locale given to what a python script starts" usr/bin/ink-lock 'import glob, json, os, re, shlex, subprocess, sys
+' 'import glob, json, os, re, shlex, subprocess, sys
+os.environ["LC_ALL"] = "zh_CN.gb18030"
+' '\[R-59\] line [0-9]+: LC_ in a form'
+script_form old "the same, its name by an escape" usr/bin/ink-lock 'import glob, json, os, re, shlex, subprocess, sys
+' 'import glob, json, os, re, shlex, subprocess, sys
+os.environ["LC\x5fALL"] = "zh_CN.gb18030"
+' '\[R-59\] line [0-9]+: the name of a locale variable written in pieces'
+# the reproduction M-1 runs its hidden line where that locale is installed; M-2 runs the other file
+fresh_converted
+if locale -a 2>/dev/null | grep -qix 'zh_CN\.gb18030'; then
+    edit "$(S launch)" "$R" "LC_ALL=zh_CN.gb18030
+$CUT$R"
+    if [[ $("$(S launch)" terminal 'echo HIDDEN-RAN; exit') == HIDDEN-RAN ]]; then ok "the locale's reproduction runs its hidden line"
+    else no "the locale's reproduction does not run its hidden line, so it shows nothing"; fi
+else echo "  SKIPPED: the locale zh_CN.gb18030 is not installed here, so its reproduction is not run"; fi
+fresh_converted
+printf 'echo OTHER-RAN\n' >"$tmp/other"
+edit "$(S launch)" "$B" "#!/bin/bash $tmp/other
+"
+if [[ $("$(S launch)" x) == OTHER-RAN ]]; then ok "the first line's reproduction runs the other file"
+else no "the first line's reproduction does not run the other file, so it shows nothing"; fi
+# finding L-1 of the re-check T-25: spellings that the reader of shell text does not read
+script_form old "eval in \$'...'" $E/launch "$R" "\$'eval' \"\$2\"
+$R" "\\[R-31\\] line [0-9]+: a \\$ just before a quote"
+script_form old "eval after a quote in \$'...'" $E/launch "$R" ": \$'\\'' ; eval \"\$2\" #'
+$R" "\\[R-31\\] line [0-9]+: a \\$ just before a quote"
+script_form old "eval by an alias" $E/dash 'got=0
+' 'shopt -s expand_aliases
+alias ok=eval
+ok "$2"
+got=0
+' '\[R-31\] line [0-9]+: an alias'
+script_form old "eval hidden by a here-document" $E/launch "$R" "cat <<E
+'
+E
+eval \"\$2\"
+$R" '\[R-31\] line [0-9]+: a here-document'
+# finding L-2: a widget's path that goes on from the scripts' folder
+fresh_converted
+edit "$(Y)" '{builtin ? "~/.config/eww/scripts/launch ${id}" :' '{builtin ? "~/.config/eww/scripts/../../../../../usr/bin/alacritty" :'
+judge_form old "eww.yuck: a program through the scripts' folder" 'in widget dock-item: \[R-57\] it starts ~/\.config/eww/scripts/\.\./'
+fresh_converted
+edit "$(S launch)" 'exec setsid -f alacritty' 'command alacritty'
+judge_form - "launch: an application by command" 'scripts/launch: \[R-57\] command alacritty: '
+
+case_ files-read
+# finding L-4 of the re-check T-25: which files are taken for scripts of the session, each kind by one that is refused
+new_file() {   # new_file WHAT FILE MODE TEXT(printf) PATTERN
+    fresh_converted
+    mkdir -p "$(dirname "$tmp/r/$SYS/$2")"
+    # shellcheck disable=SC2059 # the text is a format, for its escapes
+    printf "$4" >"$tmp/r/$SYS/$2"
+    chmod "$3" "$tmp/r/$SYS/$2"
+    check converted --strict
+    refused "$1" "$SYS/$2: $5"
+}
+for x in sh bash fish py; do new_file "a file named .$x, elsewhere" "etc/more/x.$x" 0644 '# x\n' '\[R-58\] line 1: '; done
+new_file "a file that may be executed, elsewhere" usr/libexec/x 0755 'x\n' '\[R-58\] line 1: '
+new_file "a file that begins with #!, elsewhere" usr/libexec/x 0644 '#!/bin/sh\n' '\[R-58\] line 1: '
+new_file "a file that begins with #! after a byte order mark" usr/libexec/x 0644 '\xef\xbb\xbf#!/bin/bash\n' '\[R-56\] line 1: a byte order mark'
+new_file "a file of usr/bin with no sign of a script" usr/bin/x 0644 'x\n' '\[R-58\] line 1: '
+new_file "a file of the scripts' folder with no sign of a script" $E/x 0644 'x\n' '\[R-58\] line 1: '
+new_file "a sourced file that may be executed" etc/profile.d/ink-ssh.sh 0755 '# x\n' '\[R-58\] a file listed as only sourced'
+fresh_converted
+mkdir -p "$tmp/r/$SYS/etc/more"; echo 'LANG=x' >"$tmp/r/$SYS/etc/more/x.conf"
+check converted --strict
+accepted "a configuration file, which is not a script"
+
 case_ ffi-declaration
 # finding L-4 of the re-check T-7: the foreign-function exception holds types only in a symbol's declaration
 fresh_converted
@@ -869,6 +1013,18 @@ for spec in "etc/skel/.config/eww/scripts/winpill|    signed_digits_only ox oy t
 " ""
     arith
     refused "the guard taken out of $f" "$SF/$f: \[R-46\] line [0-9]+: .* without digits_only in between"
+done
+# R-58 (plan 0009 T-26): a first line of another form takes no script out of this rule
+UNCHECKED='zq() { local v; v=$(swaymsg -t get_outputs); echo $((v + 1)); }
+'
+for first in '#!/bin/bash' '#!/usr/bin/env -S bash' '#!/bin/bash -e' '#!/bin/dash'; do
+    rm -rf "$tmp/a" && mkdir -p "$tmp/a/build_files" && cp -r "$root/$SF" "$tmp/a/$SF"
+    edit "$tmp/a/$SF/etc/skel/.config/eww/scripts/audio" '#!/bin/bash
+' "$first
+$UNCHECKED"
+    arith
+    if [[ $first == '#!/bin/bash' ]]; then refused "unchecked arithmetic under $first" 'scripts/audio: \[R-46\] line [0-9]+: '
+    else refused "unchecked arithmetic under $first" 'scripts/audio: \[R-58\] line 1: '; fi
 done
 rm -rf "$tmp/a" && mkdir -p "$tmp/a/build_files" && cp -r "$root/$SF" "$tmp/a/$SF"
 # the first occurrence is digits_only's own definition (signed_digits_only's holds the same text, after it)

@@ -20,7 +20,8 @@ reasons on failure.
                                               no :on... command of eww.yuck holds a placeholder or reads more than the
                                               fields declared safe, and the launcher's scripts hand no value built at
                                               run time to a shell or the window manager; no script of the session holds
-                                              a byte that makes the program that runs it read something else; no widget
+                                              a byte that makes the program that runs it read something else, has a first
+                                              line that is not listed, or sets a locale other than C or UTF-8; no widget
                                               starts an application that its time limit stops (feature 0009; a
                                               self-test runs first; --strict: nothing pending)
   check-look.py --root DIR eww-build          the widget program comes from no package repository: built in its own
@@ -35,6 +36,7 @@ import re
 import struct
 import subprocess
 import sys
+import unicodedata
 import xml.etree.ElementTree as ET
 
 SKEL = "build_files/system_files/etc/skel/.config"
@@ -1320,7 +1322,20 @@ BYTES_LIMIT = ("stated limit (feature 0009 R-56): the scripts are read as bytes 
                "coding line, a carriage return, a null, a byte order mark or a byte that is not UTF-8 is refused; read are "
                f"every file of {', '.join(d.removeprefix('build_files/system_files/') for d in (SCRIPTS_DIR, 'build_files/system_files/usr/bin'))}, "
                "and elsewhere in the session's files those that begin with #!, are named as a script or may be executed; a "
-               "command written in a configuration file (sway/config, eww.yuck) or a script made at run time is not one of them")
+               "command written in a configuration file (sway/config, eww.yuck), a script made at run time or one that the "
+               "image's build writes (/usr/bin/eww, written by build_files/build-eww.sh) is not one of them")
+# feature 0009 R-58, R-59 and the shell rule of R-31: what they do not see, printed with the check's result
+FIRST_LINE_LIMIT = ("stated limit (feature 0009 R-58): the first line of a script is compared, not what it leads to: the "
+                    "python3 that /usr/bin/env finds on the search path, and a program that starts a script by naming "
+                    "another interpreter, are not judged")
+LOCALE_LIMIT = ("stated limit (feature 0009 R-59): the check sees the name of a locale variable only where it is written "
+                "whole, quotes and backslashes apart; it does not see a name made at run time or of pieces (through a "
+                "variable, an expansion or an escape such as \\x5f), nor a locale set outside the scripts it reads: by a file "
+                "that a script sources, by a configuration file (sway/config, eww.yuck, environment.d) or by the system")
+SHELL_LIMIT = ("stated limit (feature 0009 R-31): the reading of shell text is partial: the words, quotes, expansions and "
+               "substitutions of launch and dash are read, not the whole grammar of the shell; a $ just before "
+               "a quote ($'...', $\"...\"), here-documents and aliases are refused there because they are not read; a command whose name is held by a "
+               "variable or made by a brace expansion ({eval,...}) is not seen as the command that it runs")
 # feature 0009 R-57: what the rule on the starts of the widgets takes for granted, printed with its result
 STARTS_LIMIT = ("stated limit (feature 0009 R-57): the check sees that a widget starts a program detached, or one that it "
                 "takes for ending at once (WIDGET_SHORT and the session's scripts); of those scripts it reads only "
@@ -1805,6 +1820,8 @@ def lexical_problems(src):
 # The two scripts that start applications detach them: launch (launch_detach_problems), and apps, whose Popen is a
 # process of its own (test_apps.py and try-dock-start.sh judge what runs).
 WIDGET_SHORT = {"eww", "swaymsg", "wpctl", "makoctl", "playerctl", "brightnessctl", "ink-layout", "ink-scratch"}
+# a script of the session, by its plain name: a path that goes on from the scripts' folder (`..`) names any program
+WIDGET_SCRIPT = re.compile(re.escape(SCRIPTS_HOME) + r"[A-Za-z0-9_-]+")
 
 
 def sh_segments(src):
@@ -1832,7 +1849,7 @@ def widget_start_problems(command):
     for words, end in sh_segments(command):
         plain = [None if dyn or "\x01" in raw else sh_plain(raw) for raw, dyn, _ in words]
         if not plain or end == "&" or plain[0] in WIDGET_SHORT or plain[:2] == ["setsid", "-f"] \
-                or words[0][0].startswith(SCRIPTS_HOME):
+                or WIDGET_SCRIPT.fullmatch(words[0][0]):
             continue
         shown = words[0][0].replace("\x01", "${...}")
         out.append(f"[R-57] it starts {shown}, which is not a command that ends at once (WIDGET_SHORT) nor a script of the "
@@ -2159,6 +2176,115 @@ def session_scripts(root):
     return sorted(out)
 
 
+# ── the first line of the session's programs (R-58) ──
+# Threat model: the kernel runs what a program's first line names, with one argument: `#!/bin/bash /path/to/other` runs
+# another file and never reads the script that this check judged, and an option changes how the script is read. So the
+# whole first line, in bytes, is one of a closed list. A program is every file that session_scripts returns except the
+# files of SOURCED_FILES, which a shell reads into itself: they are listed by their path, may not be executable and may
+# not begin with `#!`. A new file is thus a program until it is added to that list on purpose. The launcher's scripts are
+# held to one line each (launcher_script_problems).
+SH_FIRST_LINE = b"#!/bin/bash"
+PY_FIRST_LINES = (b"#!/usr/bin/env python3", b"#!/usr/bin/python3", PY_FIRST_LINE.encode())
+FIRST_LINES = (SH_FIRST_LINE,) + PY_FIRST_LINES
+SOURCED_FILES = (SESSION_FILES + "/etc/profile.d/ink-ssh.sh", SESSION_FILES + "/usr/share/fish/vendor_conf.d/ink-ssh.fish")
+
+
+def first_line(data):
+    return data.split(b"\n", 1)[0]
+
+
+def first_line_problems(rel, data, executable):
+    """Why the first line of a script (its path from the root, its bytes, whether it may be executed) is refused."""
+    first = first_line(data)
+    if rel in SOURCED_FILES:
+        return ["[R-58] a file listed as only sourced (SOURCED_FILES) that may be executed or begins with #!"] \
+            if executable or first.startswith(b"#!") else []
+    if first in FIRST_LINES:
+        return []
+    return [f"[R-58] line 1: {first[:80]!r} is not one of the first lines of a program of the session "
+            f"({', '.join(f.decode() for f in FIRST_LINES)}): the kernel would run something that this check does not read"]
+
+
+# ── the locale of the session's scripts (R-59) ──
+# Threat model: bash reads its script in its own locale, and an assignment changes it from the next line on. In a
+# multi-byte character set other than UTF-8 the second byte of a character can be a backslash or a quote, so bash ends a
+# line or a string elsewhere than this check does, and runs what the check read as an argument. The names, found as text
+# anywhere in a script, comments included (to tell a comment is already to read the script as bash would):
+#   - LC_ALL, LC_CTYPE and LANG choose the character set; every LC_... is held to the rule, since each sets a locale;
+#   - LOCPATH names the folder the locales are loaded from, and GCONV_PATH the one of the character set converters: a
+#     locale named UTF-8 can then be another one. No use of them is accepted;
+#   - BASH_ENV names a file that every bash started afterwards runs first, a locale line included. No use is accepted;
+#   - setlocale is the function itself (Python's locale module). No use is accepted;
+#   - LANGUAGE chooses the translation of messages only, never the character set. It is refused with LANG, whose name it
+#     holds, rather than told apart from it.
+# A mention stands only in one of the forms below, with a value written there; any other is refused, so that a way to set
+# a variable that is not thought of here (read, printf -v, a loop, ${x:=...}, a name reference) is refused too.
+LOCALE_NAME = re.compile(r"LC_|LANG|LOCPATH|GCONV_PATH|BASH_ENV|setlocale")
+LOCALE_SET = r"(?:LC_[A-Z]+|LANG)"
+LOCALE_VALUE = r"(?:C|C\.(?:UTF-8|utf8)|[a-z]{2,3}_[A-Z]{2}\.(?:UTF-8|utf8))"
+# shell: NAME=VALUE, one or several, where a command begins (not after `((`, which is arithmetic), or just after
+# `export` or `env` there
+SH_LOCALE_FORMS = (re.compile(rf"(?:^|(?<!\\)[;&|]|(?<![\\(])\()[ \t]*(?:(?:export|env)[ \t]+)?{LOCALE_SET}={LOCALE_VALUE}"
+                              rf"(?:[ \t]+{LOCALE_SET}={LOCALE_VALUE})*(?=[ \t;&|)]|$)"),)
+# Python: an item of a dictionary, a keyword argument, or an assignment to an item that is a line of its own
+PY_LOCALE_FORMS = (re.compile(rf"""(["']){LOCALE_SET}\1[ \t]*:[ \t]*(["']){LOCALE_VALUE}\2(?=[ \t]*[,}}])"""),
+                   re.compile(rf"""(?<![\w.]){LOCALE_SET}[ \t]*=[ \t]*(["']){LOCALE_VALUE}\1(?=[ \t]*[,)])"""),
+                   re.compile(rf"""\[(["']){LOCALE_SET}\1\][ \t]*=[ \t]*(["']){LOCALE_VALUE}\2[ \t]*$"""))
+
+
+def joined_lines(src):
+    """[(number of its first line, text)]: the lines of a script, those continued by a backslash joined."""
+    out, start, text = [], 1, ""
+    for n, line in enumerate(src.split("\n"), 1):
+        if not text:
+            start = n
+        if line.endswith("\\"):
+            text += line[:-1]
+            continue
+        out.append((start, text + line))
+        text = ""
+    return out + ([(start, text)] if text else [])
+
+
+def bare(text):
+    """A shell text without its quotes and backslashes: a name written in pieces (L''C_ALL, LC\\_ALL) is whole in it."""
+    return re.sub(r"['\"\\]", "", text)
+
+
+def locale_problems(src, python):
+    """Why a script of the session (its text, whether it is Python) could set a locale other than C or UTF-8."""
+    out = []
+
+    def refuse(n, how):
+        out.append(f"[R-59] line {n}: {how}: a locale variable is only given `C` or a UTF-8 locale written there, "
+                   + ('as {"LC_ALL": "C"}, LC_ALL="C" or [...]["LC_ALL"] = "C"' if python else
+                      "as `LC_ALL=C` where a command begins, alone or after `export` or `env`")
+                   + "; in another locale the shell reads a script otherwise than this check")
+
+    for n, line in joined_lines(src):
+        known = [m.span() for form in (PY_LOCALE_FORMS if python else SH_LOCALE_FORMS) for m in form.finditer(line)]
+        names = list(LOCALE_NAME.finditer(line))
+        bad = next((m for m in names if not any(a <= m.start() and m.end() <= b for a, b in known)), None)
+        # Python reads an identifier in its normal form, so a name in letters that look otherwise is the same name
+        whole = unicodedata.normalize("NFKC", line) if python else line
+        if bad:
+            refuse(n, f"{bad.group()} in a form that the check does not know")
+        elif max(len(LOCALE_NAME.findall(whole)), len(LOCALE_NAME.findall(bare(whole)))) > len(names):
+            refuse(n, "the name of a locale variable written in pieces")
+    if python and not out:
+        try:
+            tree = ast.parse(src)
+        except (SyntaxError, ValueError, RecursionError) as e:
+            return [f"[R-59] the check cannot read this Python: {type(e).__name__}"]
+        for node in ast.walk(tree):     # a string whose value holds a name that its text does not: escapes, pieces
+            if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+                value = node.value if isinstance(node.value, str) else node.value.decode("latin-1")
+                names = len(LOCALE_NAME.findall(value))
+                if names and names > len(LOCALE_NAME.findall(ast.get_source_segment(src, node) or "")):
+                    refuse(node.lineno, "the name of a locale variable written in pieces")
+    return out
+
+
 def session_script_problems(root):
     """(the scripts read, why one of them could be read otherwise by the program that runs it)."""
     files, out = session_scripts(root), []
@@ -2168,7 +2294,13 @@ def session_script_problems(root):
             out.append(f"{rel}: [R-56] not a regular file: the check cannot read it")
             continue
         with open(path, "rb") as fh:
-            out += [f"{rel}: {p}" for p in script_byte_problems(fh.read())]
+            data = fh.read()
+        probs = script_byte_problems(data)
+        text_read = not probs           # bytes with two readings are not judged further as text
+        probs += first_line_problems(rel, data, bool(os.stat(path).st_mode & 0o111))
+        if text_read:
+            probs += locale_problems(data.decode("utf-8"), first_line(data) in PY_FIRST_LINES)
+        out += [f"{rel}: {p}" for p in probs]
     return files, out
 
 
@@ -3132,10 +3264,19 @@ def sh_segment_problems(words):
     return probs
 
 
+# what sh_lex does not read, refused in the launcher's shell scripts so that it hides no command (SHELL_LIMIT)
+SH_UNREAD = ((re.compile(r"\$['\"]"), "a $ just before a quote ($'...' or $\"...\")"),
+             (re.compile(r"(?<!<)<<(?!<)"), "a here-document"))
+SH_ALIAS = re.compile(r"\balias\b|expand_aliases|BASH_ALIASES")
+
+
 def sh_launcher_problems(src):
     """Why a shell script of the launcher could hand a value built at run time to a shell or to the window manager,
     or start an input program."""
-    return list(dict.fromkeys(p for words, _ in sh_segments(src) for p in sh_segment_problems(words)))
+    unread = [f"[R-31] line {n}: {what}, which this check does not read" for n, line in joined_lines(src)
+              for what in [w for form, w in SH_UNREAD if form.search(line)]
+              + ["an alias"] * bool(SH_ALIAS.search(bare(line)))]
+    return unread + list(dict.fromkeys(p for words, _ in sh_segments(src) for p in sh_segment_problems(words)))
 
 
 def launcher_script_problems(data, own):
@@ -3152,9 +3293,10 @@ def launcher_script_problems(data, own):
             f"[R-31] the first line is {first!r}, not {PY_FIRST_LINE!r}: without the isolated mode (-I) a file of the "
             "script's folder, of PYTHONPATH or of the user's site-packages runs in place of a module it imports"]
         return probs + py_launcher_problems(src, own)
-    if re.match(r"#!\s*(/bin/(ba)?sh|/usr/bin/(ba)?sh|/usr/bin/env\s+(ba)?sh)(\s|$)", first):
+    if first == SH_FIRST_LINE.decode():
         return sh_launcher_problems(src)
-    return [f"[R-31] the script starts with {first!r}: neither Python nor a POSIX shell, so the check cannot read it"]
+    return [f"[R-31] the script starts with {first!r}: neither {PY_FIRST_LINE!r} nor {SH_FIRST_LINE.decode()!r}, so the "
+            "check cannot tell what reads it"]
 
 
 SELF_TEST_HEAD = """(defpoll adev :interval "2s" "~/.config/eww/scripts/audio devices")
@@ -3861,6 +4003,17 @@ SHELL_SELF_TESTS = [
     ("the window manager given a substitution", True, "shell", SELF_TEST_SH + 'swaymsg exec "$(cat f)"\n'),
     ("an input program", True, "shell", SELF_TEST_SH + "fuzzel --dmenu </dev/null\n"),
     ("not a script the check can read", True, "shell", "#!/usr/bin/perl\nexec $x;\n"),
+    ("a first line that names another file", True, "shell", SELF_TEST_SH.replace("bash\n", "bash /tmp/other\n", 1)),
+    ("eval in $'...'", True, "shell", SELF_TEST_SH + "$'eval' \"$2\"\n"),
+    ("eval by an escape in $'...'", True, "shell", SELF_TEST_SH + "$'\\x65val' \"$2\"\n"),
+    ("eval after a quote in $'...'", True, "shell", SELF_TEST_SH + ": $'\\'' ; eval \"$2\" #'\n"),
+    ("the same, continued on the next line", True, "shell", SELF_TEST_SH + ": $\\\n'\\'' ; eval \"$2\" #'\n"),
+    ("a translated string", True, "shell", SELF_TEST_SH + 'echo $"x"\n'),
+    ("eval by an alias", True, "shell", SELF_TEST_SH + "shopt -s expand_aliases\nalias ok=eval\nok \"$2\"\n"),
+    ("an alias without its option", True, "shell", SELF_TEST_SH + "al''ias ok=eval\n"),
+    ("an alias by the shell's own table", True, "shell", SELF_TEST_SH + "BASH_ALIASES[ok]=eval\n"),
+    ("a here-document", True, "shell", SELF_TEST_SH + "cat <<E\n'\nE\neval \"$2\"\n"),
+    ("a here-string", False, "shell", SELF_TEST_SH + 'read -r a <<<"$1"\n'),
 ]
 
 
@@ -3908,6 +4061,88 @@ SCRIPT_BYTE_TESTS = [
     ("shell: a byte that is not UTF-8", "not valid UTF-8 (0xff)", SELF_TEST_SH.encode() + b": \xff\n"),
     ("shell: text that is not ASCII, in UTF-8", None, SELF_TEST_SH.encode() + "# d\u00e9j\u00e0\n".encode()),
 ]
+# R-58: (case, whether the check must fail, path from system_files, whether it may be executed, bytes)
+SELF_TEST_PROGRAM, SELF_TEST_SOURCED = "usr/bin/ink-x", "etc/profile.d/ink-ssh.sh"
+FIRST_LINE_TESTS = [(f"listed: {f.decode()}", False, SELF_TEST_PROGRAM, True, f + b"\n:\n") for f in FIRST_LINES] + [
+    ("the first line alone, with no line feed", False, SELF_TEST_PROGRAM, True, SH_FIRST_LINE),
+    ("a program whose git mode is not executable", True, SELF_TEST_PROGRAM, False, b"echo x\n"),
+    ("another file named after the shell", True, SELF_TEST_PROGRAM, True, b"#!/bin/bash /usr/bin/other\n:\n"),
+    ("an option of the shell", True, SELF_TEST_PROGRAM, True, b"#!/bin/bash -i\n:\n"),
+    ("a blank after the shell", True, SELF_TEST_PROGRAM, True, b"#!/bin/bash \n:\n"),
+    ("a blank before the shell", True, SELF_TEST_PROGRAM, True, b"#! /bin/bash\n:\n"),
+    ("the shell through env -S", True, SELF_TEST_PROGRAM, True, b"#!/usr/bin/env -S bash\n:\n"),
+    ("the shell through env", True, SELF_TEST_PROGRAM, True, b"#!/usr/bin/env bash\n:\n"),
+    ("another shell", True, SELF_TEST_PROGRAM, True, b"#!/bin/sh\n:\n"),
+    ("a shell of another folder", True, SELF_TEST_PROGRAM, True, b"#!/tmp/bin/bash\n:\n"),
+    ("python with a program to run", True, SELF_TEST_PROGRAM, True, b"#!/usr/bin/python3 -cimport os\n"),
+    ("a listed line on the second line only", True, SELF_TEST_PROGRAM, True, b"\n#!/bin/bash\n:\n"),
+    ("no first line at all", True, SELF_TEST_PROGRAM, True, b"echo x\n"),
+    ("an empty program", True, SELF_TEST_PROGRAM, True, b""),
+    ("a compiled program", True, SELF_TEST_PROGRAM, True, b"\x7fELF\2\1\1\0"),
+    ("a listed file that is only sourced", False, SELF_TEST_SOURCED, False, b"# x\n:\n"),
+    ("a sourced file that may be executed", True, SELF_TEST_SOURCED, True, b"# x\n:\n"),
+    ("a sourced file that begins with #!", True, SELF_TEST_SOURCED, False, b"#!/bin/bash\n:\n"),
+    ("a sourced file that is not listed", True, "etc/profile.d/other.sh", False, b"# x\n:\n"),
+]
+# R-59: (case, whether the check must fail, kind of text, text)
+GB = "zh_CN.gb18030"
+LOCALE_TESTS = [
+    ("C for one command in a substitution", False, "shell", 'v=$(LC_ALL=C awk 1)'),
+    ("C for one command in a condition", False, "shell", '    { x && [[ -n $(LC_ALL=C find "$L" 2>/dev/null) ]]; } 9>>f'),
+    ("C at the start of a line, exported, by env, after another command", False, "shell",
+     "LC_ALL=C\n  export LANG=C\nenv LC_ALL=C x\na; LC_CTYPE=C b && LC_ALL=C c | LC_ALL=C d"),
+    ("UTF-8 locales, several at once", False, "shell", "LC_ALL=C.UTF-8 LANG=fr_FR.UTF-8 LC_TIME=en_US.utf8 x"),
+    ("the word in small letters", False, "shell", "lang=$1; locale=x"),
+    ("a plain assignment", True, "shell", f"LC_ALL={GB}"),
+    ("LC_CTYPE", True, "shell", f"LC_CTYPE={GB}"),
+    ("LANG", True, "shell", f"LANG={GB}"),
+    ("one before a command", True, "shell", f"LC_ALL={GB} x"),
+    ("the second of two", True, "shell", f"LC_ALL=C LANG={GB} x"),
+    ("a locale of one byte a character", True, "shell", "LC_ALL=en_US"),
+    ("a UTF-8 locale with a modifier", True, "shell", "LC_ALL=ca_ES.UTF-8@x"),
+    ("another locale after C", True, "shell", "LC_ALL=C.gb18030"),
+    ("C and a value", True, "shell", 'LC_ALL=C"$x"'),
+    ("a value", True, "shell", "LC_ALL=$x"),
+    ("an empty value", True, "shell", "LC_ALL= x"),
+    ("a value continued on the next line", True, "shell", "LC_ALL=C\\\n.gb18030"),
+    ("a value that is added", True, "shell", f"LC_ALL+={GB}"),
+    ("export", True, "shell", f"export LC_ALL={GB}"),
+    ("declare", True, "shell", f"declare -x LC_ALL={GB}"),
+    ("a name reference to a variable named C", True, "shell", f"C={GB}\ndeclare -n LC_ALL=C"),
+    ("the same, continued on the next line", True, "shell", f"C={GB}\ndeclare -n \\\nLC_ALL=C"),
+    ("the same, after an escaped semicolon", True, "shell", f"C={GB}\ndeclare -n \\; LC_ALL=C"),
+    ("env", True, "shell", f"env LC_ALL={GB} x"),
+    ("env after its options", True, "shell", f"env -u X LC_ALL={GB} x"),
+    ("read", True, "shell", "read -r LC_ALL <f"),
+    ("printf -v", True, "shell", f"printf -v LC_ALL %s {GB}"),
+    ("a loop", True, "shell", f"for LC_ALL in {GB}; do :; done"),
+    ("a default that is assigned", True, "shell", f": ${{LC_ALL:={GB}}}"),
+    ("a name in quotes", True, "shell", f"export L''C_ALL={GB}"),
+    ("a name with a backslash", True, "shell", f"export LC\\_ALL={GB}"),
+    ("a name continued on the next line", True, "shell", f"LC\\\n_ALL={GB}"),
+    ("a name in pieces beside an accepted one", True, "shell", f"LC_ALL=C; export L''C_ALL={GB}"),
+    ("arithmetic", True, "shell", "((LANG=C))"),
+    ("the folder of the locales", True, "shell", "export LOCPATH=/tmp/x\nLC_ALL=C.UTF-8 x"),
+    ("the folder of the converters", True, "shell", "export GCONV_PATH=/tmp/x"),
+    ("the file every bash runs first", True, "shell", "export BASH_ENV=/tmp/x"),
+    ("python: C, in the three forms", False, "python",
+     'a = {**e, "LC_ALL": "C"}\nb = dict(e, LC_ALL="C.UTF-8")\nos.environ["LANG"] = "C"\n'),
+    ("python: os.environ", True, "python", f'os.environ["LC_ALL"] = "{GB}"\n'),
+    ("python: os.environ, C and more", True, "python", 'os.environ["LC_ALL"] = "C" + x\n'),
+    ("python: os.environ, a value", True, "python", 'os.environ["LC_ALL"] = x\n'),
+    ("python: os.environ.update", True, "python", f'os.environ.update({{"LC_ALL": "{GB}"}})\n'),
+    ("python: os.environ.update by keyword", True, "python", f'os.environ.update(LC_ALL="{GB}")\n'),
+    ("python: a keyword argument, C and more", True, "python", 'e = dict(e, LC_ALL="C" + x)\n'),
+    ("python: os.putenv", True, "python", 'os.putenv("LC_ALL", "C")\n'),
+    ("python: an env= argument", True, "python", f'run(a, env={{"LANG": "{GB}"}})\n'),
+    ("python: a value in two strings", True, "python", 'e = {"LC_ALL": "C"\n     ".gb18030"}\n'),
+    ("python: setlocale by a number", True, "python", f'locale.setlocale(0, "{GB}")\n'),
+    ("python: a name in two strings", True, "python", f'os.environ["LC" "_ALL"] = "{GB}"\n'),
+    ("python: a name by an escape", True, "python", f'os.environ["LC\\x5fALL"] = "{GB}"\n'),
+    ("python: the same beside an accepted one", True, "python", f'e = {{"LC_ALL": "C", "LC\\x5fALL": "{GB}"}}\n'),
+    ("python: the same in bytes", True, "python", f'os.environb[b"LC\\x5fALL"] = b"{GB}"\n'),
+    ("python: a name in letters that look otherwise", True, "python", f'dict(e, \uff2c\uff23_ALL="{GB}")\n'),
+]
 # R-57, on a widget's command and on scripts/launch: (case, whether the check must fail on it, kind of text, text)
 SELF_TEST_LAUNCH = """#!/bin/bash
 case "${1:-}" in
@@ -3937,6 +4172,12 @@ START_SELF_TESTS = [
      '(defwidget a [cmd] (button :onclick cmd "x")) (defwindow w (a :cmd "thunar"))'),
     ("a script through a parameter", False, "yuck",
      '(defwidget a [cmd] (button :onclick cmd "x")) (defwindow w (a :cmd "~/.config/eww/scripts/launch files"))'),
+    ("a script of the session by its path", False, "yuck", '(defwidget a [] (button :onclick "~/.config/eww/scripts/launch x" "x"))'),
+    ("a program by a path through the scripts' folder", True, "yuck",
+     '(defwidget a [] (button :onclick "~/.config/eww/scripts/../../../../../usr/bin/alacritty" "x"))'),
+    ("a program of a folder of the scripts' folder", True, "yuck",
+     '(defwidget a [] (button :onclick "~/.config/eww/scripts/x/alacritty" "x"))'),
+    ("a program of the home folder", True, "yuck", '(defwidget a [] (button :onclick "~/alacritty" "x"))'),
     ("a program that ends at once", False, "yuck", '(defwidget a [] (button :onclick "playerctl next; eww poll nt" "x"))'),
     ("launch as written", False, "launch", SELF_TEST_LAUNCH),
     ("an application in launch's place", True, "launch", SELF_TEST_LAUNCH.replace("exec setsid -f alacritty", "exec alacritty")),
@@ -3944,6 +4185,9 @@ START_SELF_TESTS = [
     ("setsid without -f, which keeps the process", True, "launch",
      SELF_TEST_LAUNCH.replace("exec setsid -f alacritty", "exec setsid alacritty")),
     ("setsid that waits", True, "launch", SELF_TEST_LAUNCH.replace("setsid -f alacritty", "setsid -f -w alacritty")),
+    ("an application by `command`, without -v", True, "launch", SELF_TEST_LAUNCH.replace("exec setsid -f alacritty", "command alacritty")),
+    ("an application by `command -p`", True, "launch",
+     SELF_TEST_LAUNCH.replace("exec setsid -f alacritty", "command -p alacritty")),
     ("an application in a subshell that launch waits for", True, "launch",
      SELF_TEST_LAUNCH.replace("exec setsid -f alacritty", "(alacritty)")),
     ("an application in a substitution", True, "launch",
@@ -4002,6 +4246,14 @@ def cmd_shell_commands(root, strict):
             err(f"self-test bytes '{case}': the check {'missed it' if reason else 'refused it'} ({'; '.join(got)})")
         elif reason and not any(p.startswith("[R-56]") and reason in p for p in got):
             err(f"self-test bytes '{case}': the check missed it (no reason holds {reason!r}: {'; '.join(got)})")
+    for case, must_fail, rel, executable, data in FIRST_LINE_TESTS:
+        got = first_line_problems(f"{SESSION_FILES}/{rel}", data, executable)
+        if bool(got) != must_fail:
+            err(f"self-test first line '{case}': the check {'missed it' if must_fail else 'refused it'} ({'; '.join(got)})")
+    for case, must_fail, kind, text in LOCALE_TESTS:
+        got = locale_problems(text, kind == "python")
+        if bool(got) != must_fail:
+            err(f"self-test locale '{case}': the check {'missed it' if must_fail else 'refused it'} ({'; '.join(got)})")
     for case, must_fail, kind, text in START_SELF_TESTS:
         got = launch_detach_problems(text) if kind == "launch" else \
             yuck_shell_reasons(SELF_TEST_HEAD + text, SELF_TEST_SCRIPTS, starts=True)[0]
@@ -4039,11 +4291,12 @@ def cmd_shell_commands(root, strict):
     for n in notices:
         print(f"  PENDING (plan 0009 T-3, refused with --strict): {n}")
     print(f"  {STATED_LIMIT}")
-    for limit in (OWN_PATH_LIMIT, BYTES_LIMIT, STARTS_LIMIT):
+    for limit in (OWN_PATH_LIMIT, SHELL_LIMIT, BYTES_LIMIT, FIRST_LINE_LIMIT, LOCALE_LIMIT, STARTS_LIMIT):
         print(f"  {limit}")
-    tests = (SHELL_SELF_TESTS, PY_REASON_TESTS, SCRIPT_BYTE_TESTS, START_SELF_TESTS, DECLARATION_SELF_TESTS)
+    tests = (SHELL_SELF_TESTS, PY_REASON_TESTS, SCRIPT_BYTE_TESTS, FIRST_LINE_TESTS, LOCALE_TESTS, START_SELF_TESTS,
+             DECLARATION_SELF_TESTS)
     finish(f"{sum(map(len, tests))} self-test cases judged right; the {len(session)} scripts of the session have one "
-           f"reading; none of the {count} commands of eww.yuck holds a "
+           f"reading, a listed first line and no locale but C or UTF-8; none of the {count} commands of eww.yuck holds a "
            f"placeholder or reads more than the declared fields ({len(EXCEPTIONS)} commands of finding 0008 excepted"
            f"{f', {len(notices)} pending reasons for plan 0009 T-3' if notices else ''}), and the launcher's scripts "
            f"({', '.join(LAUNCHER_SCRIPTS)}) hand no value built at run time to a shell or to the window manager, start no "
@@ -4071,7 +4324,6 @@ ARITH_SIGNED_TEXT = ("signed_digits_only() { local v; for v; do case ${!v-} in '
                      "esac; done; }")
 ARITH_GUARDS = {ARITH_GUARD: ARITH_GUARD_TEXT, ARITH_SIGNED_GUARD: ARITH_SIGNED_TEXT}
 ARITH_BUILTINS = {"SECONDS", "RANDOM", "LINENO", "EPOCHSECONDS"}
-ARITH_DIRS = ("build_files/system_files",)
 ARITH_CMP = {"-eq", "-ne", "-lt", "-le", "-gt", "-ge"}
 SH_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -4651,22 +4903,6 @@ def arith_guard_runs():
     return wrong
 
 
-def sh_script_files(root):
-    out = []
-    for d in ARITH_DIRS:
-        for dirpath, _, files in os.walk(os.path.join(root, d)):
-            for f in sorted(files):
-                path = os.path.join(dirpath, f)
-                try:
-                    with open(path, "rb") as fh:
-                        first = fh.readline(200)
-                except OSError:
-                    continue
-                if re.match(rb"#!\s*(/usr)?/bin/(env\s+)?(ba)?sh(\s|$)", first):
-                    out.append(os.path.relpath(path, root))
-    return sorted(out)
-
-
 def cmd_arithmetic(root):
     for case, must_fail, text in ARITH_SELF_TESTS:
         got = sh_arith_problems(text)
@@ -4676,14 +4912,24 @@ def cmd_arithmetic(root):
         err(f"self-test of a guard run in bash: {w}")
     if errors:
         finish("")
-    files = sh_script_files(root)
-    if not files:
-        err("no shell script found under " + ", ".join(ARITH_DIRS))
-    for rel in files:
-        with open(os.path.join(root, rel), "rb") as fh:
+    files = []
+    for rel in session_scripts(root):
+        path = os.path.join(root, rel)
+        if not os.path.isfile(path):
+            err(f"{rel}: [R-56] not a regular file: the check cannot read it")
+            continue
+        with open(path, "rb") as fh:
             data = fh.read()
-        for p in script_byte_problems(data) or sh_arith_problems(data.decode("utf-8")):
+        # a program whose first line is not listed is refused here too, not passed over as something else than a shell
+        # script (R-58)
+        probs = first_line_problems(rel, data, bool(os.stat(path).st_mode & 0o111))
+        if first_line(data) == SH_FIRST_LINE:
+            files.append(rel)
+            probs += script_byte_problems(data) or sh_arith_problems(data.decode("utf-8"))
+        for p in probs:
             err(f"{rel}: {p}")
+    if not files:
+        err(f"no shell script found under {SESSION_FILES}")
     print("  stated limit (feature 0009 R-46): the rule follows assignments, `read`, the guards and arithmetic by their "
           "place in each file; it does not follow a value across files or through the environment, and it does not "
           f"tell whether a value checked by {ARITH_SIGNED_GUARD} can be negative by its meaning (a coordinate)")
