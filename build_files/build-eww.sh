@@ -18,7 +18,7 @@ EWW_COMMIT=d87c2fdbfdc012e76d229e4e9ea3325bc0f23e89
 EWW_ARCHIVE_SHA256=8a7cc1406c88fc354940fb28ec99b9dc6530799393b15fcac9c27920d25950d4
 EWW_PATCH=/ctx/patches/eww-widget-values-as-arguments.patch
 # the pinned Rust compiler's folder, mounted read-only by the Containerfile
-RUST=/opt/rust
+RUST=/rust
 
 # the base's third-party repositories are left out: the build tools come from Fedora only
 dnf5 install -y --setopt=install_weak_deps=False --repo=fedora --repo=updates \

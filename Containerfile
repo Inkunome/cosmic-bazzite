@@ -12,8 +12,9 @@ FROM docker.io/library/rust:1.76.0-slim-bookworm@sha256:4d97e2a4297727a5fb59ce5c
 FROM ghcr.io/ublue-os/bazzite-gnome:stable AS eww
 ## Parallel compile jobs; empty means one per processor. A local build can pass --build-arg EWW_BUILD_JOBS=4.
 ARG EWW_BUILD_JOBS=""
+# The Rust mount point sits at the root: /opt is a link to a folder the base image does not have, and an older container runtime refuses to mount there.
 RUN --mount=type=bind,from=ctx,source=/,target=/ctx \
-    --mount=type=bind,from=rust,source=/usr/local/rustup/toolchains/1.76.0-x86_64-unknown-linux-gnu,target=/opt/rust \
+    --mount=type=bind,from=rust,source=/usr/local/rustup/toolchains/1.76.0-x86_64-unknown-linux-gnu,target=/rust \
     --mount=type=tmpfs,dst=/tmp \
     /ctx/build-eww.sh
 
