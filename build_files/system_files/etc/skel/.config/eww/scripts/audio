@@ -2,6 +2,7 @@
 # Audio helpers for the volume flyout (PipeWire through wpctl and pactl).
 #   audio sink|source          {"vol":N,"muted":bool} of the default output / input (polled by eww)
 #   audio set <sink|source> N  set that volume to N %, and update the number shown next to the slider at once
+#   audio scroll up|down       raise or lower the default output's volume by 5 %, never above 100 % (the bar's scroll)
 #   audio mute <sink|source>   toggle mute
 #   audio devices              {"sinks":[…],"sources":[…]}: every output / input with its id, description and which is the default
 #   audio default <sink|source> <id>   make the device with that id the default, then refresh the flyout
@@ -78,6 +79,14 @@ case "${1:-}" in
     mute)
         wpctl set-mute "$(kind_target "${2:?sink|source}")" toggle
         ;;
+    scroll)
+        # eww hands a scroll's direction as "up" or "down"; wpctl takes a step as 5%+ or 5%- (feature 0009 R-45)
+        case ${2:-} in
+            up) step=5%+ ;;
+            down) step=5%- ;;
+            *) echo "usage: audio scroll up|down" >&2; exit 2 ;;
+        esac
+        wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ "$step" ;;
     devices) devices ;;
     default)
         (($# == 3)) || { echo "usage: audio default <sink|source> <id>" >&2; exit 2; }

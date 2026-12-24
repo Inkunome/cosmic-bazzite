@@ -1,14 +1,95 @@
 #!/bin/bash
 # Escape hatch for a launcher / dashboard that hangs and eats the keyboard (Ctrl+Alt+Escape, also run by `dash close` when eww
-# does not answer, and by `ewwguard` when two eww daemons run): leave the binding mode, stop every eww process, remove what eww
-# left behind (its scripts keep running when it is killed, and pile up at each restart), and bring the bar back.
+# does not answer, and by `ewwguard` when two eww daemons run or the launcher leaves its mark): leave the binding mode, stop
+# every eww process, remove what eww left behind (its scripts keep running when it is killed, and pile up at each restart),
+# and bring the bar back.
+# feature 0009 R-52: it never stops itself, a process it descends from (`ewwguard` starts it), or the session's watcher
+# (`ewwguard`), whoever their parent is: a watcher whose parent is the first process looks like an orphaned script of eww.
+# feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
+digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
+# ── the session's runtime folder (feature 0009 R-53, R-54): the same text, from this line to the line that ends it, in
+# every script of the session that keeps a file there (test-session-scripts.sh, case runtime-helper-copies) ──
+# The files the session's commands share to coordinate among themselves (locks, signatures, records of the last runs)
+# are created only in the session's runtime folder, entered without following a link, owned by this user and writable
+# by nobody else, and are never used through a link; a command that finds no such folder runs without them and creates
+# or removes none elsewhere (never in /tmp, where another user could create one first: hold a lock, plant a link,
+# forge a record). Threat model: another local user who can write a folder named by XDG_RUNTIME_DIR, or /tmp.
+# rt_enter enters that folder in this shell, or returns 1: the path's trailing slashes are dropped and a last part `.`
+# or `..` is refused (either would make the path follow a link), the folder is entered with `cd -P`, and only then is
+# it checked that the path is not a link and names the folder entered (`-ef`), and that the folder entered is this
+# user's (`-O`) with no write bit for its group or for others; a name is then taken relative to the folder checked,
+# even if the path is changed after the check. Nobody else can create anything in that folder, so a name checked not
+# to be a link stays so until it is used.
+rt_enter() {
+    local d=${XDG_RUNTIME_DIR:-}
+    while [[ $d == */ ]]; do d=${d%/}; done
+    [[ $d == /* && ${d##*/} != . && ${d##*/} != .. ]] || return 1
+    cd -P -- "$d" 2>/dev/null || return 1
+    [[ ! -L $d && ./ -ef $d && -O ./ ]] || return 1
+    rt_private ./
+}
+# rt_private PATH: PATH has no write bit for its group or for others
+rt_private() { case $(stat -c %a -- "$1" 2>/dev/null) in '' | *[2367][0-7] | *[2367]) return 1 ;; esac; }
+# rt_usable NAME, in the folder entered: a plain name, not a link, either absent or this user's and private
+# shellcheck disable=SC2329 # some scripts call it only through in_runtime
+rt_usable() {
+    [[ -n $1 && $1 != */* && $1 != . && $1 != .. && ! -L $1 ]] || return 1
+    [[ ! -e $1 ]] || { [[ -O $1 ]] && rt_private "$1"; }
+}
+# in_runtime CMD...: runs CMD in a subshell whose working folder is the runtime folder and whose umask is 077, or
+# returns 1 without running it
+in_runtime() ( rt_enter || exit 1; umask 077; "$@" )
+# rt_read NAME prints the regular file NAME; rt_write NAME TEXT replaces NAME whole by TEXT and a line feed (written to
+# NAME.tmp, then renamed: a reader never sees half of it); rt_remove NAME removes NAME (a file, or a lock's folder)
+# shellcheck disable=SC2329 # not every script reads, writes or removes
+rt_read() { in_runtime rt_read_here "$1"; }
+# shellcheck disable=SC2329 # run through in_runtime
+rt_read_here() { rt_usable "$1" && [[ -f $1 ]] && cat -- "$1" 2>/dev/null; }
+# shellcheck disable=SC2329 # not every script reads, writes or removes
+rt_write() { in_runtime rt_write_here "$1" "$2"; }
+# shellcheck disable=SC2329 # run through in_runtime
+rt_write_here() {
+    rt_usable "$1" && [[ ! -d $1 ]] && rt_usable "$1.tmp" && printf '%s\n' "$2" >"$1.tmp" && mv -fT -- "$1.tmp" "$1"
+}
+# shellcheck disable=SC2329 # not every script reads, writes or removes
+rt_remove() { in_runtime rt_remove_here "$1"; }
+# shellcheck disable=SC2329 # run through in_runtime
+rt_remove_here() { rt_usable "$1" && rm -rf -- "$1"; }
+# rt_open 8|9 NAME opens NAME for appending on descriptor 8 or 9 of this shell (a lock to hold with flock), created
+# private, then goes back to the folder it was in; it returns 1, with nothing opened, when there is no usable runtime
+# folder or NAME there cannot be used
+# shellcheck disable=SC2329 # not every script holds a lock
+rt_open() {
+    local back=$PWD mask r=1
+    mask=$(umask)
+    if rt_enter && rt_usable "$2" && [[ ! -d $2 ]]; then
+        umask 077
+        case $1 in 8) exec 8>>"$2" && r=0 ;; 9) exec 9>>"$2" && r=0 ;; esac
+        umask "$mask"
+    fi
+    cd -- "$back" 2>/dev/null || cd / || :
+    return "$r"
+}
+# ── end of the session's runtime folder ──
 swaymsg -q mode default
 timeout 3 eww kill >/dev/null 2>&1
 pkill -KILL -x eww-wayland
 sleep 0.3
-kill_tree() { local c; for c in $(pgrep -P "$1"); do kill_tree "$c"; done; kill "$1" 2>/dev/null; }
+# the processes kept: this one and its ancestors up to the first process, and every watcher of the user's
+keep=" "
+p=$$
+for _ in $(seq 1 64); do
+    digits_only p || break
+    keep+="$p "
+    [[ $p == 1 ]] && break
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+done
+for g in $(pgrep -u "$(id -u)" -x ewwguard); do digits_only g || continue; keep+="$g "; done
+kill_tree() { local c; [[ $keep == *" $1 "* ]] && return; for c in $(pgrep -P "$1"); do kill_tree "$c"; done; kill "$1" 2>/dev/null; }
 # the scripts of eww's own variables, now orphans (parent 1)
-for p in $(ps -eo pid=,ppid=,args= | awk '$2 == 1 && /ink-scratch watch|scripts\/workspaces|ink-layout watch|scripts\/media|eww\/scripts\//  && !/screens watch|winpill watch|expose watch/ { print $1 }'); do kill_tree "$p"; done
-rm -rf "${XDG_RUNTIME_DIR:-/tmp}/ink-dash.lock.d"
+for p in $(ps -eo pid=,ppid=,args= | awk -v keep="$keep" '$2 == 1 && index(keep, " " $1 " ") == 0 && /ink-scratch watch|scripts\/workspaces|ink-layout watch|scripts\/media|eww\/scripts\//  && !/screens watch|winpill watch|expose watch|scripts\/ewwguard( |$)/ { print $1 }'); do kill_tree "$p"; done
+# the lock of the session's commands, in the runtime folder only (feature 0009 R-54): with no usable runtime folder no
+# command took it, and nothing of that name is removed anywhere else
+rt_remove ink-dash.lock.d
 "$(dirname "$(readlink -f "$0")")/screens" apply >/dev/null 2>&1
 exit 0

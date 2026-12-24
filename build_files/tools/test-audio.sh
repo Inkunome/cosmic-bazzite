@@ -62,6 +62,7 @@ EOF
 cat >"$tmp/bin/wpctl" <<'EOF'
 #!/bin/bash
 [[ ${1:-} == get-volume ]] && echo "Volume: 0.50"
+[[ ${1:-} == set-volume ]] && printf '%s\n' "$*" >>"$FAKE/wpctl.log"
 exit 0
 EOF
 cat >"$tmp/bin/eww" <<'EOF'
@@ -72,7 +73,7 @@ chmod +x "$tmp/bin/pactl" "$tmp/bin/wpctl" "$tmp/bin/eww"
 
 export FAKE="$tmp" HOME="$tmp/home" PATH="$tmp/bin:$PATH"
 
-reset_logs() { rm -f "$tmp/pactl.log" "$tmp/set.log" "$tmp/eww.log" "$marker"; }
+reset_logs() { rm -f "$tmp/pactl.log" "$tmp/set.log" "$tmp/eww.log" "$tmp/wpctl.log" "$marker"; }
 lines() { [[ -f $1 ]] && wc -l <"$1" || echo 0; }
 
 echo "audio devices"
@@ -189,6 +190,26 @@ for case in "sink 52" "source 60" "source 4294967294"; do
         fi
     else
         bad "$kind $id: refused"
+    fi
+done
+
+echo "audio scroll (the bar's volume, feature 0009 R-45)"
+for case in "up 5%+" "down 5%-"; do
+    read -r dir step <<<"$case"
+    reset_logs
+    if "$script" scroll "$dir" >/dev/null 2>&1 \
+            && [[ $(cat "$tmp/wpctl.log" 2>/dev/null) == "set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ $step" ]]; then
+        ok "scroll $dir: one step of $step, at most 100 %"
+    else
+        bad "scroll $dir: wpctl calls were: $(tr '\n' '|' <"$tmp/wpctl.log" 2>/dev/null)"
+    fi
+done
+for arg in "" "5%up" "left" "up;touch $marker" "-h"; do
+    reset_logs
+    if "$script" scroll "$arg" >/dev/null 2>&1 || [[ -s $tmp/wpctl.log || -e $marker ]]; then
+        bad "scroll $(printf '%q' "$arg"): accepted"
+    else
+        ok "scroll $(printf '%q' "$arg") refused, the volume unchanged"
     fi
 done
 

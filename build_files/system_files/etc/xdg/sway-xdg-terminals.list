@@ -1,0 +1,9 @@
+# The terminal of the sway session, for the terminal chooser xdg-terminal-exec, which reads this file when
+# XDG_CURRENT_DESKTOP holds "sway": GDM sets it from the DesktopNames of the session file swayfx installs
+# (sway;wlroots;swayfx); a session started another way, from a console, does not have it, and the chooser then picks
+# another terminal, still with separate arguments. It is the terminal Super+Shift+Return opens (`set $term
+# alacritty` in ~/.config/sway/config); the system's desktop-entry launcher (GLib, through gtk-launch) starts an
+# application whose entry says Terminal=true through xdg-terminal-exec, which hands the entry's program and its
+# arguments to this terminal as separate arguments (feature 0009 R-18). A person's own
+# ~/.config/sway-xdg-terminals.list or ~/.config/xdg-terminals.list comes first.
+Alacritty.desktop

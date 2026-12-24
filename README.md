@@ -121,7 +121,7 @@ In the launcher, dashboard and expose, `Esc` closes the panel.
 
 ## Software kit
 
-Installed in `build_files/build.sh`. COPRs: `swayfx/swayfx`, `varlad/eww`, `varlad/zellij`; they are left disabled after the build.
+Installed in `build_files/build.sh`. COPRs: `swayfx/swayfx`, `varlad/zellij`; they are left disabled after the build. The widget program (eww) comes from no COPR: the image builds it from its pinned source (`build_files/build-eww.sh`).
 
 | Role | Packages |
 | --- | --- |

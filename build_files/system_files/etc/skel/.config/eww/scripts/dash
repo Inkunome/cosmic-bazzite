@@ -7,21 +7,122 @@
 # Each kind has a wide layout (landscape screens) and a long one (portrait screens), chosen from
 # the shape of the focused output; the dashboard has a third, dashboard-xl, for landscape outputs 2560 px wide or more. Only one is open at a time. While one is open, sway is in the
 # "dash" binding mode so Escape, Ctrl+Space and Alt+Space close it.
+# feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
+digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 here=$(dirname "$(readlink -f "$0")")
 # one dash command at a time: a double press (key repeat) used to send two `eww open` at once, and the one that arrived while
 # the daemon was busy opening the first made eww start a second daemon
 # (a mkdir lock, not flock: a file descriptor is inherited by the eww daemon that `eww open` may start, which then holds the
 # lock for as long as it lives and nothing opens any more)
-LOCK="${XDG_RUNTIME_DIR:-/tmp}/ink-dash.lock.d"
+LOCK=ink-dash.lock.d
+# feature 0009 R-53: the lock is created only in the session's runtime folder, relative to the folder entered (in_runtime,
+# below); with no such folder, dash runs without the lock and creates none anywhere (it never falls back on /tmp, where
+# another user could create the lock first and hold every open and close of the session).
+# ── the session's runtime folder (feature 0009 R-53, R-54): the same text, from this line to the line that ends it, in
+# every script of the session that keeps a file there (test-session-scripts.sh, case runtime-helper-copies) ──
+# The files the session's commands share to coordinate among themselves (locks, signatures, records of the last runs)
+# are created only in the session's runtime folder, entered without following a link, owned by this user and writable
+# by nobody else, and are never used through a link; a command that finds no such folder runs without them and creates
+# or removes none elsewhere (never in /tmp, where another user could create one first: hold a lock, plant a link,
+# forge a record). Threat model: another local user who can write a folder named by XDG_RUNTIME_DIR, or /tmp.
+# rt_enter enters that folder in this shell, or returns 1: the path's trailing slashes are dropped and a last part `.`
+# or `..` is refused (either would make the path follow a link), the folder is entered with `cd -P`, and only then is
+# it checked that the path is not a link and names the folder entered (`-ef`), and that the folder entered is this
+# user's (`-O`) with no write bit for its group or for others; a name is then taken relative to the folder checked,
+# even if the path is changed after the check. Nobody else can create anything in that folder, so a name checked not
+# to be a link stays so until it is used.
+rt_enter() {
+    local d=${XDG_RUNTIME_DIR:-}
+    while [[ $d == */ ]]; do d=${d%/}; done
+    [[ $d == /* && ${d##*/} != . && ${d##*/} != .. ]] || return 1
+    cd -P -- "$d" 2>/dev/null || return 1
+    [[ ! -L $d && ./ -ef $d && -O ./ ]] || return 1
+    rt_private ./
+}
+# rt_private PATH: PATH has no write bit for its group or for others
+rt_private() { case $(stat -c %a -- "$1" 2>/dev/null) in '' | *[2367][0-7] | *[2367]) return 1 ;; esac; }
+# rt_usable NAME, in the folder entered: a plain name, not a link, either absent or this user's and private
+# shellcheck disable=SC2329 # some scripts call it only through in_runtime
+rt_usable() {
+    [[ -n $1 && $1 != */* && $1 != . && $1 != .. && ! -L $1 ]] || return 1
+    [[ ! -e $1 ]] || { [[ -O $1 ]] && rt_private "$1"; }
+}
+# in_runtime CMD...: runs CMD in a subshell whose working folder is the runtime folder and whose umask is 077, or
+# returns 1 without running it
+in_runtime() ( rt_enter || exit 1; umask 077; "$@" )
+# rt_read NAME prints the regular file NAME; rt_write NAME TEXT replaces NAME whole by TEXT and a line feed (written to
+# NAME.tmp, then renamed: a reader never sees half of it); rt_remove NAME removes NAME (a file, or a lock's folder)
+# shellcheck disable=SC2329 # not every script reads, writes or removes
+rt_read() { in_runtime rt_read_here "$1"; }
+# shellcheck disable=SC2329 # run through in_runtime
+rt_read_here() { rt_usable "$1" && [[ -f $1 ]] && cat -- "$1" 2>/dev/null; }
+# shellcheck disable=SC2329 # not every script reads, writes or removes
+rt_write() { in_runtime rt_write_here "$1" "$2"; }
+# shellcheck disable=SC2329 # run through in_runtime
+rt_write_here() {
+    rt_usable "$1" && [[ ! -d $1 ]] && rt_usable "$1.tmp" && printf '%s\n' "$2" >"$1.tmp" && mv -fT -- "$1.tmp" "$1"
+}
+# shellcheck disable=SC2329 # not every script reads, writes or removes
+rt_remove() { in_runtime rt_remove_here "$1"; }
+# shellcheck disable=SC2329 # run through in_runtime
+rt_remove_here() { rt_usable "$1" && rm -rf -- "$1"; }
+# rt_open 8|9 NAME opens NAME for appending on descriptor 8 or 9 of this shell (a lock to hold with flock), created
+# private, then goes back to the folder it was in; it returns 1, with nothing opened, when there is no usable runtime
+# folder or NAME there cannot be used
+# shellcheck disable=SC2329 # not every script holds a lock
+rt_open() {
+    local back=$PWD mask r=1
+    mask=$(umask)
+    if rt_enter && rt_usable "$2" && [[ ! -d $2 ]]; then
+        umask 077
+        case $1 in 8) exec 8>>"$2" && r=0 ;; 9) exec 9>>"$2" && r=0 ;; esac
+        umask "$mask"
+    fi
+    cd -- "$back" 2>/dev/null || cd / || :
+    return "$r"
+}
+# ── end of the session's runtime folder ──
+# a lock older than 10 s is left over from a command that was killed: it is removed only while holding the flock of
+# ink-dash.lock.reap in the runtime folder, which the launcher's script takes for the same removal, so that two commands
+# that judge the same left-over lock cannot both remove it and then both hold it (finding L-3 of plan 0009's re-check
+# T-12); the flock is tried, never waited for, and its descriptor is closed before anything else runs (the file is used
+# only when it is not a link and, if it exists, this user's and private, as in the launcher's script). find reads the
+# fraction of a minute by the locale's decimal sign, and refuses `0.17` under a locale that writes `0,17`: it runs in
+# the C locale. These four functions run only through in_runtime, inside the folder it entered, so their paths are
+# relative to it.
+# remove_writable NAME removes a regular file of this user that its group or others may write to: an earlier version of
+# the session's commands left it so (it created it under the session's mask), and refusing it would keep the left-over
+# lock, and so the launcher, shut until the session ends. Its content is never read, and the file is created again,
+# private, by whoever needs it. As in the launcher's script (remove_writable there): only while holding the file's flock,
+# tried and not waited for (a command that holds it is using it), and only while the name is still the file opened;
+# anything else of that name (a link, a file of another user, a folder, a pipe) is left as it is, and stays refused.
+# shellcheck disable=SC2329 # run through in_runtime
+remove_writable() {
+    [[ ! -L $1 && -f $1 && -O $1 ]] || return 0
+    rt_private "$1" && return 0
+    # shellcheck disable=SC2094 # opened only to hold its flock: nothing is read from it
+    { flock -n 9 && [[ ! -L $1 && $1 -ef /dev/fd/9 ]] && rm -f -- "$1"; } 9<"$1" 2>/dev/null
+}
+# shellcheck disable=SC2329 # run through in_runtime
+remove_left_over() {
+    remove_writable ink-dash.lock.reap
+    rt_usable ink-dash.lock.reap || return 1
+    { flock -n 9 && [[ -n $(LC_ALL=C find "$LOCK" -maxdepth 0 -mmin +0.17 2>/dev/null) ]] && rmdir "$LOCK"; } 9>>ink-dash.lock.reap 2>/dev/null
+}
+# shellcheck disable=SC2329 # run through in_runtime
+take_lock() { mkdir "$LOCK" 2>/dev/null; }
+# shellcheck disable=SC2329 # run through in_runtime
+release_lock() { rmdir "$LOCK" 2>/dev/null; }
 got=0
-for _ in $(seq 1 20); do
-    if mkdir "$LOCK" 2>/dev/null; then got=1; break; fi
-    # a lock older than 10 s is left over from a command that was killed
-    [[ -n $(find "$LOCK" -maxdepth 0 -mmin +0.17 2>/dev/null) ]] && rmdir "$LOCK" 2>/dev/null
-    sleep 0.1
-done
-((got)) || [[ ${1:-} == close ]] || exit 0
-((got)) && trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+if in_runtime true; then
+    for _ in $(seq 1 20); do
+        if in_runtime take_lock; then got=1; break; fi
+        in_runtime remove_left_over
+        sleep 0.1
+    done
+    ((got)) || [[ ${1:-} == close ]] || exit 0
+    ((got)) && trap 'in_runtime release_lock' EXIT
+fi
 open_kind() {
     local kind=$1 idx w h
     [[ $kind == launcher || $kind == dashboard || $kind == expose ]] || { echo "usage: dash open launcher|dashboard|expose" >&2; return 1; }
@@ -36,12 +137,14 @@ open_kind() {
         fi
     fi
     if [[ $kind == launcher ]]; then
-        eww update query="" results="[]" sel=0
+        # a new generation with the reset: `apps run` starts nothing from a list read across a push (feature 0009 R-6)
+        eww update query="" results="[]" sel=0 "qgen=open-$$-$RANDOM$RANDOM"
         "$here/apps" pinned >/dev/null
     fi
     # the focused output, and the eww monitor index that lands on it (GDK does not always list the monitors in sway's order)
     local out
     read -r out w h < <(swaymsg -t get_outputs -r | jq -r '[.[] | select(.active)] | (map(select(.focused))[0] // .[0]) | "\(.name) \(.rect.width) \(.rect.height)"')
+    digits_only w h || { w=1; h=0; }   # a size that is not digits: the landscape layout
     idx=$("$here/screens" map | awk -v o="$out" '$1 == o {print $2}')
     [[ -n $idx ]] || idx=$(swaymsg -t get_outputs -r | jq -r --arg o "$out" '[.[] | select(.active) | .name] | index($o)')
     if [[ $kind == expose ]]; then eww update picked=""; "$here/expose" refresh; eww open expose --id expose --arg "mon=$idx"
@@ -50,7 +153,7 @@ open_kind() {
     else eww open "$kind-wide" --id "$kind" --arg "mon=$idx"; fi
     # the binding mode only if the panel really opened: a mode without its panel would eat the keyboard
     if ! eww active-windows 2>/dev/null | grep -q "^$kind:"; then swaymsg -q mode default; return 1; fi
-    # the launcher also owns Up, Down, Tab and Return (see the "launcher" mode in the sway config)
+    # the launcher also owns Up, Down and Tab (see the "launcher" mode in the sway config); Return goes to its search field
     if [[ $kind == launcher ]]; then swaymsg -q mode launcher-pinned; else swaymsg -q mode dash; fi
 }
 # which kind is open right now (empty when none)
@@ -58,7 +161,7 @@ current() { eww active-windows 2>/dev/null | sed -n 's/^\(dashboard\|launcher\|e
 case "${1:-toggle}" in
     open) open_kind "${2:-launcher}" ;;
     close) swaymsg -q mode default
-           timeout 3 eww close dashboard launcher expose >/dev/null 2>&1; [[ $? == 124 ]] && { rmdir "$LOCK" 2>/dev/null; exec "$here/panic"; } ;;
+           timeout 3 eww close dashboard launcher expose >/dev/null 2>&1; [[ $? == 124 ]] && { in_runtime release_lock; exec "$here/panic"; } ;;
     toggle)
         kind=${2:-launcher}
         if [[ $(current) == "$kind" ]]; then "$here/dash" close; else open_kind "$kind"; fi ;;

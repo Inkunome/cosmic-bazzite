@@ -6,14 +6,41 @@
 #   ink-scratch list        hidden windows as JSON (for the eww dock)
 #   ink-scratch watch       print `list` now and on every window/workspace event
 # Windows sent here carry the mark _ink_min so `cycle` can tell which one is shown.
+# feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
+digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 set -u
 MARK=_ink_min
+# `initial` is the upper-case form of the first character of the window's application identifier (of its class, for a
+# window that has only a class), or "?" when it has neither (feature 0009 R-47). The first character is the first
+# Unicode code point, upper-cased by Python's str.upper() (the Unicode rules, independent of the locale: "ß" gives
+# "SS", a character with no upper-case form stays as it is). An identifier whose first character is not valid UTF-8
+# (read as U+FFFD) or is a lone surrogate gives "?". A label of the dock draws it, and a label reads backslash sequences
+# and no markup: each backslash is written twice so that it is drawn as it is (as the launcher's labels, R-22; an
+# identifier is text the session did not write). `name` goes to a tooltip, which draws it as it is. `strip` is what the
+# strip of minimised windows draws through a label: the initial and the title as written (R-49), each backslash written
+# twice. The label's own :limit-width shortens it: in eww 0.6.0 that sets GTK's ellipsis on the text as drawn (after the
+# label has read the backslash sequences), so no cut falls inside an escape.
+# The identifier reaches the Python program only as JSON on its standard input, never as an argument, a shell string, an
+# eval or a format string.
+# shellcheck disable=SC2016 # $id and $app are variables of jq, not of the shell
 JQ_LIST='[.. | objects | select(.name? == "__i3_scratch") | .floating_nodes[]?
-  | {id, name: (.name // ""), app: (.app_id // .window_properties.class // "?"),
-     initial: ((.app_id // .window_properties.class // "?") | .[:1] | ascii_upcase)}]'
+  | (.app_id // "") as $id
+  | (if $id != "" then $id else (.window_properties.class // "") end) as $app
+  | {id, name: (.name // ""), app: (.app_id // .window_properties.class // "?"), raw: $app}]'
+PY_LIST='import json, sys
+def esc(t): return t.replace(chr(92), chr(92) * 2)
+out = []
+for w in json.loads(sys.stdin.buffer.read().decode("utf-8", "replace")):
+    raw = w.pop("raw")
+    ini = raw[:1].upper() if raw else "?"
+    if not ini or ini[0] == "\ufffd" or "\ud800" <= ini[0] <= "\udfff": ini = "?"
+    w["initial"] = esc(ini)
+    w["strip"] = esc(ini + "  " + w["name"])
+    out.append(w)
+sys.stdout.buffer.write(json.dumps(out, separators=(",", ":")).encode("ascii") + b"\n")'
 
 tree() { swaymsg -t get_tree; }
-list() { tree | jq -c "$JQ_LIST"; }
+list() { tree | jq -c "$JQ_LIST" | python3 -I -S -c "$PY_LIST"; }
 
 case "${1:-}" in
     minimize) exec swaymsg -q "mark --add $MARK, move scratchpad" ;;
@@ -25,6 +52,7 @@ case "${1:-}" in
     cycle)
         t=$(tree)
         hidden=$(jq '[.. | objects | select(.name? == "__i3_scratch") | .floating_nodes[]?] | length' <<<"$t")
+        digits_only hidden || hidden=0
         # a shown scratchpad window = marked, but not sitting in the hidden list
         shown=$(jq -r --arg m "$MARK" '
             ([.. | objects | select(.name? == "__i3_scratch") | .floating_nodes[]? | .id]) as $h

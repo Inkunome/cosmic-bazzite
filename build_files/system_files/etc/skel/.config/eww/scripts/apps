@@ -1,20 +1,50 @@
-#!/usr/bin/python3
-"""Application index, search and pinning for the Ink dashboard.
+#!/usr/bin/python3 -I
+"""Application index, search and pinning for the Ink launcher and dock.
 
-  apps search <query>   print matches as JSON and push them to eww (vars: query, results)
-  apps run <query>      launch the best match for <query>, then close the dashboard
-  apps launch <id>      launch an application by desktop-file id, then close the dashboard
-  apps pinned           print pinned apps as JSON and push them to eww (var: pinned)
-  apps toggle-pin <id>  pin or unpin an application, then refresh `pinned`
-  apps dock             print the dock apps as JSON
-  apps dock-sync        push them to eww (variable dock_apps); the screens script runs it before opening a dock
-  apps dock-toggle <id> add an application to the dock, or remove it from the dock
-  apps nav next|prev    move the selection in the open launcher (sway binds Down, Up, Tab, Shift+Tab to this, and
-                        Left, Right while the search field is empty)
-  apps accept           launch the selected entry (sway binds Return to this)
+  apps search <text>     print matches as JSON and push them to eww (variables query, results, sel, qgen)
+  apps run <text>        Enter in the search field: start the entry drawn as selected in the list shown for <text>
+  apps launch <token>    start the application the token designates, then close the launcher
+  apps pinned            print the pinned applications as JSON and push them to eww (variables pinned, qgen)
+  apps toggle-pin <token>   pin or unpin an application, then refresh what the launcher lists
+  apps dock              print the dock's applications as JSON
+  apps dock-sync         push them to eww (variable dock_apps); the screens script runs it before opening a dock
+  apps dock-toggle <token>  add an application to the dock, or remove it from the dock
+  apps nav next|prev|right|left   move the selection in the open launcher
+
+Enter in the search field runs `apps run <the field's text>` (the field's own command: the window manager binds no
+Return in the launcher's modes). It starts the entry drawn as selected in the list the launcher shows, and only when
+that list is the list for the field's text as typed (feature 0009 R-6); when no entry is shown, when the launcher is not
+open, when its state cannot be read, or when the list shown belongs to another text, it starts nothing. Every push of
+a list (the search text with its results, or the pinned list) carries a new generation (`qgen`) in the same eww update,
+so that what the launcher shows always belongs to one text and a read that straddles a push is seen. One `run` at a
+time, and never twice for one generation: two presses close together start the selected entry at most once.
+
+Every value this script receives (its arguments, the eww state it reads back, the desktop entries, the list files and
+its own cache) is treated as hostile text. What travels from the widgets to this script to designate an application is
+a token: the application's identifier encoded so that only letters, digits, `%`, `.`, `_` and `-` remain, never
+beginning with `-`, 1024 characters at most. A token is accepted only in that exact canonical form and only when it
+designates an application of the index held at that moment. An application is started by handing its identifier, as
+one argument after `--`, to the system's desktop-entry launcher (gtk-launch), as a process of its own, and only when the
+file that launcher will start for that identifier is the file of the entry the index holds: this script never reads an
+entry's command, never builds a command line, starts no shell and never hands text to the window manager. It
+starts only compiled programs, each by its name: eww-wayland (the image's `eww` is a shell script in front of it),
+swaymsg, notify-send, gtk-launch or gtk4-launch. It never starts itself (feature 0009 R-55): its own file is one that
+any program of the user can rewrite, so what a confirmation needs later (clearing the line) is done by the process that
+showed it. It closes the launcher itself, as `dash close` does. With no usable runtime folder it starts no application,
+whether Enter or a click asks (R-54, start()).
 """
-import configparser, glob, json, os, shlex, subprocess, sys, time
-from urllib.parse import quote, unquote
+import configparser
+import fcntl
+import glob
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
 
 HOME = os.path.expanduser("~")
 DIRS = ["/usr/share/applications", "/usr/local/share/applications",
@@ -38,6 +68,87 @@ ALIASES = {"browser": {"org.mozilla.firefox", "firefox"}, "terminal": {"alacritt
            "files": {"thunar", "org.xfce.thunar"}, "settings": {"org.gnome.settings", "gnome-control-center"}}
 ICON_DIR = f"{HOME}/.config/eww/icons"
 
+TOKEN_MAX = 1024              # the longest token (feature 0009 R-7)
+ENTRY_MAX_BYTES = 1 << 20     # a desktop entry larger than this is not read
+CACHE_MAX_BYTES = 64 << 20    # a cache larger than this is rebuilt
+TEXT_MAX = 1024               # characters kept of each searched field and of a message
+NAME_MAX = 256                # characters kept of an entry's name, so that seven results fit in one eww argument
+PATH_MAX = 4096               # a longer icon path is dropped
+START_WAIT = 20               # seconds to wait for the desktop-entry launcher's answer
+RUN_WAIT = 10                 # seconds a `run` waits for an earlier `run` to finish; then it starts nothing
+MESSAGE_SECONDS = 2.5         # how long the confirmation line shows a message
+NOT_FOUND = "application not found"
+# feature 0009 R-44: a list file that is a link is managed by something else; the launcher writes nothing to it
+MANAGED = {"pinned": "the pinned list is managed elsewhere: it was not changed",
+           "dock": "the dock list is managed elsewhere: it was not changed"}
+
+_SAFE = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+_TOKEN_FORM = re.compile(r"[A-Za-z0-9%._][A-Za-z0-9%._-]*", re.ASCII)
+_HEX = "0123456789ABCDEF"
+_BREAKS = {"Cc", "Zl", "Zp"}  # control characters and the two Unicode line and paragraph separators
+
+
+# ── tokens ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def token(ident):
+    """The token of an identifier: its UTF-8 bytes, each kept when it is a letter, a digit, `.`, `_` or `-` (a `-` only
+    after the first byte), and written `%XX` (upper-case hexadecimal) otherwise."""
+    out = []
+    for i, b in enumerate(ident.encode("utf-8")):
+        out.append(chr(b) if b in _SAFE and not (i == 0 and b == 0x2D) else f"%{b:02X}")
+    return "".join(out)
+
+
+def untoken(tok):
+    """The identifier a token designates, or None when the argument is not a token in its canonical form."""
+    if not isinstance(tok, str) or not 0 < len(tok) <= TOKEN_MAX or not _TOKEN_FORM.fullmatch(tok):
+        return None
+    raw, i = bytearray(), 0
+    while i < len(tok):
+        if tok[i] == "%":
+            pair = tok[i + 1:i + 3]
+            if len(pair) != 2 or pair[0] not in _HEX or pair[1] not in _HEX:
+                return None
+            raw.append(int(pair, 16))
+            i += 3
+        else:
+            raw.append(ord(tok[i]))
+            i += 1
+    try:
+        ident = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return ident if token(ident) == tok else None
+
+
+def utf8(text):
+    """True when the text holds no lone surrogate, i.e. came from valid UTF-8."""
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def ident_ok(ident):
+    """An identifier the index may list: valid UTF-8, no control character or line break, a token short enough."""
+    return (isinstance(ident, str) and ident != "" and utf8(ident)
+            and not any(unicodedata.category(c) in _BREAKS for c in ident) and len(token(ident)) <= TOKEN_MAX)
+
+
+def plain(text, limit=TEXT_MAX):
+    """Text for a message: control characters and line breaks shown as U+FFFD, at most `limit` characters."""
+    return "".join("�" if unicodedata.category(c) in _BREAKS else c for c in text[:limit])
+
+
+def label_text(text):
+    """Text for an eww label's :text: the label reads backslash sequences (\\n, \\t, \\u{...}) before it draws, and
+    draws nothing for one it does not know; each backslash is written twice so that the label draws the text as it is
+    (feature 0009 R-22). A tooltip draws its text as it is and takes the text unchanged."""
+    return text.replace("\\", "\\\\")
+
+
+# ── the index ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def newest_mtime():
     m = 0
@@ -49,100 +160,264 @@ def newest_mtime():
     return m
 
 
+def regular_file(path):
+    """True when `path` names a regular file (feature 0009 R-51): eww opens an icon's path to draw it, and opening a
+    named pipe blocks its main loop until something writes to the pipe (the bar, the launcher and the dock freeze),
+    while a device, a socket or a folder is no image either. Decided with os.stat, which opens nothing and follows
+    symbolic links, as eww does when it opens the path: a link to a regular file is a regular file (icon themes and
+    flatpak's exported icons are links), a link to a pipe, a device, a socket or a folder is not, nor is a link that
+    leads nowhere. Stated limit: a program of the user that puts a pipe in a regular file's place after this check
+    still blocks eww; such a program can already freeze eww in other ways."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def icon_files(root):
+    """(folder, file name) of every regular file under `root` (R-51), in the order os.walk gives them: the files of a
+    folder, then its subfolders; a folder that is a link is not entered, as os.walk does not enter one. A file's type
+    comes from its folder entry, and for a link from os.stat (DirEntry.is_file follows links and is true only for a
+    regular file); nothing is opened but the folders."""
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        try:
+            with os.scandir(folder) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        subfolders = []
+        for ent in entries:
+            try:
+                if ent.is_dir(follow_symlinks=False):
+                    subfolders.append(ent.path)
+                elif ent.is_file(follow_symlinks=True):
+                    yield folder, ent.name
+            except OSError:
+                continue
+        stack.extend(reversed(subfolders))
+
+
 def icon_index():
-    """basename -> best file (prefers scalable svg, then the largest png up to 256px)."""
+    """basename -> best file (prefers scalable svg, then the largest png up to 256px); only regular files (R-51). A path
+    that is not valid UTF-8 is skipped: it could not travel in the JSON handed to eww."""
     best = {}
     for root in ICON_DIRS:
-        for dirpath, _, files in os.walk(root):
-            for f in files:
-                stem, ext = os.path.splitext(f)
-                if ext not in (".svg", ".png"):
-                    continue
-                size = 9999 if ext == ".svg" else 0
-                for part in dirpath.split(os.sep):
-                    if "x" in part and part.split("x")[0].isdigit():
-                        size = int(part.split("x")[0])
-                if size > 256 and ext == ".png":
-                    continue
-                if stem not in best or size > best[stem][0]:
-                    best[stem] = (size, os.path.join(dirpath, f))
+        for dirpath, f in icon_files(root):
+            stem, ext = os.path.splitext(f)
+            if ext not in (".svg", ".png") or not utf8(dirpath) or not utf8(f):
+                continue
+            size = 9999 if ext == ".svg" else 0
+            for part in dirpath.split(os.sep):
+                if "x" in part and part.split("x")[0].isdigit():
+                    size = int(part.split("x")[0])
+            if size > 256 and ext == ".png":
+                continue
+            if stem not in best or size > best[stem][0]:
+                best[stem] = (size, os.path.join(dirpath, f))
     return {k: v[1] for k, v in best.items()}
 
 
+def read_entry(path):
+    """The [Desktop Entry] group of a regular file of at most ENTRY_MAX_BYTES that decodes as UTF-8, or None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > ENTRY_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(ENTRY_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > ENTRY_MAX_BYTES:
+        return None
+    cp = configparser.RawConfigParser(strict=False, interpolation=None)
+    cp.optionxform = str
+    try:
+        cp.read_string(data.decode("utf-8"))
+        return cp["Desktop Entry"]
+    except Exception:
+        return None
+
+
 def build():
+    """Index every application entry of DIRS. Only display and search fields are read; an entry's command is read by
+    the desktop-entry launcher alone, at start."""
     icons = icon_index()
     apps = {}
     for d in DIRS:
-        for path in glob.glob(f"{d}/*.desktop"):
-            cp = configparser.RawConfigParser(strict=False, interpolation=None)
-            cp.optionxform = str
-            try:
-                cp.read(path, encoding="utf-8")
-                e = cp["Desktop Entry"]
-            except Exception:
+        for path in glob.glob(f"{glob.escape(d)}/*.desktop"):
+            ident = os.path.basename(path)[:-len(".desktop")]
+            if not ident_ok(ident):
+                continue
+            e = read_entry(path)
+            if e is None:
                 continue
             if e.get("Type") != "Application" or e.get("NoDisplay", "false").lower() == "true" \
                or e.get("Hidden", "false").lower() == "true":
                 continue
-            ident = os.path.basename(path)[:-8]
+            name = (e.get("Name", "") or ident)[:NAME_MAX]
             icon = e.get("Icon", "")
-            icon_path = icon if os.path.isabs(icon) and os.path.exists(icon) else icons.get(icon, "")
-            apps[ident] = {"id": ident, "name": e.get("Name", ident), "icon": icon_path,
-                           "initial": (e.get("Name", ident)[:1] or "?").upper(),
-                           "keywords": " ".join([e.get("GenericName", ""), e.get("Comment", ""), e.get("Keywords", ""), ident])}
-    out = sorted(apps.values(), key=lambda a: a["name"].lower())
-    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    with open(CACHE, "w") as f:
-        json.dump(out, f)
+            icon_path = icon if os.path.isabs(icon) and regular_file(icon) else icons.get(icon, "")
+            if len(icon_path) > PATH_MAX:
+                icon_path = ""
+            apps[ident] = {"id": ident, "name": name, "icon": icon_path, "initial": (name[:1] or "?").upper(),
+                           "path": path,
+                           "keywords": " ".join([e.get("GenericName", "")[:4 * TEXT_MAX],
+                                                 e.get("Comment", "")[:4 * TEXT_MAX],
+                                                 e.get("Keywords", "")[:4 * TEXT_MAX], ident])}
+    out = sorted(apps.values(), key=lambda a: (a["name"].lower(), a["id"]))
+    try:
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CACHE), prefix=".apps.", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(out, f)
+            os.replace(tmp, CACHE)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+    except OSError:
+        pass
     return out
+
+
+_FIELDS = ("id", "name", "icon", "initial", "keywords", "path")
+
+
+def valid_index(data):
+    """The cache is a file anyone running as the user can write: it is used only when every value has the shape build()
+    gives it; an entry's file must be the file of that identifier directly in one of DIRS."""
+    if not isinstance(data, list):
+        return False
+    seen = set()
+    for a in data:
+        if not isinstance(a, dict) or set(a) != set(_FIELDS) or not all(isinstance(a[k], str) for k in _FIELDS):
+            return False
+        if not ident_ok(a["id"]) or a["id"] in seen or not all(utf8(a[k]) for k in _FIELDS):
+            return False
+        if len(a["name"]) > NAME_MAX or len(a["icon"]) > PATH_MAX:
+            return False
+        # an icon of the stored index is used only while it is a regular file (R-51): one that became anything else
+        # since the index was built makes the index be built again, without it
+        if a["icon"] and not (os.path.isabs(a["icon"]) and regular_file(a["icon"])):
+            return False
+        if a["path"] not in {os.path.join(d, a["id"] + ".desktop") for d in DIRS}:
+            return False
+        seen.add(a["id"])
+    return True
 
 
 def load():
     try:
-        if os.path.getmtime(CACHE) > newest_mtime():
-            with open(CACHE) as f:
-                return json.load(f)
+        if os.path.getmtime(CACHE) > newest_mtime() and os.path.getsize(CACHE) <= CACHE_MAX_BYTES:
+            with open(CACHE, encoding="utf-8") as f:
+                data = json.load(f)
+            if valid_index(data):
+                return data
     except (OSError, ValueError):
         pass
     return build()
 
 
-def pins():
+def resolve(apps, tok):
+    """The application a token designates, compared exactly, letter case included; None otherwise."""
+    ident = untoken(tok)
+    if ident is None:
+        return None
+    return next((a for a in apps if a["id"] == ident), None)
+
+
+# ── the list files ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+def read_list(path):
+    """The lines of a list file as bytes, without their line feed; None when the file is absent or cannot be read as
+    a regular file (the defaults apply then)."""
     try:
-        with open(PINS) as f:
-            return [l.strip() for l in f if l.strip()]
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
-        return list(DEFAULT_PINS)
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if data.endswith(b"\n"):
+        data = data[:-1]
+    return data.split(b"\n") if data else []
 
 
-def resolve_pinned(apps):
-    by_id = {a["id"].lower(): a for a in apps}
-    out, seen = [], set()
-    for p in pins():
-        a = by_id.get(p.lower())
-        if a and a["id"] not in seen:
-            out.append(a)
-            seen.add(a["id"])
-    return [dict(p, idx=i) for i, p in enumerate(with_q(out[:MAX_PINNED]))]
+WRITTEN, LINKED, FAILED = "written", "link", "failed"
 
 
-def search(apps, q):
-    q = q.strip().lower()
-    if not q:
-        return []
-    pinned = {a["id"] for a in resolve_pinned(apps)}
-    docked = docked_set()
-    scored = []
+def write_list(path, lines):
+    """Write the lines (bytes) back, each followed by a line feed (feature 0009 R-44): through a temporary file in the
+    same folder, written in full and flushed to the disk, then renamed over the list, so that the list is never seen
+    empty or half written; the list's permission bits are kept (0644 for a new list). A list that is a link is managed
+    by something else: nothing is written (LINKED). Anything else that is not a plain file, or a write that fails,
+    leaves the list as it was (FAILED)."""
+    folder = os.path.dirname(path)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            st = None
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            return LINKED
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            return FAILED
+        mode = stat.S_IMODE(st.st_mode) & 0o777 if st is not None else 0o644
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + os.path.basename(path) + ".", suffix=".tmp")
+    except OSError:
+        return FAILED
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"".join(line + b"\n" for line in lines))
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return FAILED
+    return WRITTEN
+
+
+def line_text(line):
+    """What a line of a list file says, with its leading and trailing spaces and tabs (and a carriage return) removed;
+    None when the line is not UTF-8 or holds nothing."""
+    try:
+        text = line.decode("utf-8").strip(" \t\r")
+    except UnicodeDecodeError:
+        return None
+    return text or None
+
+
+def lookup(apps):
+    """A function from the text of a line to the application it names, letter case ignored (an exact match first)."""
+    exact, folded = {}, {}
     for a in apps:
-        n, k = a["name"].lower(), a["keywords"].lower()
-        s = 100 if n.startswith(q) else 80 if any(w.startswith(q) for w in n.split()) else 60 if q in n else 30 if q in k else 0
-        if s:
-            scored.append((-s, n, dict(a, pinned=a["id"] in pinned, docked=canon(a["id"]).lower() in docked, q=quote(a["id"], safe=""))))
-    scored.sort(key=lambda t: t[:2])
-    out = [t[2] for t in scored[:MAX_RESULTS]]
-    for i, r in enumerate(out):
-        r["idx"] = i          # position in the list: the launcher highlights the one equal to `sel`
-    return out
+        exact[a["id"]] = a
+        folded.setdefault(a["id"].lower(), a)
+    return lambda text: exact.get(text) or folded.get(text.lower())
 
 
 def canon(ident):
@@ -153,180 +428,817 @@ def canon(ident):
     return ident
 
 
-def dock_ids():
-    try:
-        with open(DOCK) as f:
-            return [l.strip() for l in f if l.strip()]
-    except OSError:
-        return list(BUILTIN)
+def pin_lines(apps):
+    """(the lines of the pinned file, or the default list as lines when it is absent)."""
+    lines = read_list(PINS)
+    if lines is None:
+        find = lookup(apps)
+        lines = [find(p)["id"].encode("utf-8") for p in DEFAULT_PINS if find(p)]
+    return lines
 
 
-def docked_set():
-    return {canon(i).lower() for i in dock_ids()}
+def pinned_apps(apps, lines=None):
+    """The pinned applications, in file order, each once, at most MAX_PINNED: only lines naming an indexed application
+    count."""
+    find = lookup(apps)
+    out, seen = [], set()
+    for line in pin_lines(apps) if lines is None else lines:
+        text = line_text(line)
+        a = find(text) if text else None
+        if a and a["id"] not in seen:
+            out.append(a)
+            seen.add(a["id"])
+    return out[:MAX_PINNED]
+
+
+def dock_lines():
+    lines = read_list(DOCK)
+    return [k.encode() for k in BUILTIN] if lines is None else lines
+
+
+def dock_key(apps, line):
+    """The dock entry a line names: a built-in name (for a built-in name or one of its aliases), the identifier of an
+    indexed application, or None."""
+    text = line_text(line)
+    if not text:
+        return None
+    c = canon(text)
+    if c in BUILTIN:
+        return c
+    a = lookup(apps)(text)
+    return a["id"] if a else None
+
+
+def docked_set(apps):
+    return {k.lower() for k in (dock_key(apps, line) for line in dock_lines()) if k}
 
 
 def dock_items(apps):
-    by_id = {a["id"].lower(): a for a in apps}
+    by_id = {a["id"]: a for a in apps}
     out, seen = [], set()
-    for d in dock_ids():
-        c = canon(d)
-        if c.lower() in seen:
+    for line in dock_lines():
+        k = dock_key(apps, line)
+        if not k or k.lower() in seen:
             continue
-        if c in BUILTIN:
-            out.append({"id": c, "q": c, "name": BUILTIN[c], "icon": f"{ICON_DIR}/{c}.svg", "initial": BUILTIN[c][0], "builtin": True})
-        elif c.lower() in by_id:
-            a = by_id[c.lower()]
-            out.append({"id": a["id"], "q": quote(a["id"], safe=""), "name": a["name"], "icon": a["icon"],
-                        "initial": a["initial"], "builtin": False})
+        seen.add(k.lower())
+        if k in BUILTIN:
+            out.append({"q": k, "name": BUILTIN[k], "icon": f"{ICON_DIR}/{k}.svg", "initial": BUILTIN[k][0],
+                        "builtin": True})
         else:
-            continue
-        seen.add(c.lower())
+            a = by_id[k]
+            out.append({"q": token(a["id"]), "name": a["name"], "icon": a["icon"],
+                        "initial": label_text(a["initial"]), "builtin": False})
     return out
 
 
-def with_q(apps):
-    """Add `q`, the id percent-encoded, to each app. eww pastes it into a shell command, so it must hold no space,
-    bracket or quote; `launch` and `toggle-pin` decode it."""
-    docked = docked_set()
-    return [dict(a, q=quote(a["id"], safe=""), docked=canon(a["id"]).lower() in docked) for a in apps]
+# ── what is shown ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+def shown(apps, chosen, pinned_flag):
+    """The elements pushed to eww: the token `q` designates the application; the identifier itself is not pushed.
+    `name` is drawn by tooltips (as it is), `ltext` and `initial` by labels (see label_text)."""
+    pinned = {a["id"] for a in pinned_apps(apps)}
+    docked = docked_set(apps)
+    out = []
+    for i, a in enumerate(chosen):
+        el = {"q": token(a["id"]), "name": a["name"], "ltext": label_text(a["name"]), "icon": a["icon"],
+              "initial": label_text(a["initial"]), "docked": canon(a["id"]).lower() in docked, "idx": i}
+        if pinned_flag:
+            el["pinned"] = a["id"] in pinned
+        out.append(el)
+    return out
 
 
-def eww_get(var):
-    r = subprocess.run(["eww", "get", var], capture_output=True, text=True)
-    return r.stdout.strip()
+def matches(apps, text):
+    q = text.strip().lower()
+    if not q:
+        return []
+    scored = []
+    for a in apps:
+        n, k = a["name"].lower(), a["keywords"].lower()
+        s = 100 if n.startswith(q) else 80 if any(w.startswith(q) for w in n.split()) else 60 if q in n else 30 if q in k else 0
+        if s:
+            scored.append((-s, n, a["id"], a))
+    scored.sort(key=lambda t: t[:3])
+    return [t[3] for t in scored[:MAX_RESULTS]]
+
+
+def dumps(value):
+    return json.dumps(value, separators=(",", ":"))
+
+
+# ── eww, the window manager and notifications: values only ever as separate arguments ──────────────────────────────
+
+# Every program is started with its argument list written where it is started, its program and every option written
+# there, so that the static check can hold each to its allow list (feature 0009 R-31, plan 0009 T-19): an eww variable
+# is set by `eww-wayland update NAME=value`, NAME written in the script.
+def run_quiet(argv, timeout=5, **kw):
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, timeout=timeout, check=False, **kw)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+OPEN, CLOSED, UNKNOWN = "open", "closed", "unknown"
+# The windows of the session's layout that show a close was carried out (R-50 as replaced on 2026-12-12): the bar and
+# the dock, as eww.yuck defines them (defwindow bar, defwindow dock) and scripts/screens opens them, one per screen: on a
+# landscape screen of index N the window `bar` with the id `bar-N`, on an upright one the window `dock` with the id
+# `dock-N` (N is the screen's place in the window manager's list, ASCII digits). A window counts only when its name is
+# one of these exactly and its id is that name, a hyphen and ASCII digits: a window whose name only holds `bar` or `dock`
+# (ws-dock, opened beside the dock), the launcher, the overview, the strip and the clocks never count.
+LAYOUT_WINDOW_ID = re.compile(r"(bar|dock)-[0-9]+", re.ASCII)
+LAUNCHER_ID, LAUNCHER_WINDOWS = "launcher", ("launcher-wide", "launcher-long")
+
+
+def open_windows(timeout=5):
+    """The windows eww has open, as [(id, window name)], from `eww active-windows` (one `<id>: <window name>` per line);
+    None when there is no answer: the client could not be started, failed, did not end within `timeout`, gave nothing,
+    or gave something that is not UTF-8.
+
+    Nothing is an answer only from eww's main loop: eww 0.6's daemon gives its main loop 100 ms to answer a request and
+    then writes nothing, and its client exits with status 0 and no output (seen on the image's build with the main loop
+    blocked: `active-windows`, `list-windows`, `get`, `state` and `close` all give status 0 and nothing after about
+    125 ms, while `ping` is answered "pong" without the main loop). The session always has a window open (the bar, or
+    on a portrait screen the dock), so an empty list is never a real answer."""
+    r = run_quiet(["eww-wayland", "active-windows"], timeout=timeout, capture_output=True)
+    if r is None or r.returncode != 0:
+        return None
+    try:
+        out = r.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    wins = []
+    for line in out.splitlines():
+        if line.strip():
+            ident, _, name = line.partition(":")
+            wins.append((ident.strip(), name.strip()))
+    return wins or None
+
+
+def lists_launcher(wins):
+    return any(ident == LAUNCHER_ID or name in LAUNCHER_WINDOWS for ident, name in wins)
+
+
+def lists_layout(wins):
+    """True when the list names a bar or a dock of the session's layout (LAYOUT_WINDOW_ID): its id is the window's name,
+    a hyphen and digits, and its name is `bar` or `dock` exactly."""
+    return any(LAYOUT_WINDOW_ID.fullmatch(ident) is not None and ident.partition("-")[0] == name
+               for ident, name in wins)
+
+
+def launcher_state():
+    """OPEN when eww lists the launcher's window, CLOSED when its main loop answers and does not list it, UNKNOWN when
+    the list cannot be read (eww failed, did not answer within its time, gave an empty answer, which is what its client
+    gives when the main loop does not answer, or answered something that is not UTF-8): a read that fails is never
+    taken for a closed launcher (feature 0009 R-6)."""
+    wins = open_windows()
+    if wins is None:
+        return UNKNOWN
+    return OPEN if lists_launcher(wins) else CLOSED
+
+
+def launcher_open():
+    return launcher_state() == OPEN
+
+
+def eww_get_exact(var):
+    """The value of an eww variable exactly as held (eww get adds one line feed); None when it cannot be read."""
+    r = run_quiet(["eww-wayland", "get", var], capture_output=True)
+    if r is None or r.returncode != 0:
+        return None
+    out = r.stdout.decode("utf-8", "replace")
+    return out[:-1] if out.endswith("\n") else out
+
+
+def selection(text):
+    """A selection index written as plain decimal digits (at most 6), or None."""
+    return int(text) if text is not None and re.fullmatch(r"[0-9]{1,6}", text, re.ASCII) else None
+
+
+def launcher_view():
+    """What the open launcher shows, read so that it belongs to one push: (generation, search text, list shown,
+    selection). None when the launcher is not open, when anything of it cannot be read, or when a push (a new
+    generation) came while it was read. The list shown is the search results while the search text is not empty, the
+    pinned applications otherwise, as the widget file draws them."""
+    if launcher_state() != OPEN:
+        return None
+    gen = eww_get_exact("qgen")
+    query = eww_get_exact("query")
+    if gen is None or query is None:
+        return None
+    raw = eww_get_exact("results" if query else "pinned")
+    sel = selection(eww_get_exact("sel"))
+    if raw is None or sel is None or eww_get_exact("qgen") != gen:
+        return None
+    # closing the launcher (Escape) pushes no generation: it is read again once everything else was read, so that a
+    # press followed at once by Escape starts nothing when the close came while the launcher was being read
+    if launcher_state() != OPEN:
+        return None
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(items, list):
+        return None
+    return gen, query, items, sel
 
 
 def launcher_items():
-    """What the open launcher shows: the search results while something is typed, the pinned apps otherwise."""
-    if "launcher" not in subprocess.run(["eww", "active-windows"], capture_output=True, text=True).stdout:
-        return None
-    var = "results" if eww_get("query").strip() else "pinned"
-    try:
-        return json.loads(eww_get(var))
-    except ValueError:
-        return []
+    """What the open launcher shows, for the selection keys: None when the launcher is not open or cannot be read."""
+    view = launcher_view()
+    return None if view is None else view[2]
+
+
+def selected():
+    """The selection index, or None when it is not plain digits."""
+    return selection(eww_get_exact("sel"))
 
 
 def say(text):
-    """Show a short confirmation in the open launcher (variable lmsg), and clear it after a few seconds, unless a newer
-    message replaced it."""
-    eww(lmsg=text)
-    subprocess.Popen(["sh", "-c", 'sleep 2.5; [ "$(eww get lmsg)" = "$1" ] && eww update lmsg=""', "sh", text],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    """Show a short confirmation in the open launcher (variable lmsg, drawn by a label), then wait MESSAGE_SECONDS and
+    clear it, unless a newer message replaced it. This process does the waiting: the script starts neither itself nor
+    a shell for it (feature 0009 R-55, R-31). It is the last thing a command does (nothing of a command comes after it,
+    and no lock is held). eww runs each command in a thread of its own and stops it after the widget's :timeout (10 s
+    for every button that calls this script; Enter runs detached): a command stopped before the clearing, because
+    building the index took most of those 10 s, leaves its message until the next one."""
+    text = label_text(plain(text, 4 * TEXT_MAX))
+    run_quiet(["eww-wayland", "update", f"lmsg={text}"])
+    time.sleep(MESSAGE_SECONDS)
+    if eww_get_exact("lmsg") == text:
+        run_quiet(["eww-wayland", "update", "lmsg="])
 
 
-def app_name(apps, ident):
-    if canon(ident) in BUILTIN:
-        return BUILTIN[canon(ident)]
-    return next((a["name"] for a in apps if a["id"].lower() == ident.lower() or canon(a["id"]) == canon(ident)), ident)
+def markup_escaped(text):
+    # the session's notification daemon (mako) reads the body as markup: a name is shown as its characters
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def refresh_launcher(apps):
-    """Re-push what the open launcher lists, so the pinned / dock marks follow a change."""
-    eww(pinned=json.dumps(resolve_pinned(apps), separators=(",", ":")))
-    q = eww_get("query")
-    if q.strip():
-        eww(results=json.dumps(search(apps, q), separators=(",", ":")))
+def notify(title, body=""):
+    argv = ["notify-send", "--app-name=Launcher", "--", title]
+    if body:
+        argv.append(markup_escaped(plain(body)))
+    run_quiet(argv)
 
 
-def eww(**kv):
-    for k, v in kv.items():
-        subprocess.run(["eww", "update", f"{k}={v}"], check=False)
+def refuse(apps, refresh):
+    """A token that is malformed or designates no application: nothing starts and no file changes."""
+    if refresh:
+        refresh_lists(apps)
+    if launcher_open():
+        say(NOT_FOUND)
+    else:
+        notify(NOT_FOUND)
+    return 1
+
+
+def new_gen():
+    return os.urandom(8).hex()
+
+
+def refresh_lists(apps):
+    """Re-push what the launcher and the dock list, so marks follow a change and a stale entry disappears. The
+    launcher's lists are pushed only together with a new generation, and only when the search text is still the text
+    that was read; the results go with that text, in the same update (feature 0009 R-6)."""
+    run_quiet(["eww-wayland", "update", f"dock_apps={dumps(dock_items(apps))}"])
+    gen, query = eww_get_exact("qgen"), eww_get_exact("query")
+    if gen is None or query is None:
+        return
+    argv = ["eww-wayland", "update", f"pinned={dumps(shown(apps, pinned_apps(apps), False))}"]
+    if query:
+        argv.append(f"query={query}")
+        argv.append(f"results={dumps(shown(apps, matches(apps, query), True))}")
+    if eww_get_exact("qgen") != gen or eww_get_exact("query") != query:
+        return      # a search pushed meanwhile: its own push is newer than this one
+    argv.append(f"qgen={new_gen()}")
+    run_quiet(argv)
+
+
+DASH_LOCK = "ink-dash.lock.d"
+# the file whose flock is held to remove a lock left over (finding L-3 of plan 0009's re-check T-12): a literal here
+# and in scripts/dash
+DASH_REAP = "ink-dash.lock.reap"
+DASH_LOCK_STALE = 10.2   # seconds after which a lock is taken for one left over by a command that was killed
+# the mark of a close eww did not answer (feature 0009 R-50, plan 0009 T-13): a literal here and in scripts/ewwguard
+STUCK_MARK = "ink-eww-stuck"
+# the lock of one start at a time, which also holds the generation the last start was made for (cmd_run)
+RUN_RECORD = "ink-apps-run"
+
+
+def runtime_folder():
+    """A descriptor of the session's runtime folder ($XDG_RUNTIME_DIR) when it is usable: an absolute path, not a link,
+    a folder owned by this user that nobody else may write to; None otherwise. What this script leaves for the session
+    (the mark, the lock of the session's commands) goes there only, never into /tmp."""
+    # a trailing slash, or a last part `.` or `..`, would make the open follow a link that O_NOFOLLOW does not see
+    # ("link/" opens the folder the link points to): trailing slashes are dropped and such a last part is refused
+    # (feature 0009 R-53)
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "").rstrip("/")
+    if not os.path.isabs(runtime) or os.path.basename(runtime) in (".", ".."):
+        return None
+    try:
+        dfd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(dfd)
+        if st.st_uid == os.getuid() and not st.st_mode & 0o022:
+            return dfd
+    except OSError:
+        pass
+    os.close(dfd)
+    return None
+
+
+def runtime_file(dfd, name):
+    """A descriptor of the file `name` in the runtime folder `dfd` (runtime_folder()'s descriptor, or None), opened for
+    reading and writing without following a link and created readable and writable by this user only, when it is a
+    regular file of this user that nobody else may write to; None otherwise. Every file this script shares with the
+    session's other commands to coordinate (a lock, the record of the last start) is opened by this function only, so
+    it is never created or used anywhere but in the runtime folder (feature 0009 R-54).
+
+    A regular file of this user that its group or others may write to was left by an earlier version of the session's
+    commands, which created it under the session's mask: it is removed, its content never read, and created again,
+    private (remove_writable). Anything else of that name (a link, which is not followed; a file of another user; a
+    folder, a pipe, a device) is left as it is and not used."""
+    if dfd is None:
+        return None
+    for _ in range(2):
+        try:
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+        except OSError:
+            return None
+        again = False
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+                if not st.st_mode & 0o022:
+                    return fd
+                again = remove_writable(dfd, name, fd, st)
+        except OSError:
+            pass
+        os.close(fd)
+        if not again:
+            return None
+    return None
+
+
+def remove_writable(dfd, name, fd, st):
+    """Remove the file `name` of the runtime folder `dfd`, opened as `fd` with the status `st`, which others than this
+    user may write to. Only while holding its flock, tried and not waited for: a command that holds it is using the
+    file as a lock, and with the name removed under it a second command could take the new file's lock beside it. Only
+    while the name is still that very file: another command may have replaced it already. True when the name no longer
+    is that file, so that it can be opened again; False when it was left there."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        now = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
+            os.unlink(name, dir_fd=dfd)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def leave_stuck_mark(dfd):
+    """Leave the mark that makes the session's guard (scripts/ewwguard) run the recovery, as the recovery key does: eww
+    did not answer the close, and this script starts no program to recover (R-31). Threat model: the mark is the only
+    thing that crosses from this script to a script a shell interprets, so it carries nothing: a fixed name, an empty
+    file, created exclusively and never through a link, in the session's runtime folder only (an absolute path, a
+    folder that is not a link, owned by this user, that nobody else may write to); never in /tmp: with no usable
+    runtime folder there is no mark. A mark already there (one recovery is pending), or anything else of that name, is
+    left as it is; the guard acts only on a regular file of this user. `dfd` is runtime_folder()'s descriptor, or None."""
+    if dfd is None:
+        return
+    try:
+        os.close(os.open(STUCK_MARK, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                         dir_fd=dfd))
+    except OSError:
+        pass
+
+
+CLOSE_WAIT = 3     # seconds eww has to carry out the launcher's close (feature 0009 R-50)
+CLOSE_RETRY = 0.1  # seconds between two questions about the open windows
+
+
+def close_carried_out():
+    """Ask eww to close the three windows; True only when, within CLOSE_WAIT seconds of asking, eww's main loop answers
+    a question about its open windows (open_windows) with a list that names the bar or the dock (lists_layout) and
+    does not name the launcher (R-50 as replaced on 2026-12-12: a session whose screens are all upright opens the dock
+    and no bar). The close's own exit status proves nothing: eww 0.6's client reports status 0 with no answer when the
+    main loop does not answer within 100 ms, and status 1 both for a close the daemon refused and for a daemon that does
+    not answer at all. eww handles one request after the other, so a list given after the close was sent shows what the
+    close did; a list that is not given, empty, without the bar and the dock, or with the launcher, is asked again until
+    the time is up (a main loop that is only slow answers in time). A close that does not end within CLOSE_WAIT, and a
+    client that could not be started, are not carried out."""
+    deadline = time.monotonic() + CLOSE_WAIT
+    try:
+        subprocess.run(["eww-wayland", "close", "dashboard", "launcher", "expose"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=CLOSE_WAIT, check=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False     # it did not end in time (TimeoutExpired), or eww could not be started
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        wins = open_windows(timeout=left)
+        if wins is not None and lists_layout(wins) and not lists_launcher(wins):
+            return True
+        if deadline - time.monotonic() <= CLOSE_RETRY:
+            return False
+        time.sleep(CLOSE_RETRY)
+
+
+def remove_left_over_lock(dfd):
+    """Remove the lock of the session's commands when it was left over (older than DASH_LOCK_STALE), only while holding
+    the flock of DASH_REAP in the runtime folder, which `dash` takes for the same removal (finding L-3): without it two
+    commands that judge the same left-over lock could both remove it, the second removing the lock the first had just
+    taken, and both then hold it. The flock is tried, never waited for (another command is removing it); the file is
+    used only as runtime_file() opens it."""
+    fd = runtime_file(dfd, DASH_REAP)
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if time.time() - os.stat(DASH_LOCK, dir_fd=dfd, follow_symlinks=False).st_mtime > DASH_LOCK_STALE:
+            os.rmdir(DASH_LOCK, dir_fd=dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)     # releases the flock
+
+
+def take_dash_lock(dfd):
+    """True once this script holds the lock of the session's commands (the folder DASH_LOCK in the runtime folder, as
+    `dash` takes it), within 2 s; False when it stays held, or with no usable runtime folder (`dfd` is None), where it
+    is never taken (finding L-3: never in /tmp, where another user could hold it)."""
+    if dfd is None:
+        return False
+    for _ in range(20):
+        try:
+            os.mkdir(DASH_LOCK, 0o700, dir_fd=dfd)
+            return True
+        except FileExistsError:
+            remove_left_over_lock(dfd)
+        except OSError:
+            pass
+        time.sleep(0.1)
+    return False
 
 
 def close_dash():
-    subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash"), "close"], check=False)
+    """Close the launcher as `dash close` does, without starting that script: starting a script that a shell interprets
+    starts a shell (feature 0009 R-31, Q-19). Wait up to 2 s for the lock that orders the session's open and close
+    commands (take_dash_lock: removing one left over for more than 10 s, closing without it when it stays held or when
+    there is no usable runtime folder), leave the window manager's launcher mode, then close the three windows within
+    3 s. The mode and the window names are literals of this script. A step that fails is passed over and `dash close`'s last resort (the `panic` script, a shell script) is
+    not started from here: when eww does not carry out the close within 3 s (close_carried_out), the mark of
+    leave_stuck_mark is left and the session's guard runs it (R-50). The next Enter starts nothing from a launcher left
+    open, since the list it shows was used, nor from one whose state cannot be read."""
+    dfd = runtime_folder()
+    got = take_dash_lock(dfd)
+    try:
+        run_quiet(["swaymsg", "-q", "mode", "default"])
+        if not close_carried_out():
+            leave_stuck_mark(dfd)
+    finally:
+        if got:
+            try:
+                os.rmdir(DASH_LOCK, dir_fd=dfd)
+            except OSError:
+                pass
+        if dfd is not None:
+            os.close(dfd)
 
 
-def launch(ident):
-    q = shlex.quote(ident)
-    subprocess.run(["swaymsg", "-q", "exec", f"gtk-launch {q} || gtk4-launch {q}"], check=False)
+class Unknown(Exception):
+    """The file the desktop-entry launcher would start cannot be established."""
+
+
+def glib_folders():
+    """The folders GLib reads desktop entries from, in its order, from the environment gtk-launch inherits:
+    $XDG_DATA_HOME (or ~/.local/share), then each of $XDG_DATA_DIRS (or /usr/local/share:/usr/share), each with
+    /applications; a folder that is not absolute is skipped, as GLib skips it."""
+    home = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+    dirs = (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    return [os.path.join(d, "applications") for d in [home] + dirs if os.path.isabs(d)]
+
+
+def candidate_files(folder, ident, depth=0):
+    """Every path under `folder` at which GLib could find the entry `ident`: `<ident>.desktop`, and, for each `-` of
+    the identifier, the rest looked up in the subfolder named by what comes before it, when that subfolder exists (GLib
+    names an entry in a subfolder by its path with `-` for `/`)."""
+    yield os.path.join(folder, ident + ".desktop")
+    if depth >= 32:
+        return
+    for i, c in enumerate(ident):
+        if c == "-" and 0 < i < len(ident) - 1:
+            sub = os.path.join(folder, ident[:i])
+            if os.path.isdir(sub):
+                yield from candidate_files(sub, ident[i + 1:], depth + 1)
+
+
+def special_file_on_the_way(ident):
+    """True when a file GLib could open for `ident` is not a regular file (a named pipe, a device, a socket, a folder):
+    opening one can block for good (feature 0009, finding L-2 of plan 0009's re-check), so the start is refused before
+    GLib is asked. Links are followed, as GLib follows them."""
+    name = ident[:-len(".desktop")] if ident.endswith(".desktop") else ident
+    for folder in glib_folders():
+        for path in candidate_files(folder, name):
+            try:
+                st = os.stat(path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            if not stat.S_ISREG(st.st_mode):
+                return True
+    return False
+
+
+def glib_entry_file(ident):
+    """The file gtk-launch will start for `ident`, as GLib finds it; None when GLib finds no entry it can start.
+
+    gtk-launch (and gtk4-launch) take the name as given when it ends in `.desktop` and add `.desktop` otherwise, then
+    look it up with GLib's g_desktop_app_info_new, which applies GLib's own rules (XDG_DATA_HOME before XDG_DATA_DIRS,
+    files in subfolders named with `-`, an entry that does not load passed over for the next folder, NoDisplay ignored).
+    This asks that same function of the same library (libgio), in this process, whose environment gtk-launch inherits,
+    instead of reproducing the rules. Raises Unknown when the question cannot be asked."""
+    import ctypes
+    name = ident if ident.endswith(".desktop") else ident + ".desktop"
+    try:
+        gio = ctypes.CDLL("libgio-2.0.so.0")
+        new = gio.g_desktop_app_info_new
+        new.restype, new.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+        get = gio.g_desktop_app_info_get_filename
+        get.restype, get.argtypes = ctypes.c_char_p, [ctypes.c_void_p]
+        unref = gio.g_object_unref
+        unref.restype, unref.argtypes = None, [ctypes.c_void_p]
+        info = new(name.encode("utf-8"))
+        if not info:
+            return None
+        try:
+            path = get(info)
+        finally:
+            unref(info)
+    except (OSError, AttributeError, TypeError, ValueError, UnicodeError) as err:
+        raise Unknown(err) from err
+    if not path:
+        raise Unknown("no file name")
+    return os.fsdecode(path)
+
+
+def same_file(a, b):
+    """True when the two paths name the same file once every link is resolved."""
+    try:
+        return os.path.realpath(a, strict=True) == os.path.realpath(b, strict=True)
+    except (OSError, ValueError):
+        return False
+
+
+def start(apps, app):
+    """Hand the identifier, as one argument after `--`, to the desktop-entry launcher, which reads the entry and starts
+    the application with no shell; tell the person when it reports a failure.
+
+    Every start of an application goes through this function (Enter, and a click on a tile, on a result or on the
+    dock), and the first thing it does is to require the session's runtime folder: with none that is usable
+    (runtime_folder()), nothing starts, nothing is closed and nothing is said (feature 0009 R-54). The desktop-entry
+    launcher is started nowhere else in this script (test_apps.py verifies both).
+
+    Then the file the desktop-entry launcher will start for the identifier is asked of GLib: when it is not the
+    file of the entry the index holds (a file in a subfolder, a hidden entry, a doubled suffix, another data folder),
+    or when that cannot be established, nothing starts and the token is refused as one that designates no application.
+    When GLib finds no entry it can start (a program that cannot be found), nothing starts and the person is told."""
+    dfd = runtime_folder()
+    if dfd is None:
+        return 0
+    os.close(dfd)
+    if special_file_on_the_way(app["id"]):
+        return refuse(apps, True)
+    try:
+        target = glib_entry_file(app["id"])
+    except Unknown:
+        return refuse(apps, True)
+    if target is None:
+        close_dash()
+        notify("Could not start", app["name"])
+        return 1
+    if not same_file(target, app["path"]):
+        return refuse(apps, True)
+    # GTK 3's launcher, or GTK 4's when GTK 3's is not installed; each written where it is started (R-31)
+    proc = None
+    try:
+        proc = subprocess.Popen(["gtk-launch", "--", app["id"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except FileNotFoundError:
+        try:
+            proc = subprocess.Popen(["gtk4-launch", "--", app["id"]], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
+    except OSError:
+        pass
     close_dash()
+    ok = False
+    if proc is not None:
+        try:
+            ok = proc.wait(timeout=START_WAIT) == 0
+        except subprocess.TimeoutExpired:
+            ok = True   # still running: no failure reported
+    if not ok:
+        notify("Could not start", app["name"])
+    return 0 if ok else 1
+
+
+# ── commands ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def push_search(apps, text):
+    """Push the search text, its results, the selection and a new generation in one eww update (so the launcher never
+    shows the results of one text under another), and return the matches."""
+    found = matches(apps, text)
+    res = dumps(shown(apps, found, True))
+    gen = os.urandom(8).hex()
+    for query in (text, text[:16384]):
+        r = run_quiet(["eww-wayland", "update", f"query={query}", f"results={res}", "sel=0", f"qgen={gen}"])
+        if r is not None:
+            break
+    return found
+
+
+def show_search(apps, text):
+    """Show the results for `text` in the launcher, and return them."""
+    found = push_search(apps, text)
+    if launcher_open():
+        # Left and Right choose a pinned app while the search is empty; once you type they belong to the text field
+        run_quiet(["swaymsg", "-q", "mode", "launcher" if text else "launcher-pinned"])
+    return found
+
+
+def cmd_search(apps, text):
+    found = show_search(apps, text)
+    if sys.stdout.isatty():
+        print(dumps(shown(apps, found, True)))
+    return 0
+
+
+def run_lock():
+    """A descriptor holding the lock that lets one `run` at a time read what the launcher shows and mark it used; the
+    file also holds the generation the last start was made for. None when the lock cannot be had within RUN_WAIT
+    seconds, or when the runtime folder is not usable (runtime_folder()) or the file there cannot be used
+    (runtime_file(), feature 0009 R-54): a start that cannot be ordered with another one does not happen."""
+    dfd = runtime_folder()
+    fd = runtime_file(dfd, RUN_RECORD)
+    if dfd is not None:
+        os.close(dfd)
+    if fd is None:
+        return None
+    try:
+        end = time.monotonic() + RUN_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    os.close(fd)
+                    return None
+                time.sleep(0.05)
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def mark_used(fd, gen):
+    """True, after recording `gen`, when no start was made for that generation yet; False when one was."""
+    try:
+        if os.pread(fd, 64, 0).decode("ascii", "replace") == gen:
+            return False
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, gen.encode("ascii", "replace")[:64], 0)
+        return True
+    except OSError:
+        return False
+
+
+def cmd_run(apps, text):
+    """Enter in the search field; `text` is the field's text at that moment, handed by the field itself (feature 0009
+    R-6): the entry drawn as selected in the list the launcher shows is started, only when that list is the list for
+    `text` (the search text pushed with it is `text`, so the empty text's list is the pinned applications), and only
+    once for one push (a second press, or a press after the start, finds the generation used). Nothing starts when the
+    launcher is not open, when what it shows cannot be read in one piece, when it shows another text's list, or when no
+    entry is drawn as selected."""
+    lock = run_lock()
+    if lock is None:
+        return 0
+    try:
+        view = launcher_view()
+        if view is None:
+            return 0
+        gen, query, items, sel = view
+        if query != text or not 0 <= sel < len(items):
+            return 0
+        item = items[sel]
+        if not isinstance(item, dict) or item.get("idx") != sel or not mark_used(lock, gen):
+            return 0
+    finally:
+        os.close(lock)
+    app = resolve(apps, item.get("q"))
+    if app is None:
+        return refuse(apps, True)
+    return start(apps, app)
+
+
+def list_written(result, which):
+    """Tell the person when a list file was not written; True when it was."""
+    if result == WRITTEN:
+        return True
+    say(MANAGED[which] if result == LINKED else f"the {which} list could not be written")
+    return False
+
+
+def cmd_toggle_pin(apps, app):
+    lines = pin_lines(apps)
+    find = lookup(apps)
+    names = plain(app["name"])
+    def names_app(line):
+        text = line_text(line)
+        return bool(text) and find(text) is app
+    if any(names_app(line) for line in lines):
+        lines = [line for line in lines if not names_app(line)]
+        msg = f"unpinned {names}"
+    elif len(pinned_apps(apps, lines)) >= MAX_PINNED:
+        say(f"the launcher holds {MAX_PINNED} pinned apps: unpin one first")
+        return 0
+    else:
+        lines = lines + [app["id"].encode("utf-8")]
+        msg = f"pinned {names} to the launcher"
+    if not list_written(write_list(PINS, lines), "pinned"):
+        return 1
+    refresh_lists(apps)
+    say(msg)
+    return 0
+
+
+def cmd_dock_toggle(apps, key, name):
+    lines = dock_lines()
+    def names_key(line):
+        return (dock_key(apps, line) or "").lower() == key.lower()
+    if any(names_key(line) for line in lines):
+        lines = [line for line in lines if not names_key(line)]
+        msg = f"removed {plain(name)} from the dock"
+    else:
+        lines = lines + [key.encode("utf-8")]
+        msg = f"added {plain(name)} to the dock"
+    if not list_written(write_list(DOCK, lines), "dock"):
+        return 1
+    refresh_lists(apps)
+    say(msg)
+    return 0
 
 
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
-    arg = argv[2] if len(argv) > 2 else ""
-    apps = load()
-    if cmd == "search":
-        res = json.dumps(search(apps, arg), separators=(",", ":"))
-        eww(query=arg, results=res, sel=0)
-        # Left and Right choose a pinned app while the search is empty; once you type they belong to the text field
-        if subprocess.run("eww active-windows | grep -q '^launcher:'", shell=True).returncode == 0:
-            subprocess.run(["swaymsg", "-q", "mode", "launcher" if arg else "launcher-pinned"], check=False)
-        if sys.stdout.isatty():
-            print(res)
-    elif cmd == "run":
-        res = search(apps, arg)
-        if res:
-            launch(res[0]["id"])
-    elif cmd == "launch":
-        launch(unquote(arg))
-    elif cmd == "nav":
-        items = launcher_items()
-        if items:
-            try:
-                sel = int(eww_get("sel"))
-            except ValueError:
-                sel = 0
-            eww(sel=(sel + (1 if arg in ("next", "right") else -1)) % len(items))
-    elif cmd == "accept":
-        items = launcher_items()
-        if items:
-            try:
-                sel = int(eww_get("sel"))
-            except ValueError:
-                sel = 0
-            launch(items[sel if 0 <= sel < len(items) else 0]["id"])
-    elif cmd == "pinned":
-        res = json.dumps(resolve_pinned(apps), separators=(",", ":"))
-        eww(pinned=res)
-        if sys.stdout.isatty():
-            print(res)
-    elif cmd == "toggle-pin":
-        arg = unquote(arg)
-        cur = [p for p in pins()]
-        low = [p.lower() for p in cur]
-        name = app_name(apps, arg)
-        if arg.lower() in low:
-            cur = [p for p in cur if p.lower() != arg.lower()]
-            msg = f"unpinned {name}"
-        elif len(resolve_pinned(apps)) >= MAX_PINNED:
-            say(f"the launcher holds {MAX_PINNED} pinned apps: unpin one first")
-            return 0
+    args = argv[2:]
+    if cmd in ("launch", "toggle-pin", "dock-toggle"):
+        apps = load()
+        tok = args[0] if len(args) == 1 else None
+        if untoken(tok) is None:
+            return refuse(apps, False)
+        if cmd == "dock-toggle" and tok in BUILTIN:
+            return cmd_dock_toggle(apps, tok, BUILTIN[tok])
+        app = resolve(apps, tok)
+        if app is None:
+            return refuse(apps, True)
+        if cmd == "launch":
+            return start(apps, app)
+        if cmd == "toggle-pin":
+            return cmd_toggle_pin(apps, app)
+        return cmd_dock_toggle(apps, canon(app["id"]), app["name"])
+    if cmd in ("search", "run") and len(args) <= 1:
+        apps = load()
+        text = args[0] if args else ""
+        if cmd == "search":
+            return cmd_search(apps, text)
+        return cmd_run(apps, text)
+    if cmd in ("nav", "pinned", "dock", "dock-sync") and len(args) <= 1:
+        apps = load()
+        if cmd == "pinned":
+            res = dumps(shown(apps, pinned_apps(apps), False))
+            run_quiet(["eww-wayland", "update", f"pinned={res}", f"qgen={new_gen()}"])
+            if sys.stdout.isatty():
+                print(res)
+        elif cmd == "dock":
+            print(dumps(dock_items(apps)))
+        elif cmd == "dock-sync":
+            run_quiet(["eww-wayland", "update", f"dock_apps={dumps(dock_items(apps))}"])
         else:
-            cur = [a["id"] for a in resolve_pinned(apps)] + [arg]
-            msg = f"pinned {name} to the launcher"
-        os.makedirs(os.path.dirname(PINS), exist_ok=True)
-        with open(PINS, "w") as f:
-            f.write("\n".join(cur) + "\n")
-        refresh_launcher(apps)
-        say(msg)
-    elif cmd == "dock":
-        print(json.dumps(dock_items(apps), separators=(",", ":")))
-    elif cmd == "dock-sync":
-        eww(dock_apps=json.dumps(dock_items(apps), separators=(",", ":")))
-    elif cmd == "dock-toggle":
-        c = canon(unquote(arg))
-        cur = [canon(i) for i in dock_ids()]
-        name = app_name(apps, c)
-        if c.lower() in [i.lower() for i in cur]:
-            cur = [i for i in cur if i.lower() != c.lower()]
-            msg = f"removed {name} from the dock"
-        else:
-            cur.append(c)
-            msg = f"added {name} to the dock"
-        os.makedirs(os.path.dirname(DOCK), exist_ok=True)
-        with open(DOCK, "w") as f:
-            f.write("\n".join(cur) + "\n")
-        eww(dock_apps=json.dumps(dock_items(apps), separators=(",", ":")))
-        # the open launcher shows which apps are pinned or in the dock: refresh what it lists, and confirm
-        refresh_launcher(apps)
-        say(msg)
-    else:
-        sys.stderr.write(__doc__)
-        return 1
-    return 0
+            items = launcher_items()
+            sel = selected()
+            if not items:
+                return 0
+            step = 1 if args and args[0] in ("next", "right") else -1 if args and args[0] in ("prev", "left") else 0
+            run_quiet(["eww-wayland", "update", f"sel={((sel or 0) + step) % len(items)}"])
+        return 0
+    sys.stderr.write(__doc__)
+    return 2
 
 
 if __name__ == "__main__":

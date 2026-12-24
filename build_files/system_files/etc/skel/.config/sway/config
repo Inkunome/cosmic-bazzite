@@ -210,7 +210,10 @@ exec ink-gameguard watch
 
 # while the launcher or dashboard is open, Escape / Ctrl+Space / Alt+Space close it (Escape leaves the mode by itself, and
 # Ctrl+Alt+Escape kills and restarts eww if the panel hangs and eats the keyboard)
-# the launcher: Up/Down/Tab/Shift+Tab move the selection (Left/Right too while the search is empty, see below), Return launches it (typing still goes to the search field)
+# the launcher: Up/Down/Tab/Shift+Tab move the selection (Left/Right too while the search is empty, see below); typing
+# goes to the search field, and so do Return and keypad Enter: the field hands its own text to `apps run`, which
+# starts the selected entry only when it is the entry at that place for that text (a binding here would read the
+# results of whichever search finished last)
 mode "launcher" {
     bindsym Escape mode "default"; exec ~/.config/eww/scripts/dash close
     bindsym Ctrl+Mod1+Escape exec ~/.config/eww/scripts/panic
@@ -221,8 +224,6 @@ mode "launcher" {
     bindsym Tab exec ~/.config/eww/scripts/apps nav next
     bindsym Up exec ~/.config/eww/scripts/apps nav prev
     bindsym Shift+Tab exec ~/.config/eww/scripts/apps nav prev
-    bindsym Return exec ~/.config/eww/scripts/apps accept
-    bindsym KP_Enter exec ~/.config/eww/scripts/apps accept
 }
 
 # the same while the search field is empty: Left and Right choose a pinned app (`apps search` switches between the two)
@@ -238,8 +239,6 @@ mode "launcher-pinned" {
     bindsym Up exec ~/.config/eww/scripts/apps nav prev
     bindsym Shift+Tab exec ~/.config/eww/scripts/apps nav prev
     bindsym Left exec ~/.config/eww/scripts/apps nav left
-    bindsym Return exec ~/.config/eww/scripts/apps accept
-    bindsym KP_Enter exec ~/.config/eww/scripts/apps accept
 }
 
 # Super+G opens the layout picker under the mouse for the focused window itself: H V T S give it its own group with that layout

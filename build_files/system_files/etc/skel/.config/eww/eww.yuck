@@ -27,6 +27,9 @@
 (defvar vol_sink_v 0)
 (defvar vol_source_v 0)
 (defvar query "")
+;; changed by every search together with query, results and sel (scripts/apps): Enter reads it before and after the
+;; launcher's state, so that what it reads belongs to one search; nothing draws it
+(defvar qgen "")
 (defvar sel 0)
 (defvar results "[]")
 (defvar pinned "[]")
@@ -75,7 +78,7 @@
           (image :path "${EWW_CONFIG_DIR}/icons/${bat.icon}.svg" :image-width 24 :image-height 24)))
       (eventbox :timeout "10s" :onhover "~/.config/eww/scripts/popopen volpop vol ${mon} '~/.config/eww/scripts/audio sync'"
                 :onhoverlost "eww update vol_pill=false && ~/.config/eww/scripts/popclose volpop vol"
-                :onscroll "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%{}"
+                :onscroll "~/.config/eww/scripts/audio scroll \"$1\""
                 :onclick "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
         (box :class "pill vol ${sink.muted ? 'muted' : ''}" :tooltip {sink.muted ? "muted" : "volume ${sink.vol}%"}
           (image :path {"${EWW_CONFIG_DIR}/icons/" + (sink.muted ? "vol-muted" : sink.vol < 34 ? "vol-low" : "vol-high") + ".svg"}
@@ -122,7 +125,7 @@
         (label :class "dim strip-hint" :visible {arraylength(scratch) == 0} :text "Alt+Esc minimises a window here")
         (for w in scratch
           (button :timeout "10s" :class "strip-win" :tooltip {w.name} :onclick "ink-scratch show ${w.id}"
-            (label :limit-width 24 :text "${w.initial}  ${w.name}"))))
+            (label :limit-width 24 :text {w.strip}))))
       (box :orientation "h" :space-evenly false :halign "end" :spacing 8
         ;; the dock of a landscape screen: the same apps as on a portrait screen, small, next to the player
         (box :class "strip-dock" :orientation "h" :space-evenly false
@@ -241,7 +244,7 @@
         (label :class "pct" :halign "end" :text "${round(val, 0)}%"))
       (box :class "slider-line" :space-evenly false
         (scale :timeout "10s" :class "slider" :hexpand true :valign "center" :min 0 :max 101 :value val
-               :onchange "~/.config/eww/scripts/audio set ${kind} {}")))))
+               :onchange "~/.config/eww/scripts/audio set ${kind} \"$1\"")))))
 
 ;; pick the default device: the current one is marked. The button passes the device's numeric id, never its name or
 ;; description: those are chosen by whichever program created the device, and eww runs the command with /bin/sh -c
@@ -310,7 +313,7 @@
           (label :class "dim" :halign "start" :hexpand true :text "brightness")
           (label :class "pct" :halign "end" :text "${qs.bright}%"))
         (scale :timeout "10s" :class "slider" :min 1 :max 101 :value {qs.bright >= 0 ? qs.bright : 50}
-               :onchange "brightnessctl -q set {}%"))
+               :onchange "brightnessctl -q set \"$1%\""))
       (label :class "pop-title" :halign "start" :text "settings")
       (box :orientation "v" :space-evenly false :spacing 4
         (box :spacing 4
@@ -460,7 +463,7 @@
   :namespace "ink-pop"
   (calbox))
 
-(defwidget app-tile [id name icon initial selected docked]
+(defwidget app-tile [id name ltext icon initial selected docked]
   (button :timeout "10s" :class "app-tile ${selected ? 'selected' : ''} ${docked ? 'docked' : ''}"
           :tooltip "${name}  (right-click: pin / unpin, middle-click: add to / remove from the dock)"
           :onclick "~/.config/eww/scripts/apps launch ${id}"
@@ -470,9 +473,9 @@
       (box :class "app-icon" :halign "center"
         (image :visible {icon != ""} :path {icon} :image-width 40 :image-height 40)
         (label :visible {icon == ""} :class "app-initial" :text initial))
-      (label :class "dim" :limit-width 10 :text name))))
+      (label :class "dim" :limit-width 10 :text ltext))))
 
-(defwidget result-row [id name icon initial pinned selected docked]
+(defwidget result-row [id name ltext icon initial pinned selected docked]
   (button :timeout "10s" :class "result ${selected ? 'selected' : ''}" :onclick "~/.config/eww/scripts/apps launch ${id}"
           :tooltip "right-click: pin / unpin, middle-click: add to / remove from the dock"
           :onrightclick "~/.config/eww/scripts/apps toggle-pin ${id}"
@@ -481,7 +484,7 @@
       (box :class "app-icon-sm"
         (image :visible {icon != ""} :path {icon} :image-width 28 :image-height 28)
         (label :visible {icon == ""} :class "app-initial" :text initial))
-      (label :halign "start" :hexpand true :limit-width 50 :text name)
+      (label :halign "start" :hexpand true :limit-width 50 :text ltext)
       (label :class "dim" :text {(pinned ? "pinned  " : "") + (docked ? "dock" : "")}))))
 
 
@@ -494,8 +497,11 @@
     ;; search field first: it takes the keyboard focus when the launcher opens
     (box :space-evenly false :spacing 10
       (input :class "search" :hexpand true :timeout "5s"
-             :onchange "~/.config/eww/scripts/apps search '{}'"
-             :onaccept "~/.config/eww/scripts/apps run '{}'")
+             :onchange "~/.config/eww/scripts/apps search \"$1\""
+             :onaccept "setsid -f ~/.config/eww/scripts/apps run \"$1\"")
+      ;; Enter's command is detached with setsid -f: eww 0.6 gives an input's :onaccept the 200 ms default whatever
+      ;; :timeout says (the attribute is consumed by :onchange) and kills the command then, which cut `apps run` before it
+      ;; started the application or told the person (the same in launcher-long below)
       (button :timeout "10s" :class "pop-btn" :onclick "~/.config/eww/scripts/dash close" "close"))
     ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds): its place is kept, so it never
     ;; pushes what is under it
@@ -505,7 +511,7 @@
     (box :orientation "v" :space-evenly false :vexpand true
       (box :orientation "v" :space-evenly false :spacing 4 :visible {query != ""}
         (for r in results
-          (result-row :id {r.q} :name {r.name} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
+          (result-row :id {r.q} :name {r.name} :ltext {r.ltext} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
         (label :class "dim" :halign "start" :visible {arraylength(results) == 0} :text "no application found"))
       (box :orientation "v" :space-evenly false :spacing 12 :visible {query == ""}
         (label :class "pop-title" :halign "start" :text "pinned")
@@ -514,11 +520,11 @@
           (box :spacing 6 :halign "start"
             (for a in pinned
               (box :visible {a.idx < 4}
-                (app-tile :id {a.q} :name {a.name} :icon {a.icon} :initial {a.initial} :docked {a.docked} :selected {a.idx == sel}))))
+                (app-tile :id {a.q} :name {a.name} :ltext {a.ltext} :icon {a.icon} :initial {a.initial} :docked {a.docked} :selected {a.idx == sel}))))
           (box :spacing 6 :halign "start" :visible {arraylength(pinned) > 4}
             (for a in pinned
               (box :visible {a.idx >= 4}
-                (app-tile :id {a.q} :name {a.name} :icon {a.icon} :initial {a.initial} :docked {a.docked} :selected {a.idx == sel})))))
+                (app-tile :id {a.q} :name {a.name} :ltext {a.ltext} :icon {a.icon} :initial {a.initial} :docked {a.docked} :selected {a.idx == sel})))))
         (label :class "dim hint" :halign "start" :text "right-click: pin or unpin   ·   middle-click: add to or remove from the dock")))))
 
 (defwidget launcher-long []
@@ -526,20 +532,20 @@
     :style "border-image-source: url('${EWW_CONFIG_DIR}/icons/panel-frame.svg');"
     (box :space-evenly false :spacing 10
       (input :class "search" :hexpand true :timeout "5s"
-             :onchange "~/.config/eww/scripts/apps search '{}'"
-             :onaccept "~/.config/eww/scripts/apps run '{}'")
+             :onchange "~/.config/eww/scripts/apps search \"$1\""
+             :onaccept "setsid -f ~/.config/eww/scripts/apps run \"$1\"")
       (button :timeout "10s" :class "pop-btn" :onclick "~/.config/eww/scripts/dash close" "close"))
     ;; confirmation of a pin or dock change (set by `apps`, cleared after a few seconds)
     (label :class "lmsg" :halign "start" :visible {lmsg != ""} :text lmsg)
     (box :orientation "v" :space-evenly false :spacing 4 :visible {query != ""}
       (for r in results
-        (result-row :id {r.q} :name {r.name} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
+        (result-row :id {r.q} :name {r.name} :ltext {r.ltext} :icon {r.icon} :initial {r.initial} :pinned {r.pinned} :docked {r.docked} :selected {r.idx == sel}))
       (label :class "dim" :halign "start" :visible {arraylength(results) == 0} :text "no application found"))
     (scroll :vscroll true :hscroll false :vexpand true :visible {query == ""}
       (box :orientation "v" :space-evenly false :spacing 2
         (label :class "pop-title" :halign "start" :text "pinned")
         (for a in pinned
-          (result-row :id {a.q} :name {a.name} :icon {a.icon} :initial {a.initial} :pinned false :docked {a.docked} :selected {a.idx == sel}))))))
+          (result-row :id {a.q} :name {a.name} :ltext {a.ltext} :icon {a.icon} :initial {a.initial} :pinned false :docked {a.docked} :selected {a.idx == sel}))))))
 
 (defwindow launcher-wide [mon]
   :monitor mon
@@ -789,7 +795,7 @@
   :stacking "overlay"
   :exclusive false
   :namespace "ink-ptr"
-  (eventbox :timeout "5s" :onhover "echo '{0} {1}' > $XDG_RUNTIME_DIR/ink-ptr"
+  (eventbox :timeout "5s" :onhover "~/.config/eww/scripts/wslayout ptr-at \"$1\" \"$2\""
     (box :class "ptrprobe" :hexpand true :vexpand true)))
 
 ;; the picker: its position is given when it opens (--pos), under the pointer
@@ -824,7 +830,7 @@
           (label :class "dim" :halign "start" :hexpand true :text "screen brightness")
           (label :class "pct" :halign "end" :text "${qs.bright}%"))
         (scale :timeout "10s" :class "slider" :min 1 :max 101 :value {qs.bright >= 0 ? qs.bright : 50}
-               :onchange "brightnessctl -q set {}%"))
+               :onchange "brightnessctl -q set \"$1%\""))
       ;; the power profile (when power-profiles-daemon is there): click one to switch
       (box :orientation "v" :space-evenly false :spacing 4 :visible {qs.profile != "unknown"}
         (label :class "dim" :halign "start" :text "power profile")

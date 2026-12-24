@@ -7,12 +7,15 @@
 #   ink-layout set <name>    bepo | azerty | qwerty
 #   ink-layout status        print current layout name once
 #   ink-layout watch         print current layout now and on every change (for eww)
+# feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
+digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 set -eu
 NAMES=(qwerty azerty bepo)
 
 current() {
     local idx
     idx=$(swaymsg -t get_inputs -r | jq -r '[.[] | select(.type=="keyboard")][0].xkb_active_layout_index // 0')
+    digits_only idx || { echo "?"; return; }
     echo "${NAMES[$idx]:-?}"
 }
 
