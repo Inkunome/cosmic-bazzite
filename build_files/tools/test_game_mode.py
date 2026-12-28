@@ -1884,6 +1884,22 @@ class Failure(Case):
         p.send_signal(signal.SIGTERM)
         self.assertEqual(p.wait(20), -signal.SIGTERM)
 
+    def test_stop_while_things_are_put_back(self):
+        """The window manager is gone, and the stop comes before the search for another one: there is none then."""
+        manager, env = self.listening("wm1")
+        p = self.start(env)
+        self.enter()
+        self.until(lambda: self.desk() == self.PLAYING, 10)
+        self.play("makoctl", slow=1)
+        manager.close()
+        self.change(refuse=["get_", "input"])
+        self.event("end")
+        self.until(lambda: "sends no events" in self.journal(), 10)
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(30), 0)
+        self.assertEqual(self.asked_environment(), 0)
+        self.assertIsNone(self.record())
+
     def test_window_manager_that_sends_no_events(self):
         # it is there: the program is to be started again, and nobody waits for another one
         _, env = self.listening("wm1")

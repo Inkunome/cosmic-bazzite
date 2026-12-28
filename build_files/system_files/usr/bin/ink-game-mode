@@ -1492,7 +1492,7 @@ class Mode:
         self.locked = False
         self.tied = set()           # the connections that stand for a lock without a mark: it lasts as long as they do
         self.waiting = self.lock_over = False       # a thread waits for the end of the lock; it saw it
-        self.stopping = self.broken = False
+        self.stopping = self.broken = self.asked = False    # broken: it stops by itself; asked: by a signal, perhaps since
         self.look_from = self.look_at = None
         self.sync_due = self.input_due = None
         self.retry_at, self.retries = None, 0
@@ -1780,7 +1780,7 @@ class Mode:
             self.watch_lock()       # looks again: the session may have been locked anew meanwhile
 
     def stop(self, *_):
-        self.stopping = True
+        self.stopping = self.asked = True
 
     def due(self):
         """Do what its time has come for."""
@@ -1841,9 +1841,11 @@ class Mode:
                     pass
         # an end that nobody asked for is a failure, so that the unit starts the program again, unless the window
         # manager is gone: there is no session to follow then. What could not be put back is tried again by `restore`
-        if self.broken and window_manager_gone():
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(number, signal.SIG_DFL)       # nothing is held any more: from here on a stop ends it at once
+        if self.broken and not self.asked and window_manager_gone():
             return GONE
-        return 0 if back and not self.broken else 1
+        return 0 if back and (self.asked or not self.broken) else 1
 
 
 # ── the commands ──
@@ -1872,12 +1874,7 @@ def cmd_run():
     if not os.path.lexists(CHOICE):
         return cmd_restore()        # not switched on in this home (R-3)
     status = with_record(lambda folder, record: Mode(folder, record).run())
-    if status == GONE:
-        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(number, signal.SIG_DFL)       # nothing is held any more: a stop ends the wait at once
-        if session_starting():
-            return 1
-    return status
+    return 1 if status == GONE and session_starting() else status
 
 
 def cmd_restore(again=False):
