@@ -2115,6 +2115,22 @@ class Desktop(Case):
                 p.wait(10)
                 self.focus(None)
 
+    def test_mode_of_the_game_never_left_behind(self):
+        """Killed, then started where that mode cannot be used any more: it is taken away all the same."""
+        p = self.start()
+        self.focus(GAME)
+        self.until(lambda: "ink-game" in self.modes(), 2)
+        self.quiet(0.3)
+        p.kill()
+        p.wait()
+        os.unlink(self.mako)
+        self.start()
+        self.until(lambda: "do-not-disturb" in self.modes(), 2)
+        self.quiet(0.3)
+        self.focus("firefox")
+        self.until(lambda: self.kept("notifications") is None, 2)
+        self.assertEqual(self.modes(), ["default"])
+
     def test_silence_ended_by_the_person_in_an_older_home(self):
         self.script = self.copy({"SILENCE_EVERY = 10 ": "SILENCE_EVERY = 0.3 "})
         os.unlink(self.mako)

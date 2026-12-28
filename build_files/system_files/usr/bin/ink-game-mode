@@ -699,9 +699,13 @@ class Notifications(Part):
 
     def release(self, final=False):
         value = self.value()
-        mode = value.get("mode") if value else None
-        if (mode == self.MODE or mode == self.PERSONS and value.get("added") is True) and mode in (self.modes() or ()):
-            self.change("-r", mode)
+        if value is not None:
+            # the mode of the game is nobody else's; the person's one goes only when this program added it
+            added = [self.MODE] + [self.PERSONS] * (value.get("mode") == self.PERSONS and value.get("added") is True)
+            modes = self.modes() or ()
+            for mode in added:
+                if mode in modes:
+                    self.change("-r", mode)
         self.mode = None        # the home may have another configuration at the next game
         self.forget()
 
