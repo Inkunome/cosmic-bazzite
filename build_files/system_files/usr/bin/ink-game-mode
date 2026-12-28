@@ -63,6 +63,8 @@ WINDOW_PAUSE = 0.05     # before the look that a window opened, closed or moved 
 ROUNDS = 3              # times a keyboard is asked for a layout before it is given up
 RETRIES = (1, 2, 4, 8, 16)      # seconds before each new try of what failed; then only the next event tries again
 RESUBSCRIBE = (0, 1, 2)
+GONE = 69               # exit status of `run` when no window manager is left: the unit does not start it again then
+NEW_SESSION = 10        # seconds in which a session that starts may still give its window manager to the service manager
 LINGER = 2              # seconds the settings of an open game stay after its last window: it may open another (R-22, R-34)
 SILENCE_EVERY = 10      # seconds between two looks at the notification program in a game: it may have been started again
 REWRITE = 30            # seconds between two writings of the widgets' variable in a game
@@ -267,20 +269,39 @@ def commands(texts, timeout=CALL_TIMEOUT):
     return [n < len(results) and isinstance(results[n], dict) and results[n].get("success") is True for n in range(len(texts))]
 
 
-def window_manager_gone():
-    """True when the window manager this program was started for has ended: its changes went with it."""
-    path = os.environ.get("SWAYSOCK", "")
-    if not path:
-        return False
+def listened(path):
+    """Whether a program listens on the socket `path`, None when that cannot be told."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(1)
         try:
             s.connect(path)
         except (FileNotFoundError, ConnectionRefusedError):
-            return True
-        except OSError:
             return False
-    return False
+        except OSError:
+            return None
+    return True
+
+
+def window_manager_gone():
+    """True when the window manager this program was started for has ended: its changes went with it."""
+    path = os.environ.get("SWAYSOCK", "")
+    return bool(path) and listened(path) is False
+
+
+def session_starting():
+    """True when the service manager names a window manager that listens, looked for during NEW_SESSION seconds. A
+    session starts the unit and gives its own SWAYSOCK to the service manager at the same time: a program that found the
+    window manager of an ended session is started again only when there is another one to follow."""
+    end = time.monotonic() + NEW_SESSION
+    while True:
+        _, out = call(["systemctl", "--user", "show-environment"])
+        for line in out.decode("utf-8", "replace").splitlines():
+            name, _, path = line.partition("=")
+            if name == "SWAYSOCK" and os.path.isabs(path) and listened(path):
+                return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(1)
 
 
 # ── windows and games ──
@@ -1698,8 +1719,10 @@ class Mode:
                 except OSError:
                     pass
         # an end that nobody asked for is a failure, so that the unit starts the program again, unless the window
-        # manager is gone: there is no session to follow then
-        return 0 if back and (not self.broken or window_manager_gone()) else 1
+        # manager is gone: there is no session to follow then. What could not be put back is tried again by `restore`
+        if self.broken and window_manager_gone():
+            return GONE
+        return 0 if back and not self.broken else 1
 
 
 # ── the commands ──
@@ -1727,7 +1750,13 @@ def with_record(action):
 def cmd_run():
     if not os.path.lexists(CHOICE):
         return cmd_restore()        # not switched on in this home (R-3)
-    return with_record(lambda folder, record: Mode(folder, record).run())
+    status = with_record(lambda folder, record: Mode(folder, record).run())
+    if status == GONE:
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(number, signal.SIG_DFL)       # nothing is held any more: a stop ends the wait at once
+        if session_starting():
+            return 1
+    return status
 
 
 def cmd_restore(again=False):

@@ -810,8 +810,12 @@ class Unit(game.Case):
         self.assertEqual(unit["Unit"]["StartLimitIntervalSec"], "0")
         self.assertEqual(service["Restart"], "always")
         self.assertEqual(int(service["RestartSec"]), 2)
-        # it may end at each start for as long as there is no window manager: the delay grows, in steps small enough for
-        # several kills in one session to be followed by a start within ten seconds
+        # but not once the program says that no window manager is left (test_game_mode.py,
+        # test_end_without_a_window_manager), and that end is no failure of the unit
+        self.assertIn("\nGONE = 69 ", self.read(self.script))
+        self.assertEqual((service["SuccessExitStatus"], service["RestartPreventExitStatus"]), ("69", "69"))
+        # it may end at each start for as long as the window manager does not answer: the delay grows, in steps small
+        # enough for several kills in one session to be followed by a start within ten seconds
         first, last, steps = (int(service[key]) for key in ("RestartSec", "RestartMaxDelaySec", "RestartSteps"))
         delays = [first * (last / first) ** (n / steps) for n in range(steps + 1)]
         self.assertGreaterEqual(last, 60)

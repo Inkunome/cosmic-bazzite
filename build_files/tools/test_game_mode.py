@@ -232,6 +232,11 @@ with open(ROOT + "/log", "a") as f:
     f.write(json.dumps({"at": time.monotonic(), "prog": "systemctl", "argv": args}) + "\n")
 if os.path.exists(ROOT + "/no-systemctl"):
     sys.exit(1)
+if args == ["--user", "show-environment"]:
+    if os.path.exists(ROOT + "/environment"):
+        with open(ROOT + "/environment") as f:
+            print("LANG=C.UTF-8\n" + f.read(), end="")
+    sys.exit(0)
 if args[:1] == ["--user"] and args[1:2] in (["show"], ["set-property"]):
     with open(ROOT + "/weights") as f:
         weights = json.load(f)
@@ -1569,16 +1574,84 @@ class Failure(Case):
                 if nth <= (4 if leaving else 2):      # the number of requests that each way takes
                     self.assertTrue(killed, (leaving, nth))
 
+    def listening(self, name):
+        s = socket.socket(socket.AF_UNIX)
+        self.addCleanup(s.close)
+        folder = os.open(self.root, os.O_RDONLY)
+        s.bind(f"/proc/self/fd/{folder}/{name}")
+        os.close(folder)
+        s.listen(16)
+        return s, {"TEST_WM_SOCKET": f"/proc/self/cwd/{name}"}      # its working folder is the throwaway one
+
+    def alone(self, env):
+        """The program of the unit when no window manager answers; it does no first look."""
+        self.choose()
+        self.change(refuse=["get_", "input"])
+        self.event("end")
+        with open(os.path.join(self.root, "journal"), "a") as err:
+            p = subprocess.Popen([self.script, "run"], env={**self.env, **env}, cwd=self.root, stdin=subprocess.DEVNULL,
+                                 stdout=err, stderr=err)
+        self.procs.append(p)
+        self.until(lambda: any("subscribe" in x["argv"] for x in self.log("swaymsg")), 10)
+        self.event("end")
+        return p
+
+    def asked_environment(self):
+        return len([x for x in self.log("systemctl") if x["argv"] == ["--user", "show-environment"]])
+
+    def test_end_without_a_window_manager(self):
+        """The status that keeps the unit from being started again (test_game_lock.py, class Unit) is given only when no
+        window manager is left; every other end that nobody asked for is a failure."""
+        self.assertIn("\nNEW_SESSION = 10 ", self.read(self.script))
+        self.script = self.copy({"\nNEW_SESSION = 10 ": "\nNEW_SESSION = 2 "})
+        old, env = self.listening("wm1")
+        old.close()
+        gone = f"TEST_WM_SOCKET={env['TEST_WM_SOCKET']}\n"
+        for text in ("", gone, "TEST_WM_SOCKET=\n", "TEST_WM_SOCKET=wm2\n", "OTHER=/proc/self/cwd/wm2\n"):
+            self.put(os.path.join(self.root, "environment"), text)
+            self.put(os.path.join(self.root, "log"), "")
+            if text and not os.path.exists(os.path.join(self.root, "wm2")):
+                self.listening("wm2")
+            p = self.alone(env)
+            self.assertEqual(p.wait(20), 69, repr(text))
+            self.assertIn(self.asked_environment(), range(1, 5))        # it looked, and not without a pause
+            self.assertFalse(self.held())
+
+    def test_window_manager_of_a_new_session(self):
+        # the session names its window manager while the program that found the former one gone waits
+        old, env = self.listening("wm1")
+        old.close()
+        p = self.alone(env)
+        self.until(lambda: self.asked_environment() > 0, 10)
+        self.assertIsNone(p.poll())
+        self.assertFalse(self.held())       # nothing is kept from the unit's `restore` or from `off` meanwhile
+        _, new = self.listening("wm2")
+        self.put(os.path.join(self.root, "environment"), f"TEST_WM_SOCKET={new['TEST_WM_SOCKET']}\n")
+        self.assertEqual(p.wait(20), 1)     # started again by the unit, with the new environment
+
+    def test_stop_while_waiting_for_a_session(self):
+        self.assertIn("\nNEW_SESSION = 10 ", self.read(self.script))
+        self.script = self.copy({"\nNEW_SESSION = 10 ": "\nNEW_SESSION = 3600 "})
+        old, env = self.listening("wm1")
+        old.close()
+        p = self.alone(env)
+        self.until(lambda: self.asked_environment() > 0, 10)
+        p.send_signal(signal.SIGTERM)
+        self.assertEqual(p.wait(20), -signal.SIGTERM)
+
+    def test_window_manager_that_sends_no_events(self):
+        # it is there: the program is to be started again, and nobody waits for another one
+        _, env = self.listening("wm1")
+        p = self.alone(env)
+        end = time.monotonic() + 20
+        while p.poll() is None and time.monotonic() < end:
+            self.event("end")
+            time.sleep(0.1)
+        self.assertEqual(p.poll(), 1)
+        self.assertEqual(self.asked_environment(), 0)
+
     def test_record_of_another_window_manager(self):
-        def listening(name):
-            s = socket.socket(socket.AF_UNIX)
-            self.addCleanup(s.close)
-            folder = os.open(self.root, os.O_RDONLY)
-            s.bind(f"/proc/self/fd/{folder}/{name}")
-            os.close(folder)
-            s.listen(1)
-            return s, {"TEST_WM_SOCKET": f"/proc/self/cwd/{name}"}      # its working folder is the throwaway one
-        first, env = listening("wm1")
+        first, env = self.listening("wm1")
         p = self.start(env)
         self.enter()
         self.until(lambda: self.desk() == self.PLAYING, 3)
@@ -1587,13 +1660,13 @@ class Failure(Case):
         # the notification and widget programs end with the session; the service manager may not
         self.play("makoctl", modes=["default"])
         self.play("eww", vars={"game": "false"})
-        _, env2 = listening("wm2")
+        _, env2 = self.listening("wm2")
         now = self.keyboards()
         self.assertEqual(self.tool("restore", env=env2).returncode, 0)
         self.assertEqual(self.keyboards(), now)     # a new window manager has its own layouts
         self.assertIsNone(self.record())
         self.assertEqual({**self.desk(), "screen": None}, {**self.BEFORE, "screen": None})      # the rest is put back
-        # the window manager ended: nothing of it is left to put back, and the program ends well
+        # the window manager ended: nothing of it is left to put back, and the program ends for good
         self.change(keyboards=self.before, tree=tree(empty_focus=True), outputs=[screen()])
         p = self.start(env)
         self.enter()
@@ -1601,7 +1674,7 @@ class Failure(Case):
         first.close()
         self.change(refuse=["get_", "input"])
         self.event("end")
-        self.assertEqual(p.wait(10), 0)
+        self.assertEqual(p.wait(30), 69)
         self.assertIsNone(self.record())
         self.assertEqual({**self.desk(), "screen": None}, {**self.BEFORE, "screen": None})
 

@@ -13,12 +13,17 @@ StartLimitIntervalSec=0
 ExecStart=/usr/bin/ink-game-mode run
 # After every stop, a kill included: puts back what the record still holds.
 ExecStopPost=/usr/bin/ink-game-mode restore
-# `always`, not `on-failure`: the session starts this unit and imports SWAYSOCK into the user's service manager at the
-# same time, so a first run can see the socket of an ended session and end cleanly. Each start reads the variable anew.
+# Started again after every end but one that was asked for, and the status 69: no window manager is left to follow, and
+# this target can outlive it (a user whose service manager lingers). The next session starts this unit again. The session
+# starts it and imports SWAYSOCK into the user's service manager at the same time, so a first run can see the socket of
+# an ended session: the program then waits for the new one, and ends with 1. Each start reads the variable anew.
 Restart=always
 RestartSec=2
-# The delay grows from 2 s to 60 s over 20 starts in a row, counted since the session started the unit: with the window
-# manager gone, each start ends at once. What a kill leaves is put back by ExecStopPost, whatever the delay.
+SuccessExitStatus=69
+RestartPreventExitStatus=69
+# The delay grows from 2 s to 60 s over 20 starts in a row, counted since the session started the unit: a window manager
+# that is there and does not answer is not asked for ever at the same pace. What a kill leaves is put back by
+# ExecStopPost, whatever the delay.
 RestartSteps=20
 RestartMaxDelaySec=60
 TimeoutStopSec=30
