@@ -96,7 +96,8 @@
 #                     and leaves no process behind (RT_SCRIPTS=<folder> runs the case with other copies of the scripts)
 #   quiet-openings    (feature 0017 R-27) in a game each opening of a panel or of the bars is followed by a writing of
 #                     `game`, which stops the polls that it started, after the release of dash's lock; none out of a
-#                     game; undone when the game ends meanwhile (RT_SCRIPTS=<folder> as above)
+#                     game; undone when the game ends meanwhile, also by a script that is stopped at that moment
+#                     (RT_SCRIPTS=<folder> as above)
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -883,7 +884,7 @@ if [[ " $HANGS " == *" $name "* ]]; then
 fi
 case "$name $*" in
     'nmcli -t -f WIFI g') echo enabled ;;
-    'nmcli -t -f active,ssid dev wifi') printf '%s\n' 'no:other' 'yes:home' ;;
+    'nmcli -t -f active,ssid dev wifi list --rescan no') printf '%s\n' 'no:other' 'yes:home' ;;
     'bluetoothctl show') printf '%s\n' 'Controller 00:00:00:00:00:00' '	Powered: yes' ;;
     'makoctl mode') printf '%s\n' default do-not-disturb ;;
     'makoctl list -j') echo '[{"id":2,"app_name":"a","summary":"s","body":"b"}]' ;;
@@ -955,7 +956,12 @@ case "$1 $2" in
     'open '*) [[ $2 == clock-big ]] || echo "open $2" >>"$QO/log"; echo "$2: $2" >>"$QO/open"; [[ $3 != --id ]] || echo "$4: $2" >>"$QO/open" ;;
     'close '*) : >"$QO/open" ;;
     'active-windows '*) cat "$QO/open" ;;
-    'update game='*) echo "${2}$held" >>"$QO/log"; [[ -z $ENDS ]] || rm -f "$QO/run/ink-game-mode.quiet" ;;
+    'update game='*)
+        echo "${2}$held" >>"$QO/log"; [[ -z $ENDS ]] || rm -f "$QO/run/ink-game-mode.quiet"
+        # a stop of the script and of all that it runs: its group, which the caller of this caller (`timeout`) is in
+        if [[ $ENDS == stopped && $2 == game=true ]]; then
+            kill -TERM -- "-$(($(ps -o pgid= -p "$(($(ps -o ppid= -p "$PPID")))")))"
+        fi ;;
 esac
 exit 0
 EOS
@@ -970,6 +976,7 @@ qo_case() {
     esac
     QO=$qo ENDS=$ends INK_POPOPEN_DETACHED=1 HOVER_MS=0 HOME="$qo/home" XDG_RUNTIME_DIR="$qo/run" PATH="$qo/bin:/usr/bin:/bin" \
         timeout 30 bash "$qo/s/$1" "${@:2}" </dev/null >/dev/null 2>&1 || true
+    [[ $ends != stopped ]] || sleep 2      # what outlives the stop
     got=$(paste -sd, "$qo/log")
     if [[ $got == "$wanted" ]]; then ok "$* (mark: $mark${ends:+, the game ends meanwhile}): $got"
     else no "$* (mark: $mark${ends:+, the game ends meanwhile}): [$got], not [$wanted]"; fi
@@ -986,6 +993,7 @@ done <<<"open quick|popopen quick qs 0
 open dashboard-wide|dash open dashboard
 open launcher-wide|dash toggle launcher
 open bar,open strip|screens apply"
+qo_case "game=true,game=false" mark stopped screens quiet
 
 case_ launch-applications
 # launch beside a stand-in of each application, on a search path that holds nothing else but what launch itself needs:

@@ -8,8 +8,9 @@ if [[ ${1:-} == push ]]; then eww update qs="$("$0")"; exit 0; fi
 # would have told is then shown as off, or unknown
 within() { local limit=$1; shift; timeout -s KILL "$limit" "$@" </dev/null 2>/dev/null; }
 wifi=false; [[ $(within 2 nmcli -t -f WIFI g) == enabled ]] && wifi=true
-# this one may start a scan and wait for it, hence its longer limit; with no Wi-Fi, or no answer above, it is not asked
-ssid=''; [[ $wifi == false ]] || ssid=$(within 10 nmcli -t -f active,ssid dev wifi | awk -F: '$1=="yes"{print $2; exit}')
+# with no Wi-Fi, or no answer above, the list is not asked for. No scan for it (nmcli would start one and wait when its list
+# is older than 30 s): the network in use is in the list that the network service keeps
+ssid=''; [[ $wifi == false ]] || ssid=$(within 2 nmcli -t -f active,ssid dev wifi list --rescan no | awk -F: '$1=="yes"{print $2; exit}')
 # with no Bluetooth service this command waits for one for ever: the limit is then reached at every poll, so it is short
 bt=false; within 1 bluetoothctl show | grep -q "Powered: yes" && bt=true
 dnd=false; within 2 makoctl mode | grep -qx do-not-disturb && dnd=true

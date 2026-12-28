@@ -85,12 +85,14 @@ game_quiet() { in_runtime game_quiet_here; }
 game_quiet_here() { rt_usable ink-game-mode.quiet && [[ -f ink-game-mode.quiet ]]; }
 # quiet: the widget program starts the polls of a window that it opens, whatever their :run-while says, and stops them
 # when the variable `game` is written again (feature 0017, R-27). At the end of a game the mark is removed before the
-# variable is written false: a mark gone after this writing means that the writing may have come last, and it is undone
-quiet() {
+# variable is written false: a mark gone after this writing means that the writing may have come last, and it is undone.
+# A shell of its own, which a stop of the script does not end between the two writings: the polls would stay stopped
+quiet() (
+    trap : TERM INT HUP
     game_quiet || return 0
     timeout 3 eww update game=true >/dev/null 2>&1
     game_quiet || timeout 3 eww update game=false >/dev/null 2>&1
-}
+)
 
 # What the layout depends on: which screens there are, and the shape of each after rotation.
 sig() {
