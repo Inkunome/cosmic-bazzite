@@ -418,7 +418,7 @@ class Lock(game.Case):
 
     def test_nothing_is_left_running(self):
         """The process that looks up, and the window manager's client that it waits for, end with the lock's start."""
-        self.put(os.path.join(self.bin, "swaymsg"), f"#!/bin/sh\necho $$ $PPID >{self.root}/pids\nexec sleep 30\n", 0o755)
+        self.put(os.path.join(self.bin, "swaymsg"), f"#!/bin/sh\necho $$ $PPID >{self.root}/pids\nexec /usr/bin/sleep 30\n", 0o755)
         self.lock()
         pids = self.read(os.path.join(self.root, "pids")).split()
         self.assertEqual(len(pids), 2)

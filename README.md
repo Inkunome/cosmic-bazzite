@@ -180,7 +180,7 @@ Off until you switch it on. It adapts the session to a game and puts everything 
 | a game window is open | its screen runs at the highest rate it offers at its present size, with variable refresh when it supports it; the screen can turn black for a moment |
 | | the power profile is `performance`, on mains power only |
 
-What you change yourself during a game stays: a keyboard's layouts in the configuration, the do-not-disturb switch, the power profile. A layout switched by hand goes back to `English (US)`.
+What you change yourself during a game stays: a keyboard's layouts in the configuration, the do-not-disturb switch, the power profile. A layout switched by hand goes back to `English (US)`. One exception: `us` alone, configured for a keyboard during a game, is what the game mode itself sets and cannot be told from it, so the former layouts come back.
 
 | Command | What it does |
 | --- | --- |

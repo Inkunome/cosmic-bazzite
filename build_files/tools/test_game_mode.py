@@ -932,6 +932,56 @@ class Keyboards(Case):
             p.terminate()
             p.wait(10)
 
+    def test_killed_at_every_request_of_a_second_return(self):
+        """The first return was refused half way; the program is killed after each request of the next one."""
+        before = [keyboard("1:2:B", "fr", "bepo"), keyboard("1:4:D", "fr,de", "bepo,nodeadkeys", index=1)]
+        for refuse in ('xkb_variant "bepo', 'xkb_layout "fr'):
+            for nth in range(1, 5):
+                with self.subTest(refuse, nth=nth):
+                    self.put(os.path.join(self.root, "journal"), "")
+                    self.change(keyboards=before, tree=tree(empty_focus=True), refuse=[])
+                    armed = os.path.join(self.root, "armed")
+                    self.script = self.copy({
+                        "    def request(asked):\n": "    def request(asked):\n        out = Keyboards.requested(asked)\n"
+                        f"        if os.path.exists({armed!r}):\n            SENT.append(1)\n            if len(SENT) == {nth}:\n"
+                        "                os.kill(os.getpid(), 9)\n        return out\n\n    @staticmethod\n    def requested(asked):\n",
+                        "PARTS = [": "SENT = []\nPARTS = [", "RETRIES = (1, 2, 4, 8, 16)": "RETRIES = (0.5, 0.5, 0.5, 0.5)"})
+                    p = self.start()
+                    self.enter()
+                    self.change(refuse=[refuse])
+                    self.focus("firefox")
+                    self.until(lambda: "was refused" in self.journal(), 3)
+                    self.put(armed, "")
+                    self.change(refuse=[])
+                    self.until(lambda: p.poll() is not None or self.keyboards() == before and self.kept() is None, 4)
+                    os.unlink(armed)
+                    p.poll() is None and p.kill()
+                    p.wait()
+                    self.script = SCRIPT
+                    self.assertEqual(self.tool("restore").returncode, 0, self.journal())
+                    self.assertEqual((self.keyboards(), self.record()), (before, None))
+
+    def test_layout_and_variant_changed_by_two_commands(self):
+        """R-42: a look falls between the two commands of a person's configuration. The last state asked for is kept."""
+        for pause in (0, 0.1):
+            with self.subTest(pause):
+                self.change(keyboards=[keyboard("1:2:B", "fr", "bepo")], tree=tree(empty_focus=True))
+                p = self.start()
+                self.enter()
+                self.quiet()
+                ask = lambda what: subprocess.run([os.path.join(self.bin, "swaymsg"), "-r", "--", f'input "1:2:B" {what}'],
+                                                  env=self.env, cwd=self.root, check=True, stdout=subprocess.DEVNULL)
+                ask("xkb_layout de")
+                self.event({"change": "focus", "container": {}})
+                self.until(lambda: self.kept()["devices"]["1:2:B"]["names"] != ["French (BEPO)"], 1)
+                time.sleep(pause)
+                ask("xkb_variant nodeadkeys")
+                self.until(self.all_english, 1)
+                self.focus("firefox")
+                self.until(lambda: self.keyboards() == [keyboard("1:2:B", "de", "nodeadkeys")], 2)
+                p.terminate()
+                p.wait(10)
+
     def test_choice_made_after_a_refused_return_is_what_the_next_game_gives_back(self):
         self.change(keyboards=[keyboard("1:1:A", index=2)])
         self.script = self.copy({"RETRIES = (1, 2, 4, 8, 16)": "RETRIES = ()"})
@@ -1858,6 +1908,30 @@ class Screen(Case):
                 self.assertIsNone(self.record())
                 self.focus(None)
 
+    def test_refusal_of_a_game_that_is_over_is_forgotten(self):
+        """Killed; the game closes and another opens before the restart."""
+        for restore in (False, True):
+            with self.subTest(restore=restore):
+                self.change(outputs=[screen(rejects=[239984])])
+                self.put(os.path.join(self.root, "journal"), "")
+                p = self.start()
+                self.change(tree=tree(window(cls=GAME, focused=True, number=71)))
+                self.event({"change": "focus", "container": {}})
+                self.until(lambda: "DP-1 does not take 239.984 Hz" in self.journal(), 3)
+                self.until(lambda: self.shows() == (60000, True), 1)
+                self.quiet(0.3)
+                p.kill()
+                p.wait()
+                if restore:
+                    self.assertEqual(self.tool("restore").returncode, 0)
+                self.set_output(rejects=[])
+                self.change(tree=tree(window(cls="steam_app_7", focused=True, number=72)))
+                p = self.start()
+                self.until(lambda: self.shows() == (239984, True), 3)
+                p.terminate()
+                p.wait(10)
+                self.focus(None)
+
     def test_refusals_end_with_the_game_even_when_it_cannot_be_put_back(self):
         self.change(outputs=[screen(rejects=[239984])])
         self.start()
@@ -2115,6 +2189,29 @@ class Desktop(Case):
                 p.wait(10)
                 self.focus(None)
 
+    def test_home_that_receives_the_mode_of_the_game(self):
+        """Killed while the person's mode stood in; the configuration is brought up to date before the next start."""
+        for before in (False, True):        # the person's own silence, from before the game
+            with self.subTest(before=before):
+                self.play("makoctl", modes=["default", *["do-not-disturb"] * before])
+                os.path.exists(self.mako) and os.unlink(self.mako)
+                p = self.start()
+                self.focus(GAME)
+                self.until(lambda: "do-not-disturb" in self.modes() and self.kept("notifications"), 2)
+                self.quiet(0.3)
+                p.kill()
+                p.wait()
+                self.put(self.mako, self.read(MAKO))
+                p = self.start()
+                self.until(lambda: "ink-game" in self.modes(), 2)
+                self.until(lambda: ("do-not-disturb" in self.modes()) == before, 1)     # the switch is the person's again
+                self.focus("firefox")
+                self.until(lambda: self.kept("notifications") is None, 2)
+                self.assertEqual(self.modes(), ["default", *["do-not-disturb"] * before])
+                p.terminate()
+                p.wait(10)
+                self.focus(None)
+
     def test_mode_of_the_game_never_left_behind(self):
         """Killed, then started where that mode cannot be used any more: it is taken away all the same."""
         p = self.start()
@@ -2366,6 +2463,83 @@ class Machine(Case):
                 p.wait(10)
                 self.assertIsNone(self.record())
                 self.focus(None)
+
+    def test_decision_of_a_game_that_is_over_is_forgotten(self):
+        """Killed; the game closes and another opens before the restart: the profile is decided anew (R-33). What the new
+        game finds is what it gives back."""
+        for restore in (False, True):
+            for chosen in ("power-saver", None):
+                with self.subTest(restore=restore, chosen=chosen):
+                    self.play("busctl", active="balanced")
+                    p = self.start()
+                    self.change(tree=tree(window(cls=GAME, focused=True, number=71)))
+                    self.event({"change": "focus", "container": {}})
+                    self.until(lambda: self.profile() == "performance", 2)
+                    self.quiet(0.3)
+                    if chosen:
+                        self.play("busctl", active=chosen)
+                    p.kill()
+                    p.wait()
+                    if restore:
+                        self.assertEqual(self.tool("restore").returncode, 0)
+                    self.change(tree=tree(window(cls="steam_app_7", focused=True, number=72)))
+                    p = self.start()
+                    self.until(lambda: self.profile() == "performance", 2)
+                    self.focus("firefox")
+                    self.until(lambda: self.record() is None, 6)
+                    self.assertEqual(self.profile(), chosen or "balanced")
+                    p.terminate()
+                    p.wait(10)
+                    self.focus(None)
+
+    def test_decision_of_a_game_that_is_over_is_forgotten_at_the_second_try(self):
+        """The service of the profiles does not answer when the program is started again."""
+        p = self.start()
+        self.change(tree=tree(window(cls=GAME, focused=True, number=71)))
+        self.event({"change": "focus", "container": {}})
+        self.until(lambda: self.profile() == "performance", 2)
+        self.quiet(0.3)
+        self.play("busctl", active="power-saver")
+        p.kill()
+        p.wait()
+        self.change(tree=tree(window(cls="steam_app_7", focused=True, number=72)))
+        self.play("busctl", absent=True)
+        self.start()
+        self.until(lambda: "the active profile cannot be read" in self.journal(), 2)
+        self.play("busctl", absent=False)
+        self.until(lambda: self.profile() == "performance", 4)
+
+    def test_windows_of_the_game_are_followed(self):
+        """A game that opened a second window and closed the first is the same game at a restart; the person's choice in
+        it holds."""
+        p = self.start()
+        for numbers in ((71,), (71, 72), (72,)):
+            self.change(tree=tree(*[window(cls=GAME, focused=n == numbers[-1], number=n) for n in numbers]))
+            self.event({"change": "focus", "container": {}})
+            self.until(lambda: self.profile() == "performance", 2)
+            self.quiet(0.5)
+        self.play("busctl", active="balanced")
+        for restore in (False, True):
+            p.kill()
+            p.wait()
+            if restore:
+                self.assertEqual(self.tool("restore").returncode, 0)
+            p = self.start()
+            self.quiet(1)
+            self.assertEqual(self.profile(), "balanced")
+
+    def test_profile_chosen_between_a_kill_and_the_restart(self):
+        """The record holds the former profile and does not say whether the change was made; the active one is neither."""
+        change = " " * 20 + "self.set(self.FAST)\n"
+        self.script = self.copy({change: " " * 20 + "os.abort()\n"})
+        self.change(tree=tree(window(cls=GAME, focused=True)))
+        self.choose()
+        subprocess.run([self.script, "run"], env=self.env, cwd=self.root, stderr=subprocess.DEVNULL, timeout=20)
+        self.play("busctl", active="power-saver")
+        self.script = SCRIPT
+        self.start()
+        self.quiet(1)
+        self.assertEqual(self.profile(), "power-saver")
 
     def test_profile_held_again_after_a_kill(self):
         for restore in (False, True):

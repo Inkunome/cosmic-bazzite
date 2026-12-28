@@ -58,6 +58,7 @@ LOOK_SPAN = 30          # seconds after a focus event in which a window may stil
 LOOK_EVERY = 1
 CALL_TIMEOUT = 3        # seconds given to a request to the window manager
 INPUT_PAUSE = 0.2       # between two looks at the keyboards that input events ask for
+CONFIGURED_PAUSE = 0.4  # before English (US) is asked of a keyboard that the person has just configured (R-42)
 WINDOW_PAUSE = 0.05     # before the look that a window opened, closed or moved asks for: they can come in numbers
 ROUNDS = 3              # times a keyboard is asked for a layout before it is given up
 RETRIES = (1, 2, 4, 8, 16)      # seconds before each new try of what failed; then only the next event tries again
@@ -350,7 +351,10 @@ class Keyboards:
     (`us` with `bepo`): the variant is always emptied first, then the layouts are set, then their variants.
 
     What the person configures during the game is theirs (R-42): a list of layouts that is neither the one that was there
-    nor the one that this program set takes the place of the former one, and is what they find on leaving. The options of
+    nor the one that this program set takes the place of the former one, and is what they find on leaving. English (US)
+    alone is what this program sets: configured by the person during a game, it cannot be told from that, and the former
+    layouts come back. A layout and its variant may come as two commands: nothing is asked of the keyboard between them
+    when they follow each other closely; later, the window manager judges the second one with English (US). The options of
     a keymap are not in what the window manager tells, and are never set here, so a change of them stays by itself."""
     name = "keyboards"
     IDENTIFIER = re.compile(r"[0-9]+:[0-9]+:[!#%-\[\]-~]{0,512}")
@@ -360,6 +364,7 @@ class Keyboards:
         self.record = record
         self.listed = None
         self.left = set()       # the keyboards left alone until the end of this game
+        self.unsettled = False  # the person was configuring one at the last look: another look must follow
 
     # what there is
 
@@ -468,6 +473,8 @@ class Keyboards:
     def hold(self):
         kept = self.kept()
         entering = not kept
+        settling = set()        # just configured by the person: what is seen may be the first half of what they ask for,
+                                # which a request sent now would make the window manager refuse, or lose
         for turn in range(ROUNDS + 1):
             wrong, now = {}, dict(kept)
             for ident, devices in self.devices().items():
@@ -477,6 +484,7 @@ class Keyboards:
                 names, index = devices[english.index(False)] if False in english else devices[0]
                 if ident in now and self.chosen(now[ident], devices):
                     del now[ident]
+                    settling.add(ident)
                 if ident not in now:
                     if all(english) and not self.IDENTIFIER.fullmatch(ident):
                         continue
@@ -489,7 +497,9 @@ class Keyboards:
                     now[ident] = {"names": names, "index": None if all(english) and not entering else index,
                                   "replaced": False}
                 entry = {k: v for k, v in now[ident].items() if k not in ("half", "seen")}
-                if ENGLISH in names and not all(english):
+                if ident in settling:
+                    pass        # the next look, once nothing has changed since this one
+                elif ENGLISH in names and not all(english):
                     wrong[ident] = [("xkb_switch_layout", names.index(ENGLISH))]
                 elif not all(english):
                     if not self.codes(entry["names"]):
@@ -505,6 +515,7 @@ class Keyboards:
             if not wrong or turn == ROUNDS:
                 break
             self.send(wrong)        # the next turn sees what came of it
+        self.unsettled = bool(settling)
         for ident in wrong:
             self.leave(ident, f"it does not take the layout {ENGLISH}")
         if wrong:       # not half changed until the end of the game, and the person's from then on
@@ -542,7 +553,9 @@ class Keyboards:
                     wrong[ident] = steps
             if not wrong or turn == ROUNDS:
                 break
-            half = {ident: {**todo[ident], "replaced": True, "half": True} for ident, steps in wrong.items() if len(steps) > 1}
+            # `seen` ends with the first request: a program killed after it must not take its own half for a choice
+            half = {ident: {**{k: v for k, v in todo[ident].items() if k != "seen"}, "replaced": True, "half": True}
+                    for ident, steps in wrong.items() if len(steps) > 1}
             if any(todo[ident] != entry for ident, entry in half.items()):
                 todo.update(half)
                 self.keep({**self.kept(), **half})
@@ -602,6 +615,7 @@ class Part:
         self.record = record
         self.on = False
         self.again = False      # this end is followed by a new start: what was decided for the open game is kept
+        self.windows = None     # the open game windows, once this program knows of them
 
     def wanted(self, state):
         return state.in_game
@@ -616,6 +630,32 @@ class Part:
 
     def keep(self, **value):
         self.record.set(self.name, {"wm": os.environ.get("SWAYSOCK", ""), **value})
+
+    def follow(self, state):
+        """Keep the open game windows in the record of a part that decides something for as long as they are open. True when
+        what the record holds was decided for games that were all closed before this program was started (they may have
+        been closed, and another game opened, while none ran): nothing is written then, and anew() must follow."""
+        value = self.record.get(self.name)
+        value = value if isinstance(value, dict) else {}
+        before, now = value.get("windows"), self.numbers(state)
+        if value and self.windows is None:
+            same = value.get("wm") == os.environ.get("SWAYSOCK", "") and isinstance(before, list)
+            if not same or not any(number in before for number in now):
+                return True
+        self.windows = now
+        if value and before != now:
+            self.record.set(self.name, {**value, "windows": now})
+        return False
+
+    def anew(self, state, **value):
+        """What is left of the record for the games that are open now. A failure before the end of it leaves the question
+        to the next try."""
+        self.keep(**value, windows=self.numbers(state))
+        self.windows = self.numbers(state)
+
+    @staticmethod
+    def numbers(state):
+        return sorted(number for number, _ in state.games)
 
     def forget(self, note=None):
         """Nothing is left to put back. `note` is what was decided until the last game window closes: a program that is
@@ -689,25 +729,35 @@ class Notifications(Part):
                 say(f"notifications: the configuration of mako has no mode {self.MODE} (ink-sync brings it): "
                     f"{self.PERSONS} is used in its place")
         value = self.value()
-        if value is None or value.get("mode") != self.mode:
-            value = {"mode": self.mode, "added": self.mode not in modes}
-            self.keep(**value)
+        added = self.added(value)
+        other = self.PERSONS if self.mode == self.MODE else self.MODE
+        if value is None or self.mode not in added and (other in added or self.mode == self.MODE):
+            # the mode of the game is nobody else's; the person's one is this program's doing when it was not there
+            if self.mode == self.MODE or self.mode not in modes:
+                added.append(self.mode)
+            self.keep(added=added)
         # started again in the game, the notification program has forgotten the mode; the person's one, in an older home,
         # may have been switched off by them
-        if self.mode not in modes and (self.mode == self.MODE or value.get("added") is True and not self.on):
+        if self.mode not in modes and (self.mode == self.MODE or self.mode in added and not self.on):
             self.change("-a", self.mode)
+        if other in added:      # the home changed since a killed program added it: this one takes its place
+            if other in modes:
+                self.change("-r", other)
+            self.keep(added=[mode for mode in added if mode != other])
         self.on = True
         return SILENCE_EVERY
 
+    def added(self, value):
+        """The modes that the record says this program added."""
+        found = value.get("added") if value else None
+        return [mode for mode in (self.MODE, self.PERSONS) if isinstance(found, list) and mode in found]
+
     def release(self, final=False):
-        value = self.value()
-        if value is not None:
-            # the mode of the game is nobody else's; the person's one goes only when this program added it
-            added = [self.MODE] + [self.PERSONS] * (value.get("mode") == self.PERSONS and value.get("added") is True)
-            modes = self.modes() or ()
-            for mode in added:
-                if mode in modes:
-                    self.change("-r", mode)
+        added = self.added(self.value())
+        modes = self.modes() or () if added else ()
+        for mode in added:
+            if mode in modes:
+                self.change("-r", mode)
         self.mode = None        # the home may have another configuration at the next game
         self.forget()
 
@@ -823,8 +873,9 @@ class Profile(Part):
     """The performance profile while a game is open, on mains power (R-33 to R-35). Nothing is asked of a person:
     `busctl set-property` does not allow a question, so a change that would need a password is refused.
 
-    The profile is decided once for a game. The record holds `former`, with `set` once the change was made, or `decided`
-    when nothing is to be done until the last game window closes: another profile was chosen, or the machine is on battery."""
+    The profile is decided once for a game, that is for as long as one of its windows is open. The record holds `former`,
+    with `set` once the change was made, or `decided` when nothing is to be done until the last game window closes: another
+    profile was chosen, or the machine is on battery."""
     name = "power profile"
     of_session = False
     linger = LINGER
@@ -852,7 +903,10 @@ class Profile(Part):
             raise Failed(f"the profile {profile} was refused")
 
     def hold(self, state):
-        value = self.value() or {}
+        over, value = self.follow(state), self.value() or {}
+        if over:        # only what is still held of it counts: it is held on, for the new game
+            value = {"former": value["former"]} if "former" in value and self.read()[0] == self.FAST else {}
+            self.anew(state, **value)
         if value.get("decided") is True:
             return None
         mains, former = on_mains(), value.get("former")
@@ -865,21 +919,21 @@ class Profile(Part):
             if former is None or value.get("set") is not True:
                 # a new game; or the program was killed, or refused, before it could say that the change was made
                 if active != self.FAST and self.FAST in offered and former in (None, active):
-                    self.keep(former=active)
+                    self.keep(former=active, windows=self.windows)
                     self.set(self.FAST)
                     former = active
                     active = self.FAST
             if former is not None and active == self.FAST:
-                self.keep(former=former, set=True)
+                self.keep(former=former, set=True, windows=self.windows)
                 self.on = True
                 return MAINS_EVERY
-        self.keep(decided=True)
+        self.keep(decided=True, windows=self.windows)
         return None
 
     def release(self, final=False):
         value = self.value() or {}
         chosen = value.get("decided") is True or self.back(value)
-        self.forget({"decided": True} if chosen else None)
+        self.forget({"decided": True, "windows": value.get("windows")} if chosen else None)
 
     def back(self, value):
         """Set the former profile again; True when the person chose another one since the change (R-34), which stays."""
@@ -889,7 +943,8 @@ class Profile(Part):
         active = self.read()[0]
         if active != self.FAST:     # the former one is a choice too, unless the change may not have been made
             return active != former or value.get("set") is True
-        self.keep(former=former)        # from here on, the former one is this program's doing again
+        # from here on, the former one is this program's doing again
+        self.keep(former=former, windows=value.get("windows"))
         self.set(former)
         return False
 
@@ -961,7 +1016,7 @@ class Screens(Part):
             and all(type(e.get(k)) is int and 0 < e[k] < 1 << 31 for k in ("width", "height", "rate"))
 
     def save(self):
-        self.keep(screens=self.entries, refused=sorted(self.refused))
+        self.keep(screens=self.entries, refused=sorted(self.refused), windows=self.windows)
 
     def outputs(self):
         """{name: {"width", "height", "rate" (mHz), "listed" (the mode is one the screen offers), "best", "sync",
@@ -1018,6 +1073,8 @@ class Screens(Part):
                                             "back": None, "backs": 0})
 
     def hold(self, state):
+        if self.follow(state):
+            self.anew(state, screens=(self.value() or {}).get("screens"), refused=[])
         if not self.on:
             self.load()
             self.on = True
@@ -1137,6 +1194,8 @@ class Screens(Part):
             self.reset()
             return None
         self.load()
+        if self.windows is None:
+            self.windows = self.value().get("windows") if self.value() else None
         self.seen = None        # a game that opens meanwhile looks again
         if final:
             for _ in range(2):
@@ -1166,7 +1225,7 @@ class Screens(Part):
                 self.save()
                 return None
         self.entries, self.tried = {}, {}
-        note = {"screens": {}, "refused": sorted(self.refused)} if self.refused else None
+        note = {"screens": {}, "refused": sorted(self.refused), "windows": self.windows} if self.refused else None
         self.reset()
         self.forget(note)
         return None
@@ -1307,7 +1366,10 @@ class Mode:
     def apply(self, inputs_only=False):
         """Hold or release the keyboards, then tell the other parts, which do not make this thread wait."""
         held = self.in_game and self.server is not None     # with no socket, no lock command could have them back (R-17)
+        self.keyboards.unsettled = False
         well, _ = guarded(Keyboards.name, self.keyboards.hold if held else self.keyboards.release)
+        if self.keyboards.unsettled:
+            self.input_due = time.monotonic() + CONFIGURED_PAUSE
         if not well or not inputs_only:
             self.plan_retry(well)
         if not inputs_only:
