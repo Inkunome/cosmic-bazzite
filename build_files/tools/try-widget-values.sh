@@ -14,6 +14,10 @@
 #
 #   --eww PATH       the eww binary to try (default: `eww` on the search path); it is used for its daemon and client
 #
+# In the default mode the script then makes the widget program answer late (stopped with SIGSTOP, or kept busy) and
+# checks that a command waits for up to 5 s, fails after that and never starts a second program (finding 0014).
+# BUSY_ITEMS sets the size of the window that keeps it busy.
+#
 # Needs a Wayland session in which no eww daemon runs: it refuses to start otherwise, so that it never adds a second
 # daemon beside a desktop's own. Run it in a nested or headless compositor, never on a desktop in use. Needs wl-copy
 # (wl-clipboard), wtype and ss. Exit status 0 when every payload passed, 1 otherwise, 2 when it cannot run.
@@ -21,6 +25,7 @@ set -euo pipefail
 
 eww=eww
 mode=exact
+busy_items=${BUSY_ITEMS:-3000}
 while (($#)); do
     case $1 in
         --eww) eww=${2:?--eww needs a path}; shift 2 ;;
@@ -41,7 +46,10 @@ fi
 dir=$(mktemp -d "${TMPDIR:-/tmp}/try-widget-values.XXXXXX")
 cfg="$dir/config"
 mkdir "$cfg"
+daemon=""
+# shellcheck disable=SC2329 # run by the trap below
 cleanup() {
+    [[ -z $daemon ]] || kill -CONT "$daemon" 2>/dev/null || true   # left stopped if the run ended during a late check
     timeout 5 "$eww" -c "$cfg" kill >/dev/null 2>&1 || true
     wl-copy --clear >/dev/null 2>&1 || true
     rm -rf "$dir"
@@ -61,6 +69,11 @@ case $mode in
 esac
 : >"$cfg/eww.scss"
 cat >"$cfg/eww.yuck" <<EOF
+(defvar items "[]")
+(defwindow heavy
+  :monitor 0
+  :geometry (geometry :x "0px" :y "50px" :width "800px" :height "600px" :anchor "center")
+  (box :orientation "v" (for x in items (label :visible false :text x))))
 (defwindow probe
   :monitor 0
   :geometry (geometry :x "0px" :y "0px" :width "800px" :height "40px" :anchor "center")
@@ -128,8 +141,86 @@ for i in "${!payloads[@]}"; do
     printf '%-4s %s (%d characters)%s\n' "$verdict" "${names[$i]}" "${#p}" "${why:+: $why}"
 done
 
-if ((fails)); then
-    echo "$fails of ${#payloads[@]} payloads failed"
-    exit 1
+payload_fails=$fails
+if ((payload_fails)); then
+    echo "$payload_fails of ${#payloads[@]} payloads failed"
+else
+    echo "all ${#payloads[@]} payloads passed"
 fi
-echo "all ${#payloads[@]} payloads passed"
+[[ $mode == exact ]] || exit $((payload_fails > 0))
+
+# A late answer (finding 0014): a running widget program is waited for 5 seconds and is never replaced by a second
+# one. Lateness is made two ways: the program stopped for 1 s and for 6 s, and its main loop kept busy by a window of
+# many widgets (the program answers from that loop, so this is what a loaded machine does).
+daemons() { ss -xlpH 2>/dev/null | grep 'eww-server_' | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u | tr '\n' ' '; }
+now() { date +%s%3N; }
+verdict_of() { # verdict_of NAME WHY (empty: passed)
+    if [[ -z $2 ]]; then printf 'ok   %s\n' "$1"; else printf 'FAIL %s: %s\n' "$1" "$2"; fails=$((fails + 1)); fi
+    checks=$((checks + 1))
+}
+# try ARGS...: one eww command; its status, output, error text and duration in rc, out, err, ms
+try() {
+    local start
+    start=$(now); rc=0
+    timeout 30 "$eww" -c "$cfg" "$@" >"$dir/out" 2>"$dir/err" || rc=$?
+    ms=$(($(now) - start)); out=$(<"$dir/out"); err=$(<"$dir/err")
+}
+# stopped SECONDS ARGS...: the same, the program stopped when the command starts and continued after SECONDS
+stopped() {
+    local seconds=$1; shift
+    kill -STOP "$daemon"
+    (sleep "$seconds"; kill -CONT "$daemon") &
+    local waker=$!
+    try "$@"
+    wait "$waker"
+    sleep 0.5
+}
+one_daemon() { [[ $(daemons) == "$daemon " ]] || printf 'the widget programs are [%s], not [%s]; ' "$(daemons)" "$daemon"; }
+checks=0
+daemon=$(daemons); daemon=${daemon% }
+[[ $daemon =~ ^[0-9]+$ ]] || cannot "not exactly one eww daemon: [$daemon]"
+
+try close probe
+stopped 1 open probe
+why=$(one_daemon); ((rc == 0)) || why+="status $rc ($err)"
+try active-windows; [[ $out == 'probe: probe' ]] || why+="the window is not listed once: [$out]"
+verdict_of "an open answered after 1 s succeeds, one widget program" "$why"
+
+stopped 6 open probe --id late
+why=$(one_daemon); ((rc != 0)) || why+="status 0; "; [[ -n $err ]] || why+="no error text; "
+((ms >= 4500 && ms < 6000)) || why+="ended after $ms ms, not 5 s"
+verdict_of "an open not answered within 5 s fails with an error text, one widget program" "$why"
+
+stopped 6 daemon
+why=$(one_daemon)
+verdict_of "eww daemon beside a program that does not answer starts no second one" "$why"
+
+# the program busy for longer than the 100 ms it used to give itself
+items="[$(seq -s, 1 "$busy_items")]"
+try update "items=$items"
+try open heavy
+why=$(one_daemon); ((rc == 0)) || why+="status $rc ($err); "; ((ms > 300)) || why+="answered after $ms ms: not late, raise busy_items; "
+try active-windows; grep -qx 'heavy: heavy' <<<"$out" || why+="the window is not listed: [$out]"
+verdict_of "an open that keeps the program busy is waited for" "$why"
+try close heavy
+try update "items=$items"
+try open heavy
+try update "items=[]"
+try update "items=$items"
+try active-windows
+why=$(one_daemon); ((rc == 0)) || why+="status $rc ($err); "; [[ -n $out ]] || why+="no answer after $ms ms with status $rc; "; ((ms > 150)) || why+="not queued behind the busy program, raise busy_items; "
+verdict_of "a command sent while the program is busy gets its answer ($ms ms)" "$why"
+try close heavy
+
+try kill
+sleep 1
+try --no-daemonize open probe
+why=""; ((rc != 0)) || why+="status 0; "; [[ -z $(daemons) ]] || why+="a widget program was started"
+verdict_of "with no widget program, an open with --no-daemonize starts none" "$why"
+
+if ((fails > payload_fails)); then
+    echo "$((fails - payload_fails)) of $checks checks of a late answer failed"
+else
+    echo "all $checks checks of a late answer passed"
+fi
+exit $((fails > 0))

@@ -1,7 +1,8 @@
 #!/bin/bash
-# The widget program (eww), built from its upstream source with this repository's patch
-# (patches/eww-widget-values-as-arguments.patch): the values of a widget's command reach /bin/sh as positional arguments
-# ("$1", "$2", ...) and are never pasted into the command string, so a typed text is never read by a shell.
+# The widget program (eww), built from its upstream source with this repository's two patches:
+# patches/eww-widget-values-as-arguments.patch: the values of a widget's command reach /bin/sh as positional arguments
+# ("$1", "$2", ...) and are never pasted into the command string, so a typed text is never read by a shell;
+# patches/eww-late-answer.patch: a running widget program that answers late is waited for, never replaced by a second one.
 #
 # Runs as root in the Containerfile's `eww` stage. That stage is thrown away: only what this script leaves under /out
 # reaches the image, and none of the build tools do.
@@ -17,6 +18,7 @@ set -euo pipefail
 EWW_COMMIT=d87c2fdbfdc012e76d229e4e9ea3325bc0f23e89
 EWW_ARCHIVE_SHA256=8a7cc1406c88fc354940fb28ec99b9dc6530799393b15fcac9c27920d25950d4
 EWW_PATCH=/ctx/patches/eww-widget-values-as-arguments.patch
+EWW_ANSWER_PATCH=/ctx/patches/eww-late-answer.patch
 # the pinned Rust compiler's folder, mounted read-only by the Containerfile
 RUST=/rust
 
@@ -37,7 +39,7 @@ src="$work/eww-$EWW_COMMIT"
 
 # every hunk must apply exactly (git apply does no fuzzy matching and changes nothing when one hunk fails), or the
 # build stops here
-GIT_CEILING_DIRECTORIES="$work" git -C "$src" apply --verbose "$EWW_PATCH"
+GIT_CEILING_DIRECTORIES="$work" git -C "$src" apply --verbose "$EWW_PATCH" "$EWW_ANSWER_PATCH"
 
 export PATH="$RUST/bin:$PATH" CARGO_HOME="$work/cargo-home" CARGO_TARGET_DIR="$work/target" CARGO_NET_RETRY=3
 rustc --version
@@ -53,7 +55,7 @@ bin="$CARGO_TARGET_DIR/release/eww"
 install -D -m 0755 "$bin" /out/usr/bin/eww-wayland
 cat >/out/usr/bin/eww <<'EOF'
 #!/bin/sh
-# eww, built by the image from its pinned source with the image's patch (build_files/build-eww.sh in the image's
+# eww, built by the image from its pinned source with the image's patches (build_files/build-eww.sh in the image's
 # repository): a widget's command receives its values as "$1", "$2", ...; the placeholders {} and {0} are not replaced.
 exec /usr/bin/eww-wayland "$@"
 EOF
