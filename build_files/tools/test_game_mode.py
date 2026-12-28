@@ -1825,6 +1825,54 @@ class Screen(Case):
         self.focus(GAME)
         self.until(lambda: len(fast()) == 2, 2)
 
+    def test_refused_rate_not_asked_again_after_a_restart(self):
+        """R-23 lasts until every game window is closed, whatever becomes of the program: killed alone, or killed and then
+        put back by `restore` as its unit does."""
+        fast = lambda: [c for c in self.commands("output") if "3440x1440@239.984Hz" in c]
+        for restore in (False, True):
+            with self.subTest(restore=restore):
+                self.change(outputs=[screen(rejects=[239984])])
+                self.put(os.path.join(self.root, "log"), "")
+                self.put(os.path.join(self.root, "journal"), "")
+                p = self.start()
+                self.focus(GAME)
+                self.until(lambda: "DP-1 does not take 239.984 Hz" in self.journal(), 3)
+                self.until(lambda: self.shows() == (60000, True), 1)
+                self.quiet(0.3)
+                for _ in range(2):
+                    p.kill()
+                    p.wait()
+                    for _ in range(2 * restore):        # twice: it may be run again
+                        self.assertEqual(self.tool("restore").returncode, 0)
+                        self.assertEqual(self.shows(), (60000, False))
+                    p = self.start()
+                    self.until(lambda: self.shows() == (60000, True), 2)
+                    self.quiet(1)
+                    self.assertEqual(len(fast()), 1)
+                self.focus("firefox")
+                self.until(lambda: self.record() is None, 5)
+                self.focus(GAME)
+                self.until(lambda: len(fast()) == 2, 2)     # a new game: asked for again
+                p.terminate()
+                p.wait(10)
+                self.assertIsNone(self.record())
+                self.focus(None)
+
+    def test_refusals_end_with_the_game_even_when_it_cannot_be_put_back(self):
+        self.change(outputs=[screen(rejects=[239984])])
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: "DP-1 does not take 239.984 Hz" in self.journal(), 3)
+        self.until(lambda: self.shows() == (60000, True), 1)
+        self.change(refuse=["adaptive_sync off"])
+        self.focus("firefox")
+        self.until(lambda: "the former settings of DP-1 were refused" in self.journal(), 12)
+        self.until(lambda: self.kept("screen")["refused"] == [], 1)
+        self.assertIn("DP-1", self.kept("screen")["screens"])
+        self.set_output(rejects=[])
+        self.focus(GAME)
+        self.until(lambda: self.shows() == (239984, True), 3)
+
     def test_refused_variable_refresh(self):
         self.change(outputs=[screen(unsynced=True)])
         self.start()
@@ -2272,6 +2320,86 @@ class Machine(Case):
         self.start()
         self.quiet(1)
         self.assertEqual(self.profile(), "power-saver")
+
+    def test_profile_chosen_in_the_game_kept_after_a_kill(self):
+        """R-34, with `restore` between the two runs as in the unit; the former profile is a choice like another."""
+        for before, chosen in (("balanced", "power-saver"), ("balanced", "balanced"), ("performance", "balanced")):
+            with self.subTest(before=before, chosen=chosen):
+                self.play("busctl", active=before)
+                p = self.start()
+                self.focus(GAME)
+                self.until(lambda: self.kept("power profile"), 2)
+                self.until(lambda: self.profile() == "performance", 2)
+                self.quiet(0.3)
+                self.play("busctl", active=chosen)
+                for _ in range(2):
+                    p.kill()
+                    p.wait()
+                    for _ in range(2):
+                        self.assertEqual(self.tool("restore").returncode, 0)
+                    p = self.start()
+                    self.quiet(1)
+                    self.assertEqual(self.profile(), chosen)
+                self.focus("firefox")
+                self.until(lambda: self.record() is None, 5)
+                self.assertEqual(self.profile(), chosen)
+                self.play("busctl", active="balanced")
+                self.focus(GAME)
+                self.until(lambda: self.profile() == "performance", 2)      # the next game
+                p.terminate()
+                p.wait(10)
+                self.assertIsNone(self.record())
+                self.focus(None)
+
+    def test_profile_held_again_after_a_kill(self):
+        for restore in (False, True):
+            p = self.start()
+            self.focus(GAME)
+            self.until(lambda: self.profile() == "performance", 2)
+            self.quiet(0.2)
+            p.kill()
+            p.wait()
+            if restore:
+                self.assertEqual(self.tool("restore").returncode, 0)
+                self.assertEqual((self.profile(), self.record()), ("balanced", None))
+            p = self.start()
+            self.until(lambda: self.profile() == "performance", 2)
+            p.terminate()
+            p.wait(10)
+            self.assertEqual((self.profile(), self.record()), ("balanced", None))
+            self.focus(None)
+
+    def test_killed_around_the_change_of_the_profile(self):
+        """The record holds the former profile, and the program did not live to say whether the change was made."""
+        for made in (False, True):
+            change = " " * 20 + "self.set(self.FAST)\n"
+            self.script = self.copy({change: change * made + " " * 20 + "os.abort()\n"})
+            self.change(tree=tree(window(cls=GAME, focused=True)))
+            self.choose()
+            subprocess.run([self.script, "run"], env=self.env, cwd=self.root, stderr=subprocess.DEVNULL, timeout=20)
+            self.assertEqual((self.profile(), self.kept("power profile")["former"]),
+                             ("performance" if made else "balanced", "balanced"))
+            self.script = SCRIPT
+            p = self.start()
+            self.until(lambda: self.profile() == "performance", 2)
+            self.focus("firefox")
+            self.until(lambda: self.record() is None, 6)
+            self.assertEqual(self.profile(), "balanced")
+            p.terminate()
+            p.wait(10)
+
+    def test_switched_off_after_a_kill_leaves_no_record(self):
+        p = self.start()
+        self.focus(GAME)
+        self.until(lambda: self.profile() == "performance", 2)
+        self.quiet(0.3)
+        self.play("busctl", active="power-saver")
+        p.kill()
+        p.wait()
+        self.tool("restore")
+        self.assertIsNotNone(self.record())
+        self.tool("off")
+        self.assertIsNone(self.record())
 
     def test_battery_leaves_the_profile(self):
         self.supply("AC", type="Mains", online="0")

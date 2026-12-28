@@ -599,6 +599,7 @@ class Part:
     def __init__(self, record):
         self.record = record
         self.on = False
+        self.again = False      # this end is followed by a new start: what was decided for the open game is kept
 
     def wanted(self, state):
         return state.in_game
@@ -614,8 +615,13 @@ class Part:
     def keep(self, **value):
         self.record.set(self.name, {"wm": os.environ.get("SWAYSOCK", ""), **value})
 
-    def forget(self):
-        self.record.drop(self.name)
+    def forget(self, note=None):
+        """Nothing is left to put back. `note` is what was decided until the last game window closes: a program that is
+        started again must not decide it anew."""
+        if note and self.again:
+            self.keep(**note)
+        else:
+            self.record.drop(self.name)
         self.on = False
 
 
@@ -809,7 +815,10 @@ class Containers(Part):
 
 class Profile(Part):
     """The performance profile while a game is open, on mains power (R-33 to R-35). Nothing is asked of a person:
-    `busctl set-property` does not allow a question, so a change that would need a password is refused."""
+    `busctl set-property` does not allow a question, so a change that would need a password is refused.
+
+    The profile is decided once for a game. The record holds `former`, with `set` once the change was made, or `decided`
+    when nothing is to be done until the last game window closes: another profile was chosen, or the machine is on battery."""
     name = "power profile"
     of_session = False
     linger = LINGER
@@ -837,36 +846,45 @@ class Profile(Part):
             raise Failed(f"the profile {profile} was refused")
 
     def hold(self, state):
-        if self.value() is not None:
-            if not on_mains():
-                # unplugged in the game: the battery is spared, and nothing more is done until the next game (R-35)
-                self.release()
-                self.on = True
-                return None
-            if not self.on:
-                # started again after a kill: another profile than the former one is the person's choice since then
-                if self.read()[0] == self.value().get("former"):
-                    self.set(self.FAST)
-                self.on = True
-            return MAINS_EVERY      # a look at a few files of /sys, only while a game is open and the profile changed
-        if self.on:
+        value = self.value() or {}
+        if value.get("decided") is True:
             return None
-        if on_mains():
+        mains, former = on_mains(), value.get("former")
+        if former is not None and not mains:
+            self.back(value)        # unplugged in the game: the battery is spared, until the next game (R-35)
+        elif former is not None and self.on:
+            return MAINS_EVERY      # a look at a few files of /sys, only while a game is open and the profile changed
+        elif mains:
             active, offered = self.read()
-            if active != self.FAST and self.FAST in offered:
-                self.keep(former=active)
-                self.set(self.FAST)
+            if former is None or value.get("set") is not True:
+                # a new game; or the program was killed, or refused, before it could say that the change was made
+                if active != self.FAST and self.FAST in offered and former in (None, active):
+                    self.keep(former=active)
+                    self.set(self.FAST)
+                    former = active
+                    active = self.FAST
+            if former is not None and active == self.FAST:
+                self.keep(former=former, set=True)
                 self.on = True
                 return MAINS_EVERY
-        self.on = True      # decided for this game
+        self.keep(decided=True)
         return None
 
     def release(self, final=False):
-        value = self.value()
-        former = value.get("former") if value else None
-        if isinstance(former, str) and self.PROFILE.fullmatch(former) and self.read()[0] == self.FAST:
-            self.set(former)        # another active profile is the person's choice since then (R-34)
-        self.forget()
+        value = self.value() or {}
+        chosen = value.get("decided") is True or self.back(value)
+        self.forget({"decided": True} if chosen else None)
+
+    def back(self, value):
+        """Set the former profile again; True when the person chose another one since the change (R-34), which stays."""
+        former = value.get("former")
+        if not isinstance(former, str) or not self.PROFILE.fullmatch(former):
+            return False
+        active = self.read()[0]
+        if active != self.FAST:     # the former one is a choice too, unless the change may not have been made
+            return active != former or value.get("set") is True
+        self.set(former)
+        return False
 
 
 def on_mains():
@@ -1141,8 +1159,9 @@ class Screens(Part):
                 self.save()
                 return None
         self.entries, self.tried = {}, {}
+        note = {"screens": {}, "refused": sorted(self.refused)} if self.refused else None
         self.reset()
-        self.forget()
+        self.forget(note)
         return None
 
     def reset(self):
@@ -1325,14 +1344,16 @@ class Mode:
             SAID.clear()
         return self.apply()
 
-    def release_all(self):
-        """Put everything back, at the end of the program: the keyboards, then the other parts together."""
+    def release_all(self, again=False):
+        """Put everything back, at the end of the program: the keyboards, then the other parts together. `again`: the
+        program is to be started again, for the same game perhaps."""
         for wait in (0.2, 0.5, None):
             back, _ = guarded(Keyboards.name, self.keyboards.release)
             if back or not wait:
                 break
             time.sleep(wait)
         for runner in self.runners:
+            runner.part.again = again
             runner.finish()
         # each call is bounded; this bounds their sum, below the unit's own limit: `restore` tries again after it
         end = time.monotonic() + FINISH
@@ -1577,7 +1598,7 @@ class Mode:
                     key.data()
         finally:
             self.unsubscribe()
-            back = self.release_all()
+            back = self.release_all(again=self.broken and not window_manager_gone())
             if self.server:
                 self.server.close()
                 try:
@@ -1617,8 +1638,8 @@ def cmd_run():
     return with_record(lambda folder, record: Mode(folder, record).run())
 
 
-def cmd_restore():
-    return with_record(lambda folder, record: 0 if Mode(folder, record).release_all() and not record.damaged else 1)
+def cmd_restore(again=False):
+    return with_record(lambda folder, record: 0 if Mode(folder, record).release_all(again) and not record.damaged else 1)
 
 
 def cmd_on():
@@ -1692,7 +1713,9 @@ def cmd_windows():
 
 
 COMMANDS = {"on": cmd_on, "off": cmd_off, "status": cmd_status, "windows": cmd_windows,
-            "run": cmd_run, "restore": cmd_restore}
+            "run": cmd_run,
+            # what the unit runs after every end; after one that was asked for, the record is empty already
+            "restore": lambda: cmd_restore(again=True)}
 
 
 def main(argv):
