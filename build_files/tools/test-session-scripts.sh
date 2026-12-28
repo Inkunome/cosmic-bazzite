@@ -88,6 +88,9 @@
 #                     the runtime folder) is there, the title buttons are taken away once and no position is looked
 #                     up, and the watcher of the thumbnails takes none; both work again within 3 s of its removal,
 #                     with no event of the window manager
+#   blocked-answer    (finding 0014, R-3) what item 11 of try-launcher.sh takes for a widget program that does not
+#                     answer: the command's own error after its 5 s; not an answer, an empty success or a command that
+#                     does not end (TRY=<file> runs the case with another copy of try-launcher.sh)
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -825,6 +828,34 @@ for seconds in 4 20; do
     elif ((seconds == 20 && ran == 1)); then ok "a close whose command does not end: the recovery runs"
     else no "a close taking $seconds s: the recovery ran $ran times"; fi
 done
+
+case_ blocked-answer
+# the function as written in try-launcher.sh, beside a stand-in of the command: AFTER seconds, then TEXT, ERROR, STATUS
+ba="$tmp/blocked"
+mkdir -p "$ba/bin"
+sed -n '/^unanswered() {$/,/^}$/p' "${TRY:-$here/try-launcher.sh}" >"$ba/fn.bash"
+cat >"$ba/bin/eww" <<'EOF'
+#!/bin/bash
+[[ $* == active-windows ]] || exit 9
+sleep "$AFTER"
+[[ -z $TEXT ]] || echo "$TEXT"
+[[ -z $ERROR ]] || echo "$ERROR" >&2
+exit "$STATUS"
+EOF
+chmod 0755 "$ba/bin/eww"
+# ba_case WANTED AFTER TEXT ERROR STATUS WHAT
+ba_case() {
+    local got=0
+    AFTER=$2 TEXT=$3 ERROR=$4 STATUS=$5 PATH="$ba/bin:/usr/bin:/bin" \
+        bash -c 'source "$1" && dir=$2 && unanswered' _ "$ba/fn.bash" "$ba" 2>/dev/null || got=$?
+    if [[ $got == "$1" ]]; then ok "$6: $([[ $1 == 0 ]] && echo "taken for a blocked main loop" || echo refused)"
+    else no "$6: status $got, not $1"; fi
+}
+ba_case 0 5.2 '' 'closed the connection without an answer' 1 "an error after 5 s"
+ba_case 1 0 'bar-0: bar' '' 0 "a list of windows"
+ba_case 1 0 '' '' 0 "a success with nothing"
+ba_case 1 0 '' '' 1 "a failure with no text"
+ba_case 1 30 '' 'late' 1 "a command that does not end"
 
 case_ launch-applications
 # launch beside a stand-in of each application, on a search path that holds nothing else but what launch itself needs:
