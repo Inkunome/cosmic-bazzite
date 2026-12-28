@@ -42,6 +42,7 @@ if len(sys.argv) > 2 and sys.argv[1] == "--script":
     SCRIPT = sys.argv[2]
     del sys.argv[1:3]
 SCRIPT = os.path.abspath(SCRIPT)
+MAKO = os.path.join(HERE, "..", "system_files", "etc", "skel", ".config", "mako", "config")
 
 RECORD, INSTANCE, LOCKED, SOCK = (f"ink-game-mode.{end}" for end in ("record", "lock", "locked", "sock"))
 ENGLISH, BEPO, AZERTY = "English (US)", "French (BEPO)", "French"
@@ -299,6 +300,8 @@ if prog == "makoctl":
         state["modes"].append(args[2]); save()          # as the program does: twice when it was there
     elif args[:2] == ["mode", "-r"] and args[2:] and args[2] in state["modes"]:
         state["modes"].remove(args[2]); save()
+    elif args == ["reload"]:
+        sys.exit(1 if state.get("broken") else 0)
     else:
         sys.exit(1)
     print("\n".join(state["modes"]))
@@ -417,6 +420,9 @@ class Case(unittest.TestCase):
         for name in ("makoctl", "eww", "busctl"):
             self.put(os.path.join(self.bin, name), FAKE_DESKTOP % self.root, 0o755)
         self.play("makoctl", modes=["default"])
+        # the image's own configuration of the notification program, as `ink-sync` puts it in a home
+        self.mako = os.path.join(self.home, ".config/mako/config")
+        self.put(self.mako, self.read(MAKO))
         self.play("eww", vars={"game": "false"})
         self.play("busctl", active="balanced", offered=["power-saver", "balanced", "performance"])
         self.weights()
@@ -592,7 +598,7 @@ class Case(unittest.TestCase):
 
     BEFORE = {"screen": (60000, False), "modes": ["default"], "game": "false", "mark": False,
               "weights": ("[not set]", "[not set]"), "profile": "balanced"}
-    PLAYING = {"screen": (239984, True), "modes": ["default", "do-not-disturb"], "game": "true", "mark": True,
+    PLAYING = {"screen": (239984, True), "modes": ["default", "ink-game"], "game": "true", "mark": True,
                "weights": ("10", "10"), "profile": "performance"}
 
     # the program
@@ -1571,7 +1577,7 @@ class Failure(Case):
         self.enter()
         self.until(lambda: self.desk() == self.PLAYING, 3)
         names = (RECORD, INSTANCE, LOCKED, SOCK, "ink-game-mode.quiet")
-        self.assertEqual(files(), {"home/.config/ink/game-mode"} | {f"rt/{n}" for n in names})
+        self.assertEqual(files(), {"home/.config/ink/game-mode", "home/.config/mako/config"} | {f"rt/{n}" for n in names})
         for name in names:
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.rt, name)).st_mode) & 0o077, 0, name)
 
@@ -1957,55 +1963,123 @@ class Desktop(Case):
     def test_notifications_silenced(self):
         self.start()
         self.focus(GAME)
-        self.until(lambda: self.modes() == ["default", "do-not-disturb"], 2)
+        self.until(lambda: self.modes() == ["default", "ink-game"], 2)
         self.focus("steam_app_7")       # another game: once is enough
         self.quiet()
-        self.assertEqual(self.modes(), ["default", "do-not-disturb"])
+        self.assertEqual(self.modes(), ["default", "ink-game"])
         self.focus("firefox")
         self.until(lambda: self.modes() == ["default"], 2)
-        self.assertLessEqual({tuple(x["argv"][:2]) for x in self.log("makoctl")}, {("mode",), ("mode", "-a"), ("mode", "-r")})
+        self.assertLessEqual({tuple(x["argv"][:2]) for x in self.log("makoctl")},
+                             {("mode",), ("mode", "-a"), ("mode", "-r"), ("reload",)})
+        # that mode is one that the image defines, and that shows nothing
+        self.assertRegex(self.read(MAKO), r"(?m)^\[mode=ink-game\]\ninvisible=1$")
 
     def test_silence_added_once_across_a_restart(self):
         p = self.start()
         self.focus(GAME)
-        self.until(lambda: "do-not-disturb" in self.modes(), 2)
+        self.until(lambda: "ink-game" in self.modes(), 2)
         p.kill()
         p.wait()
         calls = len(self.log("makoctl"))
         self.start()
         self.until(lambda: len(self.log("makoctl")) > calls, 2)
         self.quiet(0.3)
-        self.assertEqual(self.modes(), ["default", "do-not-disturb"])
+        self.assertEqual(self.modes(), ["default", "ink-game"])
         self.focus("firefox")
         self.until(lambda: self.modes() == ["default"], 2)
 
     def test_silence_of_the_person_kept(self):
-        self.play("makoctl", modes=["default", "do-not-disturb"])
-        p = self.start()
-        self.focus(GAME)
-        self.until(lambda: self.desk()["mark"], 2)
-        self.quiet()
-        self.focus("firefox")
-        self.quiet(1)
-        self.assertEqual(self.modes(), ["default", "do-not-disturb"])
-        self.assertEqual([x for x in self.log("makoctl") if len(x["argv"]) > 1], [])
-        # after a kill too: the record says that it was theirs
-        self.focus(GAME)
-        self.until(lambda: self.kept("notifications"), 2)
-        p.kill()
-        p.wait()
-        self.tool("restore")
-        self.assertEqual(self.modes(), ["default", "do-not-disturb"])
+        """R-26: chosen before the game, during it, or taken away during it: what the person's switch says stays."""
+        dnd = "do-not-disturb"
+        for before, during in ((True, None), (False, True), (True, False), (False, None)):
+            with self.subTest(before=before, during=during):
+                self.play("makoctl", modes=["default", *[dnd] * before])
+                p = self.start()
+                self.focus(GAME)
+                self.until(lambda: "ink-game" in self.modes(), 2)
+                self.quiet(0.3)
+                if during is not None:
+                    self.play("makoctl", modes=[m for m in self.modes() if m != dnd] + [dnd] * during)
+                wanted = {"default", *[dnd] * (before if during is None else during)}
+                self.focus("firefox")
+                self.until(lambda: set(self.modes()) == wanted, 2)
+                # after a kill too
+                self.focus(GAME)
+                self.until(lambda: "ink-game" in self.modes(), 2)
+                p.kill()
+                p.wait()
+                self.assertEqual(self.tool("restore").returncode, 0)
+                self.assertEqual(set(self.modes()), wanted)
+                self.assertFalse([x for x in self.log("makoctl") if dnd in x["argv"]])
+                self.focus(None)
 
-    def test_silence_ended_by_the_person_in_the_game(self):
+    def test_notification_program_that_restarts_in_the_game(self):
+        self.script = self.copy({"SILENCE_EVERY = 10 ": "SILENCE_EVERY = 0.5 "})
+        self.play("makoctl", absent=True)
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: "ink-game-mode: notifications: " in self.journal(), 2)
+        self.play("makoctl", absent=None)       # it starts late
+        self.until(lambda: "ink-game" in self.modes(), 3)
+        for _ in range(2):
+            self.play("makoctl", modes=["default"])
+            self.until(lambda: "ink-game" in self.modes(), 3)
+        self.assertEqual(self.journal().count("notifications"), 1, self.journal())
+        self.focus("firefox")
+        self.until(lambda: self.modes() == ["default"], 2)
+        self.quiet(0.6)
+        calls = len(self.log("makoctl"))
+        self.quiet(1.2)
+        self.assertEqual(len(self.log("makoctl")), calls)       # looked at in a game only
+
+    def test_home_whose_configuration_has_no_mode_of_the_game(self):
+        """An older home, or one's own configuration: the person's own silence stands in, and the journal says so."""
+        image = self.read(MAKO)
+        homes = {"none": None, "older": image.replace("[mode=ink-game]\ninvisible=1\n", ""),
+                 "empty section": image.replace("[mode=ink-game]\ninvisible=1\n", "[mode=ink-game]\n[urgency=low]\ninvisible=1\n"),
+                 "shown": image.replace("[mode=ink-game]\ninvisible=1\n", "[mode=ink-game]\ninvisible=0\n"),
+                 "commented": image.replace("[mode=ink-game]", "#[mode=ink-game]"), "refused": image, "pipe": 0}
+        for name, text in homes.items():
+            with self.subTest(name):
+                self.put(os.path.join(self.root, "journal"), "")
+                os.path.exists(self.mako) and os.unlink(self.mako)
+                if text == 0:
+                    os.mkfifo(self.mako)
+                elif text is not None:
+                    self.put(self.mako, text)
+                self.play("makoctl", modes=["default"], broken=True if name == "refused" else None)
+                p = self.start()
+                self.focus(GAME)
+                self.until(lambda: self.modes() == ["default", "do-not-disturb"], 2)
+                self.assertEqual(self.journal().count("ink-game-mode: notifications: "), 1, self.journal())
+                self.assertIn("ink-sync", self.journal())
+                self.focus("firefox")
+                self.until(lambda: self.modes() == ["default"], 2)
+                # the person's own silence from before the game is not taken away
+                self.play("makoctl", modes=["default", "do-not-disturb"])
+                self.focus(GAME)
+                self.until(lambda: self.kept("notifications"), 2)
+                self.quiet(0.3)
+                self.focus("firefox")
+                self.until(lambda: self.kept("notifications") is None, 2)
+                self.assertEqual(self.modes(), ["default", "do-not-disturb"])
+                p.terminate()
+                p.wait(10)
+                self.focus(None)
+
+    def test_silence_ended_by_the_person_in_an_older_home(self):
+        self.script = self.copy({"SILENCE_EVERY = 10 ": "SILENCE_EVERY = 0.3 "})
+        os.unlink(self.mako)
         self.start()
         self.focus(GAME)
         self.until(lambda: "do-not-disturb" in self.modes(), 2)
         self.quiet(0.3)
         self.play("makoctl", modes=["default"])
+        self.quiet(1)
+        self.assertEqual(self.modes(), ["default"])
         self.focus("firefox")
         self.until(lambda: self.kept("notifications") is None, 2)
-        self.assertEqual((self.modes(), self.journal()), (["default"], ""))
+        self.assertEqual(self.modes(), ["default"])
 
     def test_watchers_paused(self):
         self.script = self.copy({"REWRITE = 30 ": "REWRITE = 1 "})

@@ -61,6 +61,7 @@ ROUNDS = 3              # times a keyboard is asked for a layout before it is gi
 RETRIES = (1, 2, 4, 8, 16)      # seconds before each new try of what failed; then only the next event tries again
 RESUBSCRIBE = (0, 1, 2)
 LINGER = 2              # seconds the settings of an open game stay after its last window: it may open another (R-22, R-34)
+SILENCE_EVERY = 10      # seconds between two looks at the notification program in a game: it may have been started again
 REWRITE = 30            # seconds between two writings of the widgets' variable in a game
 MAINS_EVERY = 10        # seconds between two looks at the mains while the performance profile is held
 OUTPUT_TIMEOUT = 10     # seconds given to a change of a screen, which the window manager answers once it is done
@@ -619,10 +620,22 @@ class Part:
 
 
 class Notifications(Part):
-    """No notification on the screen in a game (R-25, R-26): the mode `do-not-disturb` of the notification program, which
-    keeps them in its history. The mode is taken away only when this program added it."""
+    """No notification on the screen in a game (R-25, R-26). The notification program has a mode for it, `ink-game`,
+    which shows nothing and keeps everything in the history: the person's own switch, the mode `do-not-disturb`, is not
+    touched, so what they choose before, during and after the game is theirs.
+
+    That mode is defined by the configuration of the notification program, a file of the home: an older home does not
+    have it, and the program accepts a mode that nothing defines without a word. Such a home gets the person's mode
+    instead, taken away on leaving when this program added it, and a line in the journal that says what brings the other
+    one. In such a home a change of the switch during the game cannot be told from this program's own."""
     name = "notifications"
-    MODE = "do-not-disturb"
+    MODE, PERSONS = "ink-game", "do-not-disturb"
+    # where the notification program looks, in its order
+    FILES = ("~/.mako/config", os.path.join(os.environ.get("XDG_CONFIG_HOME") or "~/.config", "mako/config"))
+
+    def __init__(self, record):
+        super().__init__(record)
+        self.mode = None        # the one used, known once the notification program was there
 
     def modes(self):
         """The modes in use, or None when the notification program is not there: its silence ended with it."""
@@ -631,28 +644,59 @@ class Notifications(Part):
             raise Failed("makoctl does not answer")
         return out.decode("utf-8", "replace").split("\n") if status == 0 else None
 
-    def change(self, option):
-        if call(["makoctl", "mode", option, self.MODE])[0] != 0:
-            raise Failed(f"the mode {self.MODE} was refused")
+    def change(self, option, mode):
+        if call(["makoctl", "mode", option, mode])[0] != 0:
+            raise Failed(f"the mode {mode} was refused")
+
+    def defined(self):
+        """Whether the configuration has a mode of the game that shows nothing, and the running program has read it."""
+        for path in map(os.path.expanduser, self.FILES):
+            if not os.path.isfile(path):        # a pipe would hold this part for ever
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    lines = [line.strip() for line in f.read(SIZE_MAX).split("\n")]
+                break
+            except OSError:
+                continue
+        else:
+            return False
+        section, hidden = "", False
+        for line in lines:
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1]
+            elif section == f"mode={self.MODE}" and line.partition("=")[0].strip() == "invisible":
+                hidden = line.partition("=")[2].strip() in ("1", "true")
+        # the file may be newer than the program that runs, which reads it again here
+        return hidden and call(["makoctl", "reload"])[0] == 0
 
     def hold(self, state):
-        if self.on:
-            return
         modes = self.modes()
         if modes is None:
-            raise Failed("the notification program is not there")
+            say("notifications: the notification program is not there")
+            return SILENCE_EVERY
+        if self.mode is None:
+            self.mode = self.MODE if self.defined() else self.PERSONS
+            if self.mode == self.PERSONS:
+                say(f"notifications: the configuration of mako has no mode {self.MODE} (ink-sync brings it): "
+                    f"{self.PERSONS} is used in its place")
         value = self.value()
-        if value is None:
-            value = {"added": self.MODE not in modes}
+        if value is None or value.get("mode") != self.mode:
+            value = {"mode": self.mode, "added": self.mode not in modes}
             self.keep(**value)
-        if value.get("added") is True and self.MODE not in modes:
-            self.change("-a")
+        # started again in the game, the notification program has forgotten the mode; the person's one, in an older home,
+        # may have been switched off by them
+        if self.mode not in modes and (self.mode == self.MODE or value.get("added") is True and not self.on):
+            self.change("-a", self.mode)
         self.on = True
+        return SILENCE_EVERY
 
     def release(self, final=False):
         value = self.value()
-        if value and value.get("added") is True and self.MODE in (self.modes() or ()):
-            self.change("-r")
+        mode = value.get("mode") if value else None
+        if (mode == self.MODE or mode == self.PERSONS and value.get("added") is True) and mode in (self.modes() or ()):
+            self.change("-r", mode)
+        self.mode = None        # the home may have another configuration at the next game
         self.forget()
 
 

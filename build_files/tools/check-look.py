@@ -872,6 +872,7 @@ KNOWN_KEYS = {
                "border-radius", "padding", "margin", "default-timeout", "layer", "max-history", "anchor"},
         "urgency=high": {"border-color", "default-timeout"},
         "mode=do-not-disturb": {"invisible"},
+        "mode=ink-game": {"invisible"},
     },
     "fuzzel/fuzzel.ini": {
         "main": {"font", "prompt", "terminal", "width", "layer", "namespace"},
