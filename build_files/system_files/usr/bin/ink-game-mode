@@ -344,7 +344,11 @@ class Keyboards:
     characters, and refused when it holds one that is read there (`"`, `\\`, `$`) or that no identifier has.
 
     The window manager applies the layouts and their variants as two requests, and refuses a pair that does not exist
-    (`us` with `bepo`): the variant is always emptied first, then the layouts are set, then their variants."""
+    (`us` with `bepo`): the variant is always emptied first, then the layouts are set, then their variants.
+
+    What the person configures during the game is theirs (R-42): a list of layouts that is neither the one that was there
+    nor the one that this program set takes the place of the former one, and is what they find on leaving. The options of
+    a keymap are not in what the window manager tells, and are never set here, so a change of them stays by itself."""
     name = "keyboards"
     IDENTIFIER = re.compile(r"[0-9]+:[0-9]+:[!#%-\[\]-~]{0,512}")
     CODE = re.compile(r"[A-Za-z0-9_.-]+")
@@ -382,8 +386,13 @@ class Keyboards:
         return ",".join(layout for layout, _ in found), ",".join(variant for _, variant in found)
 
     def kept(self):
-        """{identifier: {"names", "index", "replaced"}}: what the record says of each keyboard. An index of None is a
-        keyboard that arrived in English (US) during the game: it has no other to go back to."""
+        """{identifier: entry}: what the record says of each keyboard. An entry has:
+          names, index   its layouts and the active one, to be put back; an index of None is a keyboard that arrived in
+                         English (US) during the game, which has no other to go back to
+          replaced       its layouts were replaced by English (US) alone
+          half           several requests replace them, or put them back, and some of them may not have been carried out
+          seen           how it was left when it could not be put back: when it is not so any more, the person has chosen
+                         another layout since, and that one stays"""
         value = self.record.get(self.name)
         if not isinstance(value, dict) or not isinstance(value.get("devices"), dict):
             return {}
@@ -393,6 +402,27 @@ class Keyboards:
         return {ident: d for ident, d in value["devices"].items()
                 if self.IDENTIFIER.fullmatch(ident) and isinstance(d, dict) and isinstance(d.get("names"), list)
                 and all(isinstance(n, str) for n in d["names"]) and (d.get("index") is None or type(d["index"]) is int)}
+
+    def chosen(self, entry, devices):
+        """Whether the person configured this keyboard since `entry` was written, from how its devices are now."""
+        if entry.get("seen") is not None:
+            return self.state(devices) != entry["seen"]
+        ours = [entry["names"]]
+        if entry.get("replaced"):
+            ours.append([ENGLISH])
+        if entry.get("half"):
+            ours.append(self.without_variants(entry["names"]))
+        return any(names not in ours for names, _ in devices)
+
+    @staticmethod
+    def state(devices):
+        return [[names, index] for names, index in devices]
+
+    def without_variants(self, names):
+        """How the layouts displayed as `names` are displayed while their variants are not set."""
+        codes = self.codes(names)
+        plain = {layout: name for name, (layout, variant) in ((n, c) for n, c in self.listed.items() if c) if not variant}
+        return [plain.get(layout) for layout in codes[0].split(",")] if codes else None
 
     def keep(self, kept):
         self.record.set(self.name, {"wm": os.environ.get("SWAYSOCK", ""), "devices": kept})
@@ -442,6 +472,8 @@ class Keyboards:
                     continue
                 english = [i is not None and names[i] == ENGLISH for names, i in devices]
                 names, index = devices[english.index(False)] if False in english else devices[0]
+                if ident in now and self.chosen(now[ident], devices):
+                    del now[ident]
                 if ident not in now:
                     if all(english) and not self.IDENTIFIER.fullmatch(ident):
                         continue
@@ -453,15 +485,16 @@ class Keyboards:
                         continue
                     now[ident] = {"names": names, "index": None if all(english) and not entering else index,
                                   "replaced": False}
-                if all(english):
-                    continue
-                if ENGLISH in names:
+                entry = {k: v for k, v in now[ident].items() if k not in ("half", "seen")}
+                if ENGLISH in names and not all(english):
                     wrong[ident] = [("xkb_switch_layout", names.index(ENGLISH))]
-                elif self.codes(now[ident]["names"]):
+                elif not all(english):
+                    if not self.codes(entry["names"]):
+                        self.leave(ident, "its former layouts could not be put back")
+                        continue
                     wrong[ident] = self.whole(("us", ""))
-                    now[ident] = {**now[ident], "replaced": True}
-                else:
-                    self.leave(ident, "its former layouts could not be put back")
+                    entry.update(replaced=True, half=True)
+                now[ident] = entry
             if now != kept:
                 self.keep(now)
                 kept = now
@@ -471,8 +504,9 @@ class Keyboards:
             self.send(wrong)        # the next turn sees what came of it
         for ident in wrong:
             self.leave(ident, f"it does not take the layout {ENGLISH}")
-        if wrong:
-            self.put_back({ident: kept[ident] for ident in wrong})      # not half changed until the end of the game
+        if wrong:       # not half changed until the end of the game, and the person's from then on
+            still = self.put_back({ident: kept[ident] for ident in wrong})
+            self.keep({**{ident: entry for ident, entry in kept.items() if ident not in wrong}, **still})
 
     def release(self):
         self.left.clear()
@@ -490,22 +524,30 @@ class Keyboards:
         self.record.drop(self.name)
 
     def put_back(self, todo):
-        """Give the keyboards of `todo` (entries of the record) what they had; returns the entries that still lack it.
-        Only what differs is asked for: a keyboard that nothing changed may share its state with others (the window
-        manager groups keyboards of one keymap), and a needless request would change them too."""
-        wrong = {}
+        """Give the keyboards of `todo` (entries of the record) what they had, but those that the person configured since;
+        returns the entries that still lack it. Only what differs is asked for: a keyboard that nothing changed may share
+        its state with others (the window manager groups keyboards of one keymap), and a needless request would change
+        them too."""
+        seen = self.devices()
+        todo = {ident: entry for ident, entry in todo.items()
+                if ident not in seen or not self.chosen(entry, seen[ident])}
         for turn in range(ROUNDS + 1):
-            seen, wrong = self.devices(), {}
+            wrong = {}
             for ident, former in todo.items():
                 steps = self.missing(ident, former, seen.get(ident))
                 if steps:
                     wrong[ident] = steps
             if not wrong or turn == ROUNDS:
                 break
+            half = {ident: {**todo[ident], "replaced": True, "half": True} for ident, steps in wrong.items() if len(steps) > 1}
+            if any(todo[ident] != entry for ident, entry in half.items()):
+                todo.update(half)
+                self.keep({**self.kept(), **half})
             # an accepted request for a keyboard that is not there is done: there is nothing to look at
             absent = {ident for ident in self.send(wrong) if ident not in seen}
             todo = {ident: former for ident, former in todo.items() if ident not in absent}
-        return {ident: todo[ident] for ident in wrong}
+            seen = self.devices()
+        return {ident: {**todo[ident], "seen": self.state(seen[ident]) if ident in seen else None} for ident in wrong}
 
     def missing(self, ident, former, devices):
         """The steps that separate a keyboard from its former state."""

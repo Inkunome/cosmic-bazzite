@@ -848,8 +848,6 @@ class Keyboards(Case):
         self.edit("1:1:A", index=1)
         self.until(self.all_english, 1)
         self.quiet()
-        self.edit("1:2:B", layout="de", variant="nodeadkeys")
-        self.until(self.all_english, 1)
         self.focus("firefox")
         self.until(lambda: self.active() == {"1:1:A": ("fr", "bepo"), "1:2:B": ("fr", "bepo")}, 1)
         self.until(lambda: self.kept() is None, 1)
@@ -857,6 +855,105 @@ class Keyboards(Case):
         self.edit("1:1:A", index=1)
         self.quiet()
         self.assertEqual(self.active()["1:1:A"], ("fr", ""))
+
+    def test_list_changed_in_the_game_kept(self):
+        """R-42: what the person configures during the game is in English (US) for the game, and is what they find after it."""
+        before = [keyboard("1:1:A", index=2), keyboard("1:2:B", "fr", "bepo"), keyboard("1:3:C", "fr", "bepo"), keyboard("1:4:D", index=2),
+                  keyboard("1:5:E", index=2), keyboard("1:6:F", "fr", "bepo"), keyboard("1:7:G", "fr", "bepo")]
+        chosen = {"1:1:A": dict(layout="us,de", variant=",nodeadkeys", index=1),       # another list with English in it
+                  "1:2:B": dict(layout="de", variant="nodeadkeys", index=0),           # another single one
+                  "1:3:C": dict(layout="us,fr", variant=",bepo", index=1),             # a list in place of a single one
+                  "1:4:D": dict(layout="fr", variant="bepo", index=0),                 # a single one in place of a list
+                  "1:6:F": dict(layout="fr", variant="", index=0)}                     # the variant removed
+        self.change(keyboards=before)
+        self.start()
+        self.enter()
+        self.quiet()
+        for ident, values in chosen.items():
+            self.edit(ident, **values)
+        self.until(self.all_english, 2)
+        self.quiet()
+        self.focus("firefox")
+        after = [{**k, **chosen.get(k["id"], {})} for k in before]
+        self.until(lambda: self.keyboards() == after, 2)
+        self.until(lambda: self.kept() is None, 1)
+        self.assertEqual(self.journal(), "")
+
+    def test_list_changed_just_before_leaving_kept(self):
+        """The same when no look comes between the change and the end of the game."""
+        self.change(keyboards=[keyboard("1:1:A", index=2), keyboard("1:2:B", "fr", "bepo"), keyboard("1:3:C", index=2)])
+        p = self.start()
+        self.enter()
+        self.quiet()
+        now = [keyboard("1:1:A", "de", ""), keyboard("1:2:B", "us,de", "", index=1), keyboard("1:3:C")]
+        self.change(keyboards=now)
+        p.terminate()
+        p.wait(10)
+        self.assertEqual(self.keyboards(), [*now[:2], keyboard("1:3:C", index=2)])
+
+    def test_list_changed_to_one_that_the_system_does_not_name(self):
+        self.change(keyboards=[keyboard("1:1:A", index=2), keyboard("1:2:B", "fr", "bepo")])
+        self.start()
+        self.enter()
+        self.quiet()
+        self.edit("1:2:B", layout="zz", variant="")
+        self.until(lambda: "1:2:B is left as it is" in self.journal(), 2)
+        self.focus("firefox")
+        self.until(lambda: self.active() == {"1:1:A": ("fr", "bepo"), "1:2:B": ("zz", "")}, 1)
+        self.until(lambda: self.kept() is None, 1)
+
+    def test_choice_made_after_a_refused_return_kept(self):
+        """A layout that could not be put back is not imposed later over what the person chose since."""
+        for ident, layout, variant, index, refuse, choice in (
+                ("1:1:A", "us,fr,fr", ",,bepo", 2, "xkb_switch_layout", dict(index=1)),
+                ("1:2:B", "fr", "bepo", 0, 'xkb_layout "fr"', dict(layout="de", variant="nodeadkeys"))):
+            self.put(os.path.join(self.root, "journal"), "")
+            self.change(keyboards=[keyboard(ident, layout, variant, index)], tree=tree(empty_focus=True))
+            p = self.start()
+            self.enter()
+            self.change(refuse=[refuse])
+            self.focus("firefox")
+            self.until(lambda: "was refused" in self.journal(), 3)
+            self.edit(ident, **choice)
+            self.change(refuse=[])
+            self.until(lambda: self.kept() is None, 8)
+            wanted = [{**keyboard(ident, layout, variant, index), **choice}]
+            self.assertEqual(self.keyboards(), wanted)
+            # and it is what the next game gives back
+            self.enter()
+            self.focus("firefox")
+            self.until(lambda: self.keyboards() == wanted, 2)
+            p.terminate()
+            p.wait(10)
+
+    def test_choice_made_after_a_refused_return_is_what_the_next_game_gives_back(self):
+        self.change(keyboards=[keyboard("1:1:A", index=2)])
+        self.script = self.copy({"RETRIES = (1, 2, 4, 8, 16)": "RETRIES = ()"})
+        self.start()
+        self.enter()
+        self.change(refuse=["xkb_switch_layout"])
+        self.focus("firefox")
+        self.until(lambda: "was refused" in self.journal(), 3)
+        self.assertIsNotNone(self.kept())
+        self.change(refuse=[], tree=tree(window(cls=GAME, focused=True)), keyboards=[keyboard("1:1:A", index=1)])
+        self.event({"change": "focus", "container": {}})
+        self.until(self.all_english, 1)
+        self.focus("firefox")
+        self.until(lambda: self.keyboards() == [keyboard("1:1:A", index=1)], 2)
+
+    def test_game_entered_again_after_a_half_refused_return(self):
+        self.change(keyboards=[keyboard("1:2:B", "fr", "bepo")])
+        self.script = self.copy({"RETRIES = (1, 2, 4, 8, 16)": "RETRIES = ()"})
+        self.start()
+        self.enter()
+        self.change(refuse=['xkb_variant "bepo"'])
+        self.focus("firefox")
+        self.until(lambda: "was refused" in self.journal(), 3)
+        self.assertEqual(self.active(), {"1:2:B": ("fr", "")})
+        self.change(refuse=[])
+        self.enter()
+        self.focus("firefox")
+        self.until(lambda: self.active() == {"1:2:B": ("fr", "bepo")}, 2)
 
     def test_keyboard_plugged_in(self):
         self.change(keyboards=[keyboard("1:1:A", index=2)])
@@ -1283,6 +1380,25 @@ class Failure(Case):
                 self.assertEqual(len(self.log()), calls)
                 self.assertEqual((self.keyboards(), self.desk()), (self.before, self.BEFORE), (leaving, nth))
                 self.assertIsNone(self.record())
+
+    def test_tries_are_counted(self):
+        """What keeps failing is tried again as often as RETRIES says, then only at the next event."""
+        self.script = self.copy({"RETRIES = (1, 2, 4, 8, 16)": "RETRIES = (0.1, 0.1, 0.1)"})
+        self.change(refuse=["get_inputs"])
+        self.play("busctl", refuse=True)
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: "ink-game-mode: power profile: " in self.journal(), 2)
+        self.quiet(2)
+        tries = lambda: (len([x for x in self.log("swaymsg") if "get_inputs" in x["argv"]]),
+                         len([x for x in self.log("busctl") if "set-property" in x["argv"]]))
+        before = tries()
+        self.assertGreaterEqual(min(before), 4)
+        self.quiet(1.5)
+        self.assertEqual(tries(), before)
+        self.change(refuse=[])
+        self.focus(GAME)
+        self.until(self.all_english, 1)
 
     def test_refused_part_is_tried_again(self):
         self.change(refuse=["get_inputs"])
