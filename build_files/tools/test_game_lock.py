@@ -466,7 +466,14 @@ class Unit(game.Case):
         service = unit["Service"]
         self.assertEqual(unit["Unit"]["StartLimitIntervalSec"], "0")
         self.assertEqual(service["Restart"], "always")
-        self.assertLessEqual(int(service["RestartSec"]), 5)
+        self.assertEqual(int(service["RestartSec"]), 2)
+        # it may end at each start for as long as there is no window manager: the delay grows, in steps small enough for
+        # several kills in one session to be followed by a start within ten seconds
+        first, last, steps = (int(service[key]) for key in ("RestartSec", "RestartMaxDelaySec", "RestartSteps"))
+        delays = [first * (last / first) ** (n / steps) for n in range(steps + 1)]
+        self.assertGreaterEqual(last, 60)
+        self.assertLess(delays[7], 9)
+        self.assertLess(sum(delays), 900)
         start, after = (service[key].split() for key in ("ExecStart", "ExecStopPost"))
         self.assertEqual((start, after), (["/usr/bin/ink-game-mode", "run"], ["/usr/bin/ink-game-mode", "restore"]))
         self.change(keyboards=[game.keyboard("1:1:one", index=2)])
