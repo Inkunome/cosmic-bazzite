@@ -5,7 +5,7 @@
 # for two checks in a row, runs `panic`.
 #
 # It also runs `panic` when the launcher's script leaves its mark (feature 0009 R-50, plan 0009 T-13): eww did not answer
-# the launcher's close within 3 s, and the launcher's script starts no program (R-31), so it leaves an empty file of a
+# the launcher's close within 6 s, and the launcher's script starts no program (R-31), so it leaves an empty file of a
 # fixed name in the session's runtime folder, which this guard looks for every second, removes, then recovers from.
 # Threat model: the mark is the only thing that crosses from the launcher to a script a shell interprets, so it carries
 # nothing. Its name is a literal here and in the launcher's script; this guard never reads its content, acts only on a

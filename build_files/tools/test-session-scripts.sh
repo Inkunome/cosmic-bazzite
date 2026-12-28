@@ -37,7 +37,7 @@
 #                     case with another copy of the recovery, to see it fail on the old one); since plan 0009 T-22 also
 #                     with the watcher the child of an orphaned script of eww, which is stopped without it
 #   dash-lock-removal (finding L-3 of the re-check T-12) `dash close` removes a lock of the session's commands left over
-#                     for more than 10 s only while holding the flock of ink-dash.lock.reap in the runtime folder, as
+#                     for more than 40 s only while holding the flock of ink-dash.lock.reap in the runtime folder, as
 #                     the launcher's script does: while the test holds it the left-over lock stays; once free, it is
 #                     removed (DASH=<file> runs the case with another copy of dash)
 #   dash-writable-reap (plan 0009 T-22, finding L-3 of the re-check T-20) `dash open launcher` with a left-over lock and
@@ -378,7 +378,11 @@ EOS
 cat >"$gq/bin/eww" <<'EOS'
 #!/bin/sh
 printf '%s\n' "$*" >>"$GQ/eww.log"
-[ "$1" = active-windows ] && echo 'winpill-r: winpill-r'
+case "$*" in
+    "close winpill-l winpill-r"*) [ -e "$GQ/close-fails" ] && exit 1; rm -f "$GQ/open" ;;
+    *" open winpill-r "*) : >"$GQ/open" ;;
+    active-windows) [ ! -e "$GQ/no-answer" ] || exit 1; [ ! -e "$GQ/open" ] || echo 'winpill-r: winpill-r' ;;
+esac
 exit 0
 EOS
 cat >"$gq/bin/grim" <<'EOS'
@@ -420,6 +424,19 @@ else ok "buttons: taken away once, the widget program not asked again"; fi
 rm -f "$MARK"
 if within 3000 logged eww '^--no-daemonize open winpill-r '; then ok "buttons: placed again within 3 s of the mark's removal, with no event"
 else no "buttons: not placed again within 3 s of the mark's removal"; fi
+# a close that the widget program refused, then one after which it does not say what is open: asked again at the next look
+for kind in close-fails no-answer; do
+    if ! within 3000 test -e "$gq/open"; then no "buttons: not there before '$kind'"; fi
+    sleep 0.5; gq_clear
+    touch "$gq/$kind" "$MARK"
+    sleep 3.5
+    n=$(count eww '^close winpill-l winpill-r')
+    rm -f "$gq/$kind"
+    sleep 1.8; gq_clear; sleep 2.5
+    if ((n >= 2)) && [[ ! -e $gq/open ]] && ! logged eww '^close '; then ok "buttons: '$kind': the close asked again ($n times), and no more once they are gone"
+    else no "buttons: '$kind': the close asked $n times, then [$(cat "$gq/eww.log" 2>/dev/null | tr '\n' ';')], still open: $([[ -e $gq/open ]] && echo yes || echo no)"; fi
+    rm -f "$MARK"
+done
 gq_stop
 touch "$MARK"; rm -f "$gq/run/ink-winpill.last"; gq_clear
 gq_run bash "$gq/s/winpill" show </dev/null >/dev/null 2>&1 || true
@@ -452,9 +469,15 @@ rm -f "$MARK"
 if within 3000 logged grim '7\.png'; then ok "thumbnails: taken within 3 s of the mark's removal, with no event"
 else no "thumbnails: none within 3 s of the mark's removal"; fi
 sleep 0.5; gq_clear
-sleep 2
+# feature 0017 R-41: how often the watcher's shells were woken, whatever they then did
+woken() { local p n=0 c; for p in $(pgrep -g "$gq_pid" -x bash); do c=$(awk '/^voluntary/ { print $2 }' "/proc/$p/status" 2>/dev/null) || c=0; n=$((n + c)); done; echo "$n"; }
+before=$(woken)
+sleep 3.5
+after=$(woken)
 if [[ ! -e $gq/grim.log ]]; then ok "thumbnails: with no event and no mark, none taken again"
 else no "thumbnails: taken again with no event"; fi
+if ((before > 0 && after == before)); then ok "thumbnails: with no event and no mark, the watcher is not woken"
+else no "thumbnails: with no event and no mark, the watcher was woken $((after - before)) times in 3.5 s"; fi
 echo event >>"$gq/events"
 if within 3000 logged grim '7\.png'; then ok "thumbnails: an event still takes them"; else no "thumbnails: an event takes none"; fi
 touch "$MARK"; sleep 1.5; gq_clear
@@ -605,7 +628,7 @@ rm -f "$tmp/ss.out"
 
 case_ dash-lock-removal
 # dash copied with stand-ins of the widget program and the window manager (they record, nothing else), in a runtime
-# folder of its own; a lock 20 s old stands for one left over by a command that was killed
+# folder of its own; a lock 60 s old stands for one left over by a command that was killed
 dl="$tmp/dl"
 mkdir -p "$dl/s" "$dl/bin" "$dl/run"
 chmod 0700 "$dl/run"
@@ -615,14 +638,14 @@ printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>'$dl/swaymsg.log'" >"$dl/bin/swaymsg"
 chmod 0755 "$dl/s/dash" "$dl/bin/eww" "$dl/bin/swaymsg"
 DLOCK="$dl/run/ink-dash.lock.d"
 mkdir "$DLOCK"
-touch -d '20 seconds ago' "$DLOCK"
+touch -d '60 seconds ago' "$DLOCK"
 # run with the locale of the session that runs the test; with LANG=fr_FR.UTF-8 the case also shows that the age of the
-# lock is read whatever the locale's decimal sign (find -mmin +0.17 is refused under such a locale)
+# lock is read whatever the locale's decimal sign (find -mmin +0.67 is refused under such a locale)
 dash_close() { PATH="$dl/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$dl/run" timeout 20 bash "$dl/s/dash" close </dev/null >/dev/null 2>&1 || true; }
 exec 7>>"$dl/run/ink-dash.lock.reap"
 flock 7
 dash_close
-if [[ -d $DLOCK && -n $(LC_ALL=C find "$DLOCK" -maxdepth 0 -mmin +0.25) ]]; then
+if [[ -d $DLOCK && -n $(LC_ALL=C find "$DLOCK" -maxdepth 0 -mmin +0.9) ]]; then
     ok "while another holds the removal's flock: the left-over lock stays as it was"
 else no "while another holds the removal's flock: the left-over lock was removed or replaced"; fi
 if grep -q '^close dashboard launcher expose$' "$dl/eww.log" 2>/dev/null; then ok "the close was still asked"
@@ -631,6 +654,11 @@ exec 7>&-
 dash_close
 if [[ ! -e $DLOCK ]]; then ok "once the flock is free: the left-over lock removed (and the lock dash took, released)"
 else no "once the flock is free: the left-over lock is still there"; fi
+# a slow close then a slow opening of a widget program that is late hold it for up to 36 s (the limits added up)
+mkdir "$DLOCK"
+touch -d '36 seconds ago' "$DLOCK"
+dash_close
+if [[ -d $DLOCK ]]; then ok "a lock held for 36 s by a slow command: left to it"; else no "a lock held for 36 s by a slow command: removed"; fi
 
 case_ dash-writable-reap
 # `dash open launcher` beside stand-ins of the scripts it starts and of the widget program (which lists the launcher as
@@ -659,7 +687,7 @@ dw_open() {
 dw_reset() {
     rm -rf "$dw/run/"* "$dw/target" "$dw/eww.log" "$dw/rm.log"
     mkdir "$WLOCK"
-    touch -d '20 seconds ago' "$WLOCK"
+    touch -d '60 seconds ago' "$WLOCK"
 }
 opened() { grep -q '^--no-daemonize open launcher-wide --id launcher ' "$dw/eww.log" 2>/dev/null; }
 for mode in 664 620 602 666; do

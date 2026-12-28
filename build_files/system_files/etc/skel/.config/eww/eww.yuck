@@ -180,7 +180,7 @@
 ;; the launcher. The list is ~/.config/ink/dock. A built-in app has an Ink pixel icon, drawn at `inksize` (a multiple of 12
 ;; px); any other app has its icon from the system theme, drawn at `size`.
 (defwidget dock-item [id name icon initial builtin size inksize]
-  (button :timeout "10s" :class "dock-icon" :tooltip "${name}  (right-click: remove from the dock)"
+  (button :timeout "15s" :class "dock-icon" :tooltip "${name}  (right-click: remove from the dock)"
           :onclick {builtin ? "~/.config/eww/scripts/launch ${id}" : "~/.config/eww/scripts/apps launch ${id}"}
           :onrightclick "~/.config/eww/scripts/apps dock-toggle ${id}"
     (box
@@ -463,8 +463,11 @@
   :namespace "ink-pop"
   (calbox))
 
+;; 15 s for a button that starts an application: the click then waits up to 2 s for the session's commands and up to 6 s for
+;; the launcher's close (scripts/apps), and a command stopped before the end of that leaves no mark for the recovery
+;; (feature 0009 R-50)
 (defwidget app-tile [id name ltext icon initial selected docked]
-  (button :timeout "10s" :class "app-tile ${selected ? 'selected' : ''} ${docked ? 'docked' : ''}"
+  (button :timeout "15s" :class "app-tile ${selected ? 'selected' : ''} ${docked ? 'docked' : ''}"
           :tooltip "${name}  (right-click: pin / unpin, middle-click: add to / remove from the dock)"
           :onclick "~/.config/eww/scripts/apps launch ${id}"
           :onrightclick "~/.config/eww/scripts/apps toggle-pin ${id}"
@@ -476,7 +479,7 @@
       (label :class "dim" :limit-width 10 :text ltext))))
 
 (defwidget result-row [id name ltext icon initial pinned selected docked]
-  (button :timeout "10s" :class "result ${selected ? 'selected' : ''}" :onclick "~/.config/eww/scripts/apps launch ${id}"
+  (button :timeout "15s" :class "result ${selected ? 'selected' : ''}" :onclick "~/.config/eww/scripts/apps launch ${id}"
           :tooltip "right-click: pin / unpin, middle-click: add to / remove from the dock"
           :onrightclick "~/.config/eww/scripts/apps toggle-pin ${id}"
           :onmiddleclick "~/.config/eww/scripts/apps dock-toggle ${id}"

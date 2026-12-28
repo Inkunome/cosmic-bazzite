@@ -99,11 +99,14 @@ monitor_of() { "$dir/screens" map | awk -v o="$1" '$1 == o {print $2}'; }
 show() { ( if rt_open 9 ink-winpill.lock; then flock -w 3 9 || exit 0; fi; show_now ); }
 
 show_now() {
-    local info out ox oy tx tw ty tl xl xr y want mon
+    local info out ox oy tx tw ty tl xl xr y want mon open
     # feature 0017 R-27: in a game no position is looked up and the buttons are taken away once (the record says so to
-    # every process that places them); the first look after the mark is gone places them again (R-28)
+    # every process that places them); the first look after the mark is gone places them again (R-28). The record is
+    # written only once the widget program answers that they are gone: a close that failed is asked again at the next look
     if game_quiet; then
-        [[ $(rt_read "$LAST") == quiet ]] || { eww close winpill-l winpill-r 9>&- >/dev/null 2>&1; rt_write "$LAST" quiet; }
+        [[ $(rt_read "$LAST") == quiet ]] && return
+        eww close winpill-l winpill-r 9>&- >/dev/null 2>&1
+        open=$(timeout 2 eww active-windows 9>&- 2>/dev/null) && ! grep -q '^winpill-[lr]:' <<<"$open" && rt_write "$LAST" quiet
         return
     fi
     # The buttons go on the TOP title bar of the focused window: with groups inside groups (a tabbed group in a tabbed

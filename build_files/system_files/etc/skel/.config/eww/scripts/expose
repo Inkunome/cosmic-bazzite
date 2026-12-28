@@ -132,13 +132,15 @@ case "${1:-refresh}" in
     refresh) capture; eww update expose="$(json)" ;;
     watch)
         # feature 0017 R-27, R-28: no thumbnail while the game mode's mark is there, and one as soon as it is gone, with
-        # or without an event: the loop wakes each second to look
+        # or without an event: the loop looks at the mark each second while it holds a capture back, and only then (R-41);
+        # otherwise it sleeps until the next event
         swaymsg -t subscribe -m '["window","workspace"]' | {
-            due=1 held=0   # due: a capture is owed; held: it was held back for a game
+            due=1 held=0 rest=()   # due: a capture is owed; held: it was held back for a game
             while :; do
-                if game_quiet; then due=1 held=1
-                elif ((due)); then capture </dev/null; due=0 held=0; fi
-                if read -r -t 1 _; then
+                if ((due)); then
+                    if game_quiet; then held=1 rest=(-t 1); else capture </dev/null; due=0 held=0 rest=(); fi
+                fi
+                if read -r "${rest[@]}" _; then
                     # let a burst of events settle (not when held: a long burst would delay the first capture)
                     ((held)) || while read -r -t 0.5 _; do :; done
                     due=1
