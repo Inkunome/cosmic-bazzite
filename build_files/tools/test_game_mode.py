@@ -2388,6 +2388,18 @@ class Machine(Case):
             p.terminate()
             p.wait(10)
 
+    def test_killed_once_the_former_profile_is_back(self):
+        self.script = self.copy({"        self.set(former)\n        return False\n": "        self.set(former)\n        os.abort()\n"})
+        p = self.start()
+        self.focus(GAME)
+        self.until(lambda: (self.kept("power profile") or {}).get("set"), 2)
+        p.terminate()
+        p.wait(10)
+        self.assertEqual((self.profile(), self.kept("power profile") is None), ("balanced", False))
+        self.script = SCRIPT
+        self.assertEqual(self.tool("restore").returncode, 0)
+        self.assertEqual((self.profile(), self.record()), ("balanced", None))
+
     def test_switched_off_after_a_kill_leaves_no_record(self):
         p = self.start()
         self.focus(GAME)

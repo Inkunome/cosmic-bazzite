@@ -883,6 +883,7 @@ class Profile(Part):
         active = self.read()[0]
         if active != self.FAST:     # the former one is a choice too, unless the change may not have been made
             return active != former or value.get("set") is True
+        self.keep(former=former)        # from here on, the former one is this program's doing again
         self.set(former)
         return False
 
