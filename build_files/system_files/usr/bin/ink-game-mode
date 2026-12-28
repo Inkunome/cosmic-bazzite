@@ -896,18 +896,25 @@ class ProfileHold:
     """A profile held through the service of the power profiles, on a connection of its own to the system bus. The service
     ends the hold when that connection closes, whatever ended this program: that takes no right, whereas a change of the
     profile is refused to a program whose session is over (R-37). It also ends it when another profile is chosen, and says
-    so with a signal, which a thread waits for: `lost` is then true and `wake` is called.
+    so with a signal, which a thread waits for: `lost` is then true and `wake` is called. A service that ends takes the
+    hold with it: `gone` is then true, and `there` once the service has started again; `wake` is called for both.
 
-    What is read comes from the bus daemon. Any user may send a signal to this connection, so one counts only with the
-    number that the service gave for this hold and to nobody else; the bus lets no reply through that was not asked for."""
+    What is read comes from the bus daemon. Any user may send a signal to this connection, and the number of a hold is no
+    secret (the service writes it in its log): a signal counts only with its sender, which the bus daemon writes itself.
+    The bus lets no reply through that was not asked for."""
     BUS = "/run/dbus/system_bus_socket"
     DAEMON = ("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
     SERVICE = ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles")
-    RULE = "type='signal',sender='net.hadess.PowerProfiles',interface='net.hadess.PowerProfiles',member='ProfileReleased'"
+    RULES = ("type='signal',sender='net.hadess.PowerProfiles',interface='net.hadess.PowerProfiles',member='ProfileReleased'",
+             "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',"
+             "arg0='net.hadess.PowerProfiles'")
     CALL, REPLY, ERROR, SIGNAL = 1, 2, 3, 4
+    MEMBER, SENDER = 3, 7       # header fields
 
     def __init__(self, profile, wake):
         self.wake, self.lost, self.ended, self.serial = wake, False, False, 0
+        self.gone = self.there = False
+        self.deadline = time.monotonic() + PROFILE_TIMEOUT      # for all of what follows, whatever comes meanwhile
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.socket.settimeout(PROFILE_TIMEOUT)
@@ -920,11 +927,14 @@ class ProfileHold:
                 raise Failed("the system bus does not take the connection")
             self.socket.sendall(b"BEGIN\r\n")
             self.call(self.DAEMON, "Hello")
-            self.call(self.DAEMON, "AddMatch", self.RULE)
-            order, body = self.call(self.SERVICE, "HoldProfile", profile, "a game is open", "ink-game-mode")
+            for rule in self.RULES:
+                self.call(self.DAEMON, "AddMatch", rule)
+            order, fields, body = self.call(self.SERVICE, "HoldProfile", profile, "a game is open", "ink-game-mode")
             self.number, = struct.unpack(order + "I", body)
+            self.service = fields.get(self.SENDER)
+            self.deadline = None
             self.socket.settimeout(None)
-        except (OSError, struct.error) as e:
+        except (OSError, struct.error, IndexError) as e:
             self.socket.close()
             raise Failed(f"the profile {profile} cannot be held ({e})") from e
         except Failed:
@@ -957,6 +967,11 @@ class ProfileHold:
     def take(self, size):
         data = b""
         while len(data) < size:
+            if self.deadline is not None:
+                rest = self.deadline - time.monotonic()
+                if rest <= 0:
+                    raise TimeoutError("no answer in time")
+                self.socket.settimeout(rest)
             more = self.socket.recv(size - len(data))
             if not more:
                 raise ConnectionResetError("the connection ended")
@@ -964,22 +979,47 @@ class ProfileHold:
         return data
 
     def receive(self):
-        """(kind, byte order, header fields, body) of the next message."""
-        head = self.take(16)
-        order = "<" if head[:1] == b"l" else ">"
-        _, kind, _, _, size, _, fields = struct.unpack(order + "4B3I", head)
-        if size + fields > SIZE_MAX:
-            raise ConnectionAbortedError("a message is too long")
-        rest = self.take(fields + -fields % 8 + size)
-        return kind, order, rest[:fields], rest[len(rest) - size:]
+        """(kind, byte order, header fields, body) of the next message; one that is too long is dropped."""
+        while True:
+            head = self.take(16)
+            order = "<" if head[:1] == b"l" else ">"
+            _, kind, _, _, size, _, fields = struct.unpack(order + "4B3I", head)
+            left = fields + -fields % 8 + size
+            if left <= SIZE_MAX:
+                rest = self.take(left)
+                return kind, order, self.texts(order, rest[:fields]), rest[left - size:]
+            while left:
+                left -= len(self.take(min(left, 1 << 16)))
+
+    @staticmethod
+    def texts(order, data):
+        """{code: text} of the header fields, up to the first that is of no known type."""
+        found, at = {}, 0
+        while at < len(data):
+            at += -at % 8
+            code, kind = data[at], data[at + 1:at + 4]
+            at += 4
+            if kind == b"\1u\0":
+                at += 4
+                continue
+            if kind == b"\1g\0":
+                size, at = data[at], at + 1
+            elif kind in (b"\1s\0", b"\1o\0"):
+                size, at = struct.unpack_from(order + "I", data, at)[0], at + 4
+            else:
+                break
+            found[code] = data[at:at + size]
+            at += size + 1
+        return found
 
     def call(self, to, member, *values):
-        """Send a call and return the byte order and the body of its reply: one call at a time waits for one."""
+        """Send a call and return the byte order, the header fields and the body of its reply: one call at a time waits
+        for one."""
         self.send(to, member, *values)
         while True:
-            kind, order, _, body = self.receive()
+            kind, order, fields, body = self.receive()
             if kind == self.REPLY:
-                return order, body
+                return order, fields, body
             if kind == self.ERROR:
                 raise Failed(f"{member} was refused")
 
@@ -990,10 +1030,15 @@ class ProfileHold:
                 kind, order, fields, body = self.receive()
                 if kind in (self.REPLY, self.ERROR):
                     return
-                if kind == self.SIGNAL and not self.ended and b"\0ProfileReleased\0" in fields \
-                        and body == struct.pack(order + "I", self.number):
+                if kind != self.SIGNAL or self.ended:
+                    continue
+                said = fields.get(self.SENDER), fields.get(self.MEMBER)
+                if said == (self.service, b"ProfileReleased") and body == struct.pack(order + "I", self.number):
                     break
-        except (OSError, struct.error):
+                if said == (b"org.freedesktop.DBus", b"NameOwnerChanged"):
+                    self.gone, self.there = True, not body.endswith(bytes(5))      # an empty text: no new owner
+                    self.wake()
+        except (OSError, struct.error, IndexError):
             pass
         if not self.ended:
             self.lost = True
@@ -1004,7 +1049,7 @@ class ProfileHold:
         it, or not answer, and the end of the connection ends the hold in every case."""
         self.ended = True
         try:
-            if not self.lost:
+            if not self.lost and not self.gone:
                 self.send(self.SERVICE, "ReleaseProfile", self.number)
                 self.thread.join(PROFILE_TIMEOUT)
             self.socket.shutdown(socket.SHUT_RDWR)      # wakes a thread that still waits
@@ -1054,12 +1099,15 @@ class Profile(Part):
             self.anew(state)
         if value.get("decided") is True:
             return None
-        mains = on_mains()
-        if self.held and not self.held.lost and mains:
+        mains, held = on_mains(), self.held
+        if held and held.gone:
+            say(f"{self.name}: its service ended in the game, and the hold with it: it is held again once the service is back")
+        if held and not held.lost and not held.there and mains:
             return MAINS_EVERY      # a look at a few files of /sys, only while a game is open and the profile held
-        if self.held:       # another one was chosen; or unplugged in the game: the battery is spared, until the next (R-35)
+        if held:
             self.let_go()
-        elif mains:
+        # neither when another one was chosen, nor unplugged in the game: the battery is spared, until the next (R-35)
+        if mains and not (held and held.lost):
             active, offered = self.read()
             former = value.get("former")
             # after a kill, the performance one may be the last hold's, not ended yet, or a choice: held on in both cases

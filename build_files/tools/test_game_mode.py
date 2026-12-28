@@ -27,6 +27,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -486,9 +487,33 @@ class PowerService:
             for number, c in ended.items():
                 self.signal(c, number)
 
-    def signal(self, c, number):
+    OWNER, BUS = ":1.9", "org.freedesktop.DBus"         # the senders of the service's messages and of the bus daemon's
+
+    def signal(self, c, number, sender=OWNER):
         self.put(c, 4, struct.pack("<I", number), (1, "o", "/net/hadess/PowerProfiles"), (2, "s", "net.hadess.PowerProfiles"),
-                 (3, "s", "ProfileReleased"), (8, "g", "u"))
+                 (3, "s", "ProfileReleased"), (7, "s", sender), (8, "g", "u"))
+
+    def owner(self, c, old, new, sender=BUS):
+        body = b""
+        for text in ("net.hadess.PowerProfiles", old, new):
+            body += bytes(-len(body) % 4) + struct.pack("<I", len(text)) + text.encode() + b"\0"
+        self.put(c, 4, body, (1, "o", "/org/freedesktop/DBus"), (2, "s", self.BUS), (3, "s", "NameOwnerChanged"),
+                 (7, "s", sender), (8, "g", "sss"))
+
+    def service_ends(self):
+        with self.lock:
+            ended, self.holds = self.holds, {}
+            self.settle()
+            self.case.play("busctl", by_service=True, absent=True)
+            for c in ended.values():
+                self.owner(c, self.OWNER, "")
+            return list(ended.values())
+
+    def service_starts(self, connections):
+        with self.lock:
+            self.case.play("busctl", by_service=True, absent=None)
+            for c in connections:
+                self.owner(c, "", ":1.12")
 
     @staticmethod
     def put(c, kind, body, *fields):
@@ -568,7 +593,8 @@ class PowerService:
         return self.carry_out(c, serial, found, values)
 
     def carry_out(self, c, serial, found, values):
-        reply = lambda signature="", body=b"": self.put(c, 2, body, (5, "u", serial), *([(8, "g", signature)] if signature else []))
+        reply = lambda signature="", body=b"": self.put(c, 2, body, (5, "u", serial), (7, "s", self.OWNER),
+                                                        *([(8, "g", signature)] if signature else []))
         refuse = lambda: self.put(c, 3, b"", (4, "s", "org.freedesktop.DBus.Error.AccessDenied"), (5, "u", serial))
         if found[6] == "org.freedesktop.DBus":
             if found[3] == "Hello":
@@ -579,6 +605,11 @@ class PowerService:
             return True
         state = self.case.played("busctl")
         time.sleep(state.get("slow", 0))
+        if found[3] in state.get("unanswered", ()):     # other messages come, the reply never
+            end = time.monotonic() + 30
+            while time.monotonic() < end and not select.select([c], [], [], 0.1)[0]:     # until the connection ends
+                self.owner(c, "", "", sender=":1.66")
+            return True
         with self.lock:
             if state.get("absent") or state.get("refuse"):
                 refuse()
@@ -1950,9 +1981,11 @@ class Failure(Case):
         self.assertEqual({line["argv"][1] for line in self.log("busctl")}, {"get-property"})
         service = ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles")
         bus = ("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
-        rule = "type='signal',sender='net.hadess.PowerProfiles',interface='net.hadess.PowerProfiles',member='ProfileReleased'"
-        self.assertEqual(self.power.asked[:4], [
-            (*bus, "Hello"), (*bus, "AddMatch", rule),
+        rules = ("type='signal',sender='net.hadess.PowerProfiles',interface='net.hadess.PowerProfiles',member='ProfileReleased'",
+                 "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',"
+                 "arg0='net.hadess.PowerProfiles'")
+        self.assertEqual(self.power.asked[:5], [
+            (*bus, "Hello"), *((*bus, "AddMatch", rule) for rule in rules),
             (*service, "HoldProfile", "performance", "a game is open", "ink-game-mode"),
             (*service, "ReleaseProfile", 4000000001)])
 
@@ -2746,23 +2779,84 @@ class Machine(Case):
                 self.focus(None)
 
     def test_end_of_a_hold_said_by_another_program(self):
-        """Any program of the machine may send a signal to this one: only the number of the hold counts. And a bus that
-        says anything else ends nothing but the hold."""
+        """Any program of the machine may send a signal to this one, with the number of the hold, which is no secret: only
+        the sender counts, which the bus writes. A message that is too long is dropped; the next one is read."""
         self.start()
         self.focus(GAME)
         self.until(lambda: self.profile() == "performance", 2)
-        c = self.power.connections[-1]
-        for number in (0, 1, 4000000002, 2 ** 32 - 1):
-            self.power.signal(c, number)
-        self.power.put(c, 4, b"", (3, "s", "ProfileReleased"), (8, "g", "u"))
-        self.power.put(c, 4, b"\x01", (3, "s", "ProfileReleased"), (8, "g", "y"))
-        self.quiet(0.5)
+        c, number = self.power.connections[-1], 4000000001
+        for other in (0, 1, number + 1, 2 ** 32 - 1):
+            self.power.signal(c, other)
+        self.power.signal(c, number, sender=":1.66")
+        for old, new in ((":1.9", ""), ("", ":1.66")):
+            self.power.owner(c, old, new, sender=":1.66")
+        service = (3, "s", "ProfileReleased"), (7, "s", self.power.OWNER)
+        self.power.put(c, 4, b"", *service, (8, "g", "u"))
+        self.power.put(c, 4, b"\x01", *service, (8, "g", "y"))
+        # a header field of an unknown type that holds the bytes of a sender: nothing after it is read
+        self.power.put(c, 4, struct.pack("<I", number), (3, "s", "ProfileReleased"), (9, "x", self.power.OWNER))
+        for size in (1 << 20, 3 << 20):
+            self.power.put(c, 4, b"\0" * size, *service, (8, "g", "ay"))
+        self.quiet(1)
         self.assertEqual((self.profile(), self.power.held()), ("performance", 1))
         self.assertIn("former", self.kept("power profile"))
-        c.sendall(struct.pack("<4B3I", 108, 4, 1, 1, 2 ** 31, 1, 2 ** 31))      # a message of 4 GiB
-        self.until(lambda: self.kept("power profile").get("decided"), 2)
-        self.until(lambda: self.profile() == "balanced", 2)
-        self.enter()
+        self.assertEqual(self.journal(), "")
+        self.play("busctl", active="power-saver")       # what comes after all that is still heard
+        self.until(lambda: self.kept("power profile").get("decided"), 5)
+        self.assertEqual(self.power.held(), 1)
+
+    def test_service_started_again_in_a_game(self):
+        """The hold ends with the service, and is asked for again once it is back; a person's choice still counts."""
+        said = "power profile: its service ended in the game"
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.profile() == "performance", 2)
+        for held in (2, 3):
+            connections = self.power.service_ends()
+            self.until(lambda: said in self.journal(), 5)
+            self.assertEqual(self.profile(), "balanced")
+            self.power.service_starts(connections)
+            self.until(lambda: self.profile() == "performance", 5)
+            self.assertEqual(self.power.held(), held)
+        self.assertEqual(self.journal().count(said), 1)
+        self.assertNotIn("cannot be read", self.journal())      # nothing was asked of a service that was not there
+        self.play("busctl", active="power-saver")
+        self.until(lambda: self.kept("power profile").get("decided"), 5)
+        self.quiet(0.5)
+        self.assertEqual((self.profile(), self.power.held()), ("power-saver", 3))
+
+    def descriptors(self, p):
+        """The sockets that a program holds."""
+        folder = f"/proc/{p.pid}/fd"
+        found = []
+        for fd in os.listdir(folder):
+            try:
+                found.append(os.readlink(os.path.join(folder, fd)))
+            except FileNotFoundError:
+                pass
+        return sorted(x for x in found if x.startswith("socket:"))
+
+    def test_service_that_never_answers(self):
+        """The limit is on the whole request, whatever else comes on the connection; the hold ends with the connection when
+        the request that ends it has no answer. No connection is left open, nor closed by chance: the interpreter says so."""
+        self.script = self.copy({"PROFILE_TIMEOUT = 5 ": "PROFILE_TIMEOUT = 1 ", "#!/usr/bin/python3 -I\n": "#!/usr/bin/python3 -IWalways\n"})
+        p = self.start()
+        before = self.descriptors(p)
+        self.play("busctl", unanswered=["HoldProfile"])
+        self.focus(GAME)
+        self.until(lambda: "the profile performance cannot be held" in self.journal(), 8)
+        self.until(lambda: self.descriptors(p) == before, 5)
+        self.play("busctl", unanswered=["ReleaseProfile"])
+        self.until(lambda: self.profile() == "performance", 15)
+        self.focus("firefox")
+        self.until(lambda: self.profile() == "balanced", 10)
+        self.until(lambda: self.record() is None, 5)
+        self.until(lambda: self.descriptors(p) == before, 5)
+        self.play("busctl", unanswered=None, refuse=True)
+        self.focus(GAME)
+        self.until(lambda: "HoldProfile was refused" in self.journal(), 5)
+        self.until(lambda: self.descriptors(p) == before, 5)
+        self.assertNotIn("unclosed <socket", self.journal())
 
     def test_performance_on_mains(self):
         for supplies in ({}, {"AC": {"type": "Mains", "online": "1"}, "BAT0": {"type": "Battery", "status": "Discharging"}},
