@@ -1,0 +1,950 @@
+#!/usr/bin/python3 -I
+"""While you play, adapt the session to the game, and put everything back afterwards (feature 0017).
+
+  ink-game-mode on        switch the game mode on, now and at every login (it is off until you do)
+  ink-game-mode off       switch it off; returns once everything is back as it was
+  ink-game-mode status    off | on | on, in a game
+  ink-game-mode windows   the class or application identifier of each open window, ` (game)` after the recognised ones
+
+A game is a focused window whose class or application identifier is one of Steam's, Proton's or gamescope's, or a line
+of ~/.config/ink/games (one per line, as `ink-game-mode windows` prints it; `#` starts a comment line). In a game every
+keyboard is in English (US); each one gets its own layout back when you leave it.
+
+The unit ink-game-mode.service runs two more commands: `run` follows the window manager and holds the changes, and
+`restore`, after every stop of `run` (a kill included), puts back what the record still holds.
+
+How the lock command has the layouts back before it locks (feature 0017 R-17), with files of the runtime folder:
+  1. it takes a shared flock on `ink-game-mode.locked` (without waiting) and lets the lock program inherit that
+     descriptor: the lock is over when the last process that holds it has ended, however it ended;
+  2. it connects to the socket `ink-game-mode.sock`, sends `release` and a line feed, and waits, for a bounded time, for
+     the answer: `released`, or `failed` when a part could not be put back. It locks in every case.
+Until the flock is free the session is not in a game, for a `run` started meanwhile too.
+"""
+import fcntl
+import json
+import os
+import re
+import selectors
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+
+UNIT = "ink-game-mode.service"
+CHOICE = os.path.expanduser("~/.config/ink/game-mode")      # its presence is the person's choice (R-2, R-3)
+GAMES = os.path.expanduser("~/.config/ink/games")
+LAYOUTS = "/usr/share/X11/xkb/rules/evdev.lst"
+# the files of the runtime folder
+RECORD = "ink-game-mode.record"
+INSTANCE = "ink-game-mode.lock"
+LOCKED = "ink-game-mode.locked"
+SOCKET = "ink-game-mode.sock"
+
+ENGLISH = "English (US)"
+KNOWN_GAME = re.compile(r"steam_proton|gamescope|steam_app_(?:[0-9]+|default)")
+GAMES_LINES = 200
+LOOK_SPAN = 30          # seconds after a focus event in which a window may still receive its class (R-9, R-41)
+LOOK_EVERY = 1
+CALL_TIMEOUT = 3        # seconds given to a request to the window manager
+INPUT_PAUSE = 0.2       # between two looks at the keyboards that input events ask for
+ROUNDS = 3              # times a keyboard is asked for a layout before it is given up
+RETRIES = (1, 2, 4, 8, 16)      # seconds before each new try of what failed; then only the next event tries again
+RESUBSCRIBE = (0, 1, 2)
+SIZE_MAX = 1 << 20      # bytes read of a list or of the record
+LINE_MAX = 16 << 20     # bytes of one event
+
+
+class Failed(Exception):
+    """A part could not be applied or put back; the text says why, for the journal."""
+
+
+# ── what is written for a person ──
+
+def shown(text):
+    """`text`, which another program may have chosen, with each character that could act on a terminal or on a line of
+    the journal replaced by `?`: the control characters, the line separators, and the format characters (they reorder
+    what is read)."""
+    return "".join("?" if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") else c for c in text)
+
+
+SAID = set()
+
+
+def say(text):
+    """One line in the journal (standard error); the same line is written once per game."""
+    if text not in SAID:
+        SAID.add(text)
+        try:
+            os.write(2, f"ink-game-mode: {shown(text)}\n".encode("utf-8", "replace"))
+        except OSError:
+            pass
+
+
+# ── the session's runtime folder (feature 0009 R-53, R-54): the rules of the session's other commands ──
+
+def runtime_folder():
+    """A descriptor of $XDG_RUNTIME_DIR when it is usable: an absolute path whose last part is no `.` or `..`, not a
+    link, a folder of this user that nobody else may write to; None otherwise. There is no other place for the files."""
+    path = os.environ.get("XDG_RUNTIME_DIR", "").rstrip("/")
+    if not os.path.isabs(path) or os.path.basename(path) in (".", ".."):
+        return None
+    try:
+        folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    if private(os.fstat(folder)):
+        return folder
+    os.close(folder)
+    return None
+
+
+def private(st):
+    return st.st_uid == os.getuid() and not st.st_mode & 0o022
+
+
+def runtime_file(folder, name):
+    """A descriptor of the lock file `name`, created private, never through a link; raises OSError when it is not a
+    regular file of this user that nobody else may write to."""
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600, dir_fd=folder)
+    st = os.fstat(fd)
+    if stat.S_ISREG(st.st_mode) and private(st):
+        return fd
+    os.close(fd)
+    raise OSError(f"{name} in the runtime folder is not a private file of this user")
+
+
+def flocked(fd):
+    """True when this call took the exclusive lock of `fd`."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def single(folder, wait=5):
+    """The descriptor whose lock makes this process the only one that changes things, or None after `wait` seconds."""
+    fd = runtime_file(folder, INSTANCE)
+    end = time.monotonic() + wait
+    while not flocked(fd):
+        if time.monotonic() > end:
+            os.close(fd)
+            return None
+        time.sleep(0.05)
+    return fd
+
+
+class Record:
+    """What to put back, a value per part. It is written before the change that it describes and replaced whole, so that
+    a program killed at any moment leaves a record that covers every change it made."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.damaged = False
+        self.parts = {}
+        try:
+            fd = os.open(RECORD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+            with os.fdopen(fd, "rb") as f:
+                st = os.fstat(fd)
+                data = f.read(SIZE_MAX + 1) if stat.S_ISREG(st.st_mode) and private(st) else b""
+        except FileNotFoundError:
+            return
+        except OSError:
+            self.discard()
+            return
+        try:
+            value = json.loads(data) if len(data) <= SIZE_MAX else None
+            self.parts = dict(value["parts"]) if value["version"] == 1 else None
+        except (ValueError, TypeError, KeyError, RecursionError):
+            self.parts = None
+        if self.parts is None:
+            self.discard()
+
+    def discard(self):
+        self.damaged, self.parts = True, {}
+        say("the record of what to put back cannot be read: it is dropped")
+        try:
+            os.unlink(RECORD, dir_fd=self.folder)
+        except OSError:
+            pass
+
+    def get(self, part):
+        return self.parts.get(part)
+
+    def set(self, part, value):
+        self.write({**self.parts, part: value})
+
+    def drop(self, part):
+        if part in self.parts:
+            self.write({k: v for k, v in self.parts.items() if k != part})
+
+    def write(self, parts):
+        try:
+            if parts:
+                new = RECORD + ".tmp"
+                try:
+                    os.unlink(new, dir_fd=self.folder)
+                except FileNotFoundError:
+                    pass
+                fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                             dir_fd=self.folder)
+                with os.fdopen(fd, "w", encoding="ascii") as f:
+                    json.dump({"version": 1, "parts": parts}, f)
+                os.rename(new, RECORD, src_dir_fd=self.folder, dst_dir_fd=self.folder)
+            else:
+                try:
+                    os.unlink(RECORD, dir_fd=self.folder)
+                except FileNotFoundError:
+                    pass
+        except OSError as e:
+            raise Failed(f"the record of what to put back cannot be written ({e.strerror})") from e
+        self.parts = parts
+
+
+# ── the programs it calls: by name, with a list of arguments, never through a shell ──
+
+def call(args, timeout=CALL_TIMEOUT):
+    """(exit status, standard output) of a program; the status is None when it did not start or did not end in time."""
+    try:
+        done = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=timeout, check=False)
+        return done.returncode, done.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None, b""
+
+
+def ask(what):
+    """What the window manager answers to `swaymsg -t WHAT`, or None."""
+    status, out = call(["swaymsg", "-r", "-t", what])
+    if status != 0:
+        return None
+    try:
+        return json.loads(out.decode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        return None
+
+
+def window_manager_gone():
+    """True when the window manager this program was started for has ended: its changes went with it."""
+    path = os.environ.get("SWAYSOCK", "")
+    if not path:
+        return False
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(1)
+        try:
+            s.connect(path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            return True
+        except OSError:
+            return False
+    return False
+
+
+# ── windows and games ──
+
+def windows(tree):
+    """[(identities, focused, connector of its screen)] of the windows of the window manager's tree, in its order. The
+    identities are the application identifier and the class, those that the window has."""
+    out, stack = [], [(tree, "")]
+    while stack:
+        node, screen = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        if node.get("type") == "output":
+            screen = node.get("name") or ""
+        if "pid" in node and node.get("type") in ("con", "floating_con"):
+            more = node.get("window_properties")
+            names = (node.get("app_id"), more.get("class") if isinstance(more, dict) else None)
+            out.append(([n for n in names if isinstance(n, str) and n], node.get("focused") is True, screen))
+        for key in ("floating_nodes", "nodes"):
+            inner = node.get(key)
+            stack += [(n, screen) for n in reversed(inner)] if isinstance(inner, list) else []
+    return out
+
+
+def listed_games():
+    """The lines of ~/.config/ink/games, as text that is only ever compared (R-6, R-11)."""
+    try:
+        fd = os.open(GAMES, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)     # a pipe of that name does not block
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(SIZE_MAX) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+    except OSError:
+        return frozenset()
+    lines = [line.removesuffix(b"\r").decode("utf-8", "surrogateescape") for line in data.split(b"\n")[:GAMES_LINES]]
+    return frozenset(line for line in lines if line and not line.startswith("#"))
+
+
+def is_game(names, listed):
+    return any(KNOWN_GAME.fullmatch(n) or n in listed for n in names)
+
+
+# ── the parts: each one is a pair hold / release ──
+# A part has a `name`, for the journal and the record, and:
+#   wanted(mode)   whether it is to be held now: from mode.in_game (a game has the focus and the session is not locked)
+#                  or mode.games (the screens of the open game windows, one per window)
+#   hold(mode)     apply it, or apply it again after an event: it is called often and does nothing when all is right. It
+#                  writes in the record what to put back BEFORE it changes anything
+#   release()      put back what the record holds for it, then drop it from the record; called often too
+# Both raise Failed (or any exception), or return False, when they could not: the other parts are applied all the same,
+# the journal gets a line that names the part, and it is tried again. `follows_inputs` asks for hold at input events.
+
+class Keyboards:
+    """Every keyboard in English (US). A keyboard that has that layout among several is switched to it by its index;
+    another one gets it as its only layout, and its layouts are put back whole.
+
+    Threat model (core C-11): an identifier is chosen by the device, and the window manager parses the text of its
+    commands. An identifier is therefore sent between double quotes, inside which `;` `,` `[` and `'` are plain
+    characters, and refused when it holds one that is read there (`"`, `\\`, `$`) or that no identifier has.
+
+    The window manager applies the layouts and their variants as two requests, and refuses a pair that does not exist
+    (`us` with `bepo`): the variant is always emptied first, then the layouts are set, then their variants."""
+    name = "keyboards"
+    follows_inputs = True
+    IDENTIFIER = re.compile(r"[0-9]+:[0-9]+:[!#%-\[\]-~]{0,512}")
+    CODE = re.compile(r"[A-Za-z0-9_.-]+")
+
+    def __init__(self, record):
+        self.record = record
+        self.listed = None
+        self.left = set()       # the keyboards left alone until the end of this game
+
+    def wanted(self, mode):
+        return mode.in_game
+
+    # what there is
+
+    def devices(self):
+        """{identifier: [(names of its layouts, index of the active one)]}. Several devices may have one identifier (one
+        keyboard often makes several): the window manager changes them together, so they are one keyboard here."""
+        inputs = ask("get_inputs")
+        if not isinstance(inputs, list):
+            raise Failed("the window manager does not list them")
+        out = {}
+        for d in inputs:
+            if isinstance(d, dict) and d.get("type") == "keyboard" and isinstance(d.get("identifier"), str):
+                names, index = d.get("xkb_layout_names"), d.get("xkb_active_layout_index")
+                names = [n if isinstance(n, str) else "" for n in names] if isinstance(names, list) else []
+                index = index if type(index) is int and 0 <= index < len(names) else None
+                out.setdefault(d["identifier"], []).append((names, index))
+        return out
+
+    def codes(self, names):
+        """(layouts, variants) of the layouts displayed as `names`, as the window manager takes them, or None when the
+        system's list does not name one of them, or names it twice."""
+        if self.listed is None:
+            self.listed = listed_layouts()
+        found = [self.listed.get(n) for n in names]
+        if not found or None in found:
+            return None
+        return ",".join(layout for layout, _ in found), ",".join(variant for _, variant in found)
+
+    def kept(self):
+        """{identifier: {"names", "index", "replaced"}}: what the record says of each keyboard. An index of None is a
+        keyboard that arrived in English (US) during the game: it has no other to go back to."""
+        value = self.record.get(self.name)
+        if not isinstance(value, dict) or not isinstance(value.get("devices"), dict):
+            return {}
+        here = os.environ.get("SWAYSOCK", "")
+        if here and value.get("wm") and value["wm"] != here:
+            return {}       # of another run of the window manager: what it describes ended with it
+        return {ident: d for ident, d in value["devices"].items()
+                if self.IDENTIFIER.fullmatch(ident) and isinstance(d, dict) and isinstance(d.get("names"), list)
+                and all(isinstance(n, str) for n in d["names"]) and (d.get("index") is None or type(d["index"]) is int)}
+
+    def keep(self, kept):
+        self.record.set(self.name, {"wm": os.environ.get("SWAYSOCK", ""), "devices": kept})
+
+    # what is asked for
+
+    def send(self, ident, steps):
+        """Ask for each (setting, value) in turn, up to the first one refused; True when all were accepted. The values
+        are an index or codes of listed_layouts."""
+        return all(call(["swaymsg", "-q", "--", f'input "{ident}" {setting} "{value}"'])[0] == 0
+                   for setting, value in steps)
+
+    @staticmethod
+    def whole(codes):
+        layouts, variants = codes
+        return [("xkb_variant", ""), ("xkb_layout", layouts)] + ([("xkb_variant", variants)] if variants.strip(",") else [])
+
+    def leave(self, ident, why):
+        self.left.add(ident)
+        say(f"keyboards: {ident} is left as it is: {why}")
+
+    # hold and release
+
+    def hold(self, mode):
+        kept = self.kept()
+        entering = not kept
+        for turn in range(ROUNDS + 1):
+            wrong, now = {}, dict(kept)
+            for ident, devices in self.devices().items():
+                if ident in self.left:
+                    continue
+                english = [i is not None and names[i] == ENGLISH for names, i in devices]
+                names, index = devices[english.index(False)] if False in english else devices[0]
+                if ident not in now:
+                    if all(english) and not self.IDENTIFIER.fullmatch(ident):
+                        continue
+                    if not self.IDENTIFIER.fullmatch(ident):
+                        self.leave(ident, "its name cannot be written in a request")
+                        continue
+                    if ENGLISH not in names and not self.codes(names):
+                        self.leave(ident, f"its layout ({', '.join(names) or 'none'}) is not one the system lists")
+                        continue
+                    now[ident] = {"names": names, "index": None if all(english) and not entering else index,
+                                  "replaced": False}
+                if all(english):
+                    continue
+                if ENGLISH in names:
+                    wrong[ident] = [("xkb_switch_layout", names.index(ENGLISH))]
+                elif self.codes(now[ident]["names"]):
+                    wrong[ident] = self.whole(("us", ""))
+                    now[ident] = {**now[ident], "replaced": True}
+                else:
+                    self.leave(ident, "its former layouts could not be put back")
+            if now != kept:
+                self.keep(now)
+                kept = now
+            entering = False        # one plugged in between two turns has arrived, too
+            if not wrong or turn == ROUNDS:
+                break
+            for ident, steps in wrong.items():
+                self.send(ident, steps)     # the next turn sees what came of it
+        for ident in wrong:
+            self.leave(ident, f"it does not take the layout {ENGLISH}")
+        if wrong:
+            self.put_back({ident: kept[ident] for ident in wrong})      # not half changed until the end of the game
+
+    def release(self):
+        self.left.clear()
+        if self.record.get(self.name) is None:
+            return
+        try:
+            still = self.put_back(self.kept())
+        except Failed:
+            if not window_manager_gone():
+                raise
+            still = {}
+        if still:
+            self.keep(still)
+            raise Failed(f"the former layout of {', '.join(sorted(still))} was refused")
+        self.record.drop(self.name)
+
+    def put_back(self, todo):
+        """Give the keyboards of `todo` (entries of the record) what they had; returns the entries that still lack it.
+        Only what differs is asked for: a keyboard that nothing changed may share its state with others (the window
+        manager groups keyboards of one keymap), and a needless request would change them too."""
+        wrong = {}
+        for turn in range(ROUNDS + 1):
+            seen, wrong = self.devices(), {}
+            for ident, former in todo.items():
+                steps = self.missing(ident, former, seen.get(ident))
+                if steps:
+                    wrong[ident] = steps
+            if not wrong or turn == ROUNDS:
+                break
+            for ident, steps in wrong.items():
+                if self.send(ident, steps) and ident not in seen:
+                    todo = {k: v for k, v in todo.items() if k != ident}    # nothing to look at: it was accepted
+        return {ident: todo[ident] for ident in wrong}
+
+    def missing(self, ident, former, devices):
+        """The steps that separate a keyboard from its former state."""
+        whole = self.whole(self.codes(former["names"])) if self.codes(former["names"]) else None
+        if devices is None:
+            # unplugged during the game: the window manager keeps the layout it was given for its next return
+            return whole if former.get("replaced") and whole else []
+        for names, index in devices:
+            if names != former["names"]:
+                if whole is None:
+                    say(f"keyboards: {ident} is left as it is: its former layouts are not ones the system lists")
+                    return []
+                return whole
+            if former["index"] is not None and index != former["index"]:
+                return [("xkb_switch_layout", former["index"])]
+        return []
+
+
+def listed_layouts():
+    """{displayed name: (layout, variant)} from the system's list of keyboard layouts; a name that stands for two
+    layouts is None, since putting it back could give the other one."""
+    try:
+        with open(LAYOUTS, encoding="utf-8", errors="replace") as f:
+            lines = f.read(4 * SIZE_MAX).split("\n")
+    except OSError:
+        return {}
+    out, section = {}, ""
+    for line in lines:
+        words = line.split(None, 1)
+        if line.startswith("!"):
+            section = line[1:].strip()
+        elif len(words) == 2 and section in ("layout", "variant"):
+            code, name = (words[0], ""), words[1].strip()
+            if section == "variant":
+                layout, colon, name = name.partition(": ")
+                code = (layout, words[0]) if colon else ("", "")
+            if Keyboards.CODE.fullmatch(code[0]) and (not code[1] or Keyboards.CODE.fullmatch(code[1])):
+                out[name] = None if name in out else code
+    return out
+
+
+# Every part of the game mode, in the order they are held; they are released in the opposite one.
+PARTS = [Keyboards]
+
+
+# ── the program of the unit ──
+
+class Mode:
+    """Follows the window manager's events and holds or releases the parts. One thread does everything; a second one only
+    waits for the end of the lock."""
+
+    def __init__(self, folder, record):
+        self.folder, self.record = folder, record
+        self.parts = [part(record) for part in PARTS]
+        self.listed = listed_games()
+        self.in_game = False        # a game has the focus and the session is not locked
+        self.games = []             # the screen of each open game window
+        self.recognised = False     # a game has the focus
+        self.focused = None         # the identities of the focused window, None when no window has the focus
+        self.locked = False
+        self.waiting = self.lock_over = False       # a thread waits for the end of the lock; it saw it
+        self.stopping = self.broken = False
+        self.look_from = self.look_at = None
+        self.sync_due = self.input_due = None
+        self.retry_at, self.retries = None, 0
+        self.events, self.buffer = None, b""
+        self.subscribe_at, self.subscribed_at, self.subscribe_tries = 0.0, 0.0, 0
+        self.selector = selectors.DefaultSelector()
+        self.wake_r, self.wake_w = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        self.selector.register(self.wake_r, selectors.EVENT_READ, self.woken)
+        self.server, self.clients = None, {}
+
+    # holding and releasing
+
+    def apply(self, inputs_only=False):
+        """Hold the parts that are wanted now and release the others; each one fails alone (R-36)."""
+        well = True
+        for part in self.parts:
+            if part.wanted(self) and (not inputs_only or part.follows_inputs):
+                well = self.guarded(part, lambda p=part: p.hold(self)) and well
+        for part in reversed(self.parts):
+            if not part.wanted(self) and not inputs_only:
+                well = self.guarded(part, part.release) and well
+        if not well or not inputs_only:
+            self.plan_retry(well)
+        return well
+
+    @staticmethod
+    def guarded(part, action):
+        try:
+            if action() is not False:
+                return True
+            say(f"{part.name}: could not be applied or put back")
+        except Failed as e:
+            say(f"{part.name}: {e}")
+        except Exception as e:      # whatever goes wrong in one part, the others are still applied
+            say(f"{part.name}: {e.__class__.__name__}: {e}")
+        return False
+
+    def plan_retry(self, well):
+        if well:
+            self.retry_at, self.retries = None, 0
+        elif self.retries < len(RETRIES):
+            self.retry_at = time.monotonic() + RETRIES[self.retries]
+            self.retries += 1
+        else:
+            self.retry_at = None
+
+    def sync(self):
+        """Look at the windows, then hold or release."""
+        self.sync_due = None
+        tree = ask("get_tree")
+        if not isinstance(tree, dict):
+            say("the window manager does not list the windows")
+            self.plan_retry(False)      # what is held stays held: nothing says that the game lost the focus
+            return False
+        found = windows(tree)
+        self.games = [screen for names, _, screen in found if is_game(names, self.listed)]
+        self.focused = next((names for names, focused, _ in found if focused), None)
+        self.recognised = self.focused is not None and is_game(self.focused, self.listed)
+        if self.recognised or self.focused is None:
+            self.look_at = None
+        return self.settle()
+
+    def settle(self):
+        was, self.in_game = self.in_game, self.recognised and not self.locked
+        if self.in_game and not was:
+            SAID.clear()
+        return self.apply()
+
+    def release_all(self):
+        """Put everything back, at the end of the program."""
+        for wait in (0.2, 0.5, None):
+            # a list, not a generator: a part that fails must not keep the next ones from being released
+            if all([self.guarded(part, part.release) for part in reversed(self.parts)]):
+                return True
+            if wait:
+                time.sleep(wait)
+        return False
+
+    # the window manager's events
+
+    def subscribe(self):
+        """Start `swaymsg` on the events. The first tick event, which the window manager sends once the subscription
+        holds, starts the first look: a change between that look and the subscription cannot be missed."""
+        self.subscribe_at, self.buffer = None, b""
+        self.subscribed_at = time.monotonic()
+        try:
+            self.events = subprocess.Popen(
+                ["swaymsg", "-r", "-m", "-t", "subscribe", '["window","workspace","input","tick"]'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError:
+            self.lost()
+            return
+        os.set_blocking(self.events.stdout.fileno(), False)
+        self.selector.register(self.events.stdout, selectors.EVENT_READ, self.read_events)
+        self.sync_due = time.monotonic() + 2        # should no tick come
+
+    def unsubscribe(self):
+        if self.events:
+            try:
+                self.selector.unregister(self.events.stdout)
+            except KeyError:
+                pass
+            self.events.stdout.close()
+            self.events.kill()      # its own child, which holds nothing
+            self.events.wait()
+            self.events = None
+
+    def lost(self):
+        """The events ended. The changes are held while a new subscription is tried: putting them back and doing them
+        again would be seen by the game."""
+        self.unsubscribe()
+        if time.monotonic() - self.subscribed_at > 10:
+            self.subscribe_tries = 0
+        if self.subscribe_tries == len(RESUBSCRIBE) or window_manager_gone():
+            say("the window manager sends no events")
+            self.stopping = self.broken = True
+            return
+        self.subscribe_at = time.monotonic() + RESUBSCRIBE[self.subscribe_tries]
+        self.subscribe_tries += 1
+
+    def read_events(self):
+        try:
+            data = os.read(self.events.stdout.fileno(), 1 << 16)
+        except BlockingIOError:
+            return
+        self.buffer += data
+        if not data or len(self.buffer) > LINE_MAX:
+            self.lost()
+            return
+        *lines, self.buffer = self.buffer.split(b"\n")
+        for line in lines:
+            try:
+                event = json.loads(line.decode("utf-8", "replace"))
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(event, dict):
+                self.event(event)
+
+    def event(self, event):
+        now, change = time.monotonic(), event.get("change")
+        if "input" in event:
+            # the changes of this program come back as events too: they find every keyboard right, and ask for nothing
+            if self.in_game and self.input_due is None:
+                self.input_due = now + INPUT_PAUSE
+        elif "container" in event:
+            if change == "focus":
+                self.listed = listed_games()        # R-7
+                self.look_from, self.look_at = now, now + LOOK_EVERY
+                self.retries = 0
+            if change in ("focus", "new", "close", "move"):
+                self.sync_due = now
+        elif "first" in event:
+            if event["first"] is True:
+                self.sync_due = now
+                self.look_from = self.look_at = None        # due() decides once the windows are read
+        elif change in ("focus", "move", "reload"):     # a workspace; a reload gives the keyboards their layouts back
+            self.sync_due = now
+
+    # the entry of the lock command, and the question of `status`
+
+    def listen(self):
+        old = os.umask(0o077)
+        try:
+            try:
+                os.unlink(SOCKET, dir_fd=self.folder)       # left by a program killed: this one holds the lock
+            except FileNotFoundError:
+                pass
+            self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK)
+            self.server.bind(f"/proc/self/fd/{self.folder}/{SOCKET}")
+            self.server.listen(8)
+            self.selector.register(self.server, selectors.EVENT_READ, self.accept)
+        except OSError as e:
+            say(f"the lock command cannot be answered ({e.strerror})")
+        finally:
+            os.umask(old)
+
+    def accept(self):
+        try:
+            client, _ = self.server.accept()
+        except OSError:
+            return
+        client.setblocking(False)
+        _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid != os.getuid() or len(self.clients) >= 16:
+            client.close()
+            return
+        self.clients[client] = [b"", time.monotonic() + 2]
+        self.selector.register(client, selectors.EVENT_READ, lambda: self.read_client(client))
+
+    def read_client(self, client):
+        try:
+            data = client.recv(64)
+        except OSError:
+            data = b""
+        text = self.clients[client][0] = self.clients[client][0] + data
+        if data and b"\n" not in text and len(text) < 64:
+            return
+        answer = None
+        if text == b"release\n":
+            self.locked = True
+            answer = b"released\n" if self.settle() else b"failed\n"
+        elif text == b"status\n":
+            answer = b"in a game\n" if self.in_game else b"on\n"
+        if answer:
+            try:
+                client.send(answer)
+            except OSError:
+                pass
+        self.close_client(client)
+        if text == b"release\n":
+            self.watch_lock()
+
+    def close_client(self, client):
+        self.selector.unregister(client)
+        client.close()
+        del self.clients[client]
+
+    def watch_lock(self):
+        """Learn whether the session is locked, and wait for the end of it on a thread: no look is repeated for it."""
+        if self.waiting:
+            return
+        try:
+            fd = runtime_file(self.folder, LOCKED)
+            self.locked = not flocked(fd)
+        except OSError as e:
+            say(f"the end of the lock cannot be seen ({e})")
+            self.locked = False
+            self.sync_due = time.monotonic()
+            return
+        if self.locked:
+            self.waiting = True
+            threading.Thread(target=self.wait_lock, args=(fd,), daemon=True).start()
+        else:
+            os.close(fd)
+            self.sync_due = time.monotonic()
+
+    def wait_lock(self, fd):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            pass
+        os.close(fd)
+        self.lock_over = True
+        os.write(self.wake_w, b"\0")
+
+    # the loop
+
+    def woken(self):
+        try:
+            os.read(self.wake_r, 4096)
+        except BlockingIOError:
+            pass
+        if self.lock_over:
+            self.lock_over = self.waiting = False
+            self.watch_lock()       # looks again: the session may have been locked anew meanwhile
+
+    def stop(self, *_):
+        self.stopping = True
+
+    def due(self):
+        """Do what its time has come for."""
+        now = time.monotonic()
+        for client, (_, end) in list(self.clients.items()):
+            if now >= end:
+                self.close_client(client)
+        if self.subscribe_at is not None and now >= self.subscribe_at:
+            self.subscribe()
+        if self.look_at is not None and now >= self.look_at:
+            # the last look comes when the span is over, so that a class given in its last second is still seen
+            passed = now - self.look_from
+            self.look_at = None if passed >= LOOK_SPAN else self.look_from + (passed // LOOK_EVERY + 1) * LOOK_EVERY
+            self.sync_due = now
+        if self.retry_at is not None and now >= self.retry_at:
+            self.retry_at = None
+            self.sync_due = now
+        if self.sync_due is not None and now >= self.sync_due:
+            first = self.look_from is None
+            self.input_due = None
+            self.sync()
+            if first:
+                # the window that had the focus before this program: only one with no class yet is waited for
+                self.look_from = now
+                if self.focused == []:
+                    self.look_at = now + LOOK_EVERY
+        elif self.input_due is not None and now >= self.input_due:
+            self.input_due = None
+            if self.in_game:
+                self.apply(inputs_only=True)
+
+    def run(self):
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(number, self.stop)
+        signal.set_wakeup_fd(self.wake_w, warn_on_full_buffer=False)
+        try:
+            self.watch_lock()
+            self.listen()
+            while not self.stopping:
+                self.due()
+                times = [t for t in (self.look_at, self.sync_due, self.input_due, self.retry_at, self.subscribe_at,
+                                     *(end for _, end in self.clients.values())) if t is not None]
+                if self.stopping:
+                    break
+                for key, _ in self.selector.select(max(0, min(times) - time.monotonic()) if times else None):
+                    key.data()
+        finally:
+            self.unsubscribe()
+            back = self.release_all()
+            if self.server:
+                self.server.close()
+                try:
+                    os.unlink(SOCKET, dir_fd=self.folder)
+                except OSError:
+                    pass
+        # an end that nobody asked for is a failure, so that the unit starts the program again, unless the window
+        # manager is gone: there is no session to follow then
+        return 0 if back and (not self.broken or window_manager_gone()) else 1
+
+
+# ── the commands ──
+
+def with_record(action):
+    """Run action(folder, record) as the only process that changes things."""
+    folder = runtime_folder()
+    if folder is None:
+        say("no usable runtime folder: nothing can be recorded, so nothing is changed")
+        return 1
+    try:
+        lock = single(folder)
+    except OSError as e:
+        say(str(e))
+        return 1
+    if lock is None:
+        say("another ink-game-mode is running")
+        return 1
+    try:
+        return action(folder, Record(folder))
+    finally:
+        os.close(lock)
+
+
+def cmd_run():
+    if not os.path.lexists(CHOICE):
+        return cmd_restore()        # not switched on in this home (R-3)
+    return with_record(lambda folder, record: Mode(folder, record).run())
+
+
+def cmd_restore():
+    return with_record(lambda folder, record: 0 if Mode(folder, record).release_all() and not record.damaged else 1)
+
+
+def cmd_on():
+    try:
+        os.makedirs(os.path.dirname(CHOICE), exist_ok=True)
+        with open(CHOICE, "w", encoding="ascii") as f:
+            f.write("on\n")
+    except OSError as e:
+        say(f"the choice cannot be kept in {CHOICE} ({e.strerror})")
+        return 1
+    if call(["systemctl", "--user", "start", UNIT], 60)[0] != 0:
+        say(f"{UNIT} did not start; the choice is kept for the next login")
+        return 1
+    return 0
+
+
+def cmd_off():
+    kept = False
+    try:
+        os.unlink(CHOICE)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        kept = True
+        say(f"the choice cannot be removed from {CHOICE} ({e.strerror})")
+    # the unit's stop ends when its `restore` has; what follows covers a unit that is not there or did not finish
+    stopped = call(["systemctl", "--user", "stop", UNIT], 120)[0] == 0
+    back = cmd_restore() == 0
+    if not back and not stopped:
+        say(f"{UNIT} did not stop")
+    return 0 if back and not kept else 1
+
+
+def cmd_status():
+    if not os.path.lexists(CHOICE):
+        print("off")
+        return 0
+    print("on, in a game" if program_says(b"status\n") == b"in a game\n" else "on")
+    return 0
+
+
+def program_says(request):
+    """The answer of the running program, b"" when there is none."""
+    folder = runtime_folder()
+    if folder is None:
+        return b""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            s.connect(f"/proc/self/fd/{folder}/{SOCKET}")
+            s.sendall(request)
+            return s.recv(64)
+    except OSError:
+        return b""
+    finally:
+        os.close(folder)
+
+
+def cmd_windows():
+    tree = ask("get_tree")
+    if not isinstance(tree, dict):
+        say("the window manager does not list the windows")
+        return 1
+    listed = listed_games()
+    for names, _, _ in windows(tree):
+        # a window that has neither is shown as the session's other lists show it
+        line = shown(names[0] if names else "?") + (" (game)" if is_game(names, listed) else "")
+        sys.stdout.buffer.write(line.encode("utf-8", "replace") + b"\n")
+    sys.stdout.flush()
+    return 0
+
+
+COMMANDS = {"on": cmd_on, "off": cmd_off, "status": cmd_status, "windows": cmd_windows,
+            "run": cmd_run, "restore": cmd_restore}
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in COMMANDS:
+        sys.stderr.write("usage: ink-game-mode on|off|status|windows\n")
+        return 1
+    return COMMANDS[argv[1]]()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
