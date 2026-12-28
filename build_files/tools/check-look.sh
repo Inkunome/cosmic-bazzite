@@ -206,6 +206,9 @@ needs python3 && check eww-build
 step 18 "no shell script of the session evaluates in arithmetic a value of another program's output unchecked (R-46)"
 needs python3 && check arithmetic
 
+step 19 "in a game the polls of notifications and quick settings stop, the privacy indicator does not (feature 0017)"
+needs python3 && check game-pause
+
 if ((skipped)); then
     printf '\nall checks that could run passed; %d skipped (run with --strict to require every tool)\n' "$skipped"
 else

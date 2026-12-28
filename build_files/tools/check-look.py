@@ -24,6 +24,7 @@ reasons on failure.
                                               line that is not listed, or sets a locale other than C or UTF-8; no widget
                                               starts an application that its time limit stops (feature 0009; a
                                               self-test runs first; --strict: nothing pending)
+  check-look.py --root DIR game-pause         in a game the polls of nt and qs stop, priv and the others go on
   check-look.py --root DIR eww-build          the widget program comes from no package repository: built in its own
                                               stage from a pinned commit, a checked digest, the patch, --locked
                                               (a self-test runs first)
@@ -1204,6 +1205,36 @@ def cmd_variables(root):
         exprs += sum(1 for w in walk(f) for t in w[1] if not is_form(t) and t[0] == "expr")
     finish(f"every name read by the {exprs} {{...}} expressions and the ${{...}} interpolations of eww.yuck is defined "
            "(globals, parameters, for variables, EWW_*); every expression has a plausible shape")
+
+
+# ── 19. the polls that stop in a game (feature 0017 R-27, R-29) ──
+GAME_PAUSED = ("nt", "qs")   # the notification list and the quick settings
+GAME_SAFETY = "priv"         # microphone, camera and screen sharing: never stopped by any condition
+
+
+def cmd_game_pause(root):
+    try:
+        forms = [f for f in parse(read(root, EWW + "/eww.yuck")) if is_form(f)]
+    except YuckError as e:
+        err(f"eww.yuck: {e}")
+        finish("")
+    game = [f for f in forms if head(f) == "defvar" and f[1][1][1] == "game"]
+    if len(game) != 1 or len(game[0][1]) != 3 or is_form(game[0][1][2]) or game[0][1][2][:2] != ("sym", "false"):
+        err("eww.yuck: the game mode needs one (defvar game false)")
+    polls = {f[1][1][1]: (head(f), kwargs(f).get("run-while")) for f in forms if head(f) in ("defpoll", "deflisten")}
+    for name in (*GAME_PAUSED, GAME_SAFETY):
+        if polls.get(name, ("",))[0] != "defpoll":
+            err(f"eww.yuck: no defpoll '{name}'")
+    for name, (_, cond) in polls.items():
+        if name == GAME_SAFETY:
+            if cond is not None:
+                err(f"eww.yuck: the privacy indicator {name} must have no :run-while (feature 0017 R-29)")
+        elif name in GAME_PAUSED:
+            if cond is None or is_form(cond) or cond[0] != "expr" or cond[1].strip() != "!game":
+                err(f"eww.yuck: the poll '{name}' must have :run-while {{!game}} (feature 0017 R-27)")
+        elif cond is not None and re.search(r"\bgame\b", cond[1]):
+            err(f"eww.yuck: the poll '{name}' must not stop in a game")
+    finish(f"in a game the polls {', '.join(GAME_PAUSED)} stop, {GAME_SAFETY} and every other one go on")
 
 
 # ── 1. no widget command and no launcher script hands a value to a shell (feature 0009: R-28 to R-31, R-36, R-38) ──
@@ -5166,6 +5197,8 @@ def main():
         cmd_eww_build(root)
     elif a.check == "arithmetic":
         cmd_arithmetic(root)
+    elif a.check == "game-pause":
+        cmd_game_pause(root)
     elif a.check == "png-size":
         cmd_png_size(a.args[0], int(a.args[1]), int(a.args[2]))
     else:
