@@ -554,10 +554,8 @@ def open_windows(timeout=5):
     None when there is no answer: the client could not be started, failed, did not end within `timeout`, gave nothing,
     or gave something that is not UTF-8.
 
-    Nothing is an answer only from eww's main loop: eww 0.6's daemon gives its main loop 100 ms to answer a request and
-    then writes nothing, and its client exits with status 0 and no output (seen on the image's build with the main loop
-    blocked: `active-windows`, `list-windows`, `get`, `state` and `close` all give status 0 and nothing after about
-    125 ms, while `ping` is answered "pong" without the main loop). The session always has a window open (the bar, or
+    A main loop that does not answer within 5 s makes the client fail (build_files/patches/eww-late-answer.patch);
+    ping is answered without the main loop. The session always has a window open (the bar, or
     on a portrait screen the dock), so an empty list is never a real answer."""
     r = run_quiet(["eww-wayland", "active-windows"], timeout=timeout, capture_output=True)
     if r is None or r.returncode != 0:

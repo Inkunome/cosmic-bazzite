@@ -47,6 +47,10 @@
 #                     since plan 0009 T-24 (the mutation survivors of the re-check T-23): a private removal file is kept, a
 #                     file put in the place of the one opened is kept, and the other user's file is one that others may
 #                     write to
+#   late-answer       (finding 0014) every opening of dash, screens, winpill, popopen and wslayout carries --no-daemonize,
+#                     and after an opening whose answer was late `dash` looks for the window for up to 3 s; a close
+#                     answered after 4 s runs no recovery, a close that does not end runs it (DASH=<file> runs the case
+#                     with another copy of dash)
 #   launch-applications (feature 0009 R-57, plan 0009 T-24) `launch` ends at once and leaves each application running in a
 #                     session of its own, outside its caller's process group; the browser falls back to its Flatpak; the
 #                     settings are given the desktop's name they need (LAUNCH=<file> runs the case with another copy)
@@ -338,7 +342,7 @@ pill() {
     rm -f "$tmp/pill.log" "$run/ink-winpill.last"
     PILL_TREE="$tmp/pill-tree.json" PILL_WS="$tmp/pill-ws.json" PILL_LOG="$tmp/pill.log" PATH="$bin:/usr/bin:/bin" \
         XDG_RUNTIME_DIR="$run" bash "$wp/winpill" show </dev/null >/dev/null 2>&1 || true
-    { grep -E '^open winpill-(l|r) ' "$tmp/pill.log" 2>/dev/null || true; } | cut -d' ' -f1-2,5-6 | tr '\n' ';'
+    { grep -E '^--no-daemonize open winpill-(l|r) ' "$tmp/pill.log" 2>/dev/null || true; } | cut -d' ' -f2-3,6-7 | tr '\n' ';'
 }
 want='open winpill-l --pos 356x41;open winpill-r --pos 440x41;'
 for at in '0 0' '2560 1440' '-1920 0' '0 -1080' '-1920 -1080'; do
@@ -657,7 +661,7 @@ dw_reset() {
     mkdir "$WLOCK"
     touch -d '20 seconds ago' "$WLOCK"
 }
-opened() { grep -q '^open launcher-wide --id launcher ' "$dw/eww.log" 2>/dev/null; }
+opened() { grep -q '^--no-daemonize open launcher-wide --id launcher ' "$dw/eww.log" 2>/dev/null; }
 for mode in 664 620 602 666; do
     dw_reset
     echo old >"$REAP"; chmod "$mode" "$REAP"
@@ -714,6 +718,84 @@ for kind in link folder pipe "in use" "another user's"; do
     elif ! opened && [[ $dw_rc != 124 && ! -e $dw/rm.log && -d $WLOCK && $(stat -c '%i %a %s %F' "$REAP") == "$before" && $(stat -c '%a %s' "$dw/target") == "664 4" ]]; then
         ok "a removal file that is $kind: left as it is, its removal not even tried, its target untouched; the left-over lock stays"
     else no "a removal file that is $kind: opened=$(opened && echo yes || echo no), ended with $dw_rc, removals tried [$(cat "$dw/rm.log" 2>/dev/null)], it is now [$(stat -c '%i %a %s %F' "$REAP" 2>&1)], was [$before]"; fi
+done
+
+case_ late-answer
+# R-4: every opening of the five scripts, on every branch, is one that never starts a widget program
+folder="$root/build_files/system_files/etc/skel/.config/eww/scripts"
+for f in dash screens winpill popopen wslayout; do
+    opens=$(grep -v '^[[:space:]]*#' "$folder/$f" | grep -oE '\beww( +--[a-z-]+)* +open(-many)?\b' || true)
+    if [[ -n $opens ]] && ! grep -qv -- '--no-daemonize' <<<"$opens"; then
+        ok "$f: each of its $(wc -l <<<"$opens") openings carries --no-daemonize"
+    else
+        no "$f: openings without --no-daemonize, or none found: [$(tr '\n' ';' <<<"$opens")]"
+    fi
+done
+others=$(grep -rnE '^[^#]*\beww +open(-many)?\b' "$folder" || true)
+if [[ -z $others ]]; then ok "no other script of the session opens a window without it"
+else no "openings that may start a widget program: $others"; fi
+# R-5: `dash open launcher` beside stand-ins; the answer to the opening is late (the command's status 1) and the window
+# is listed only from LISTED_AT seconds after the opening (never when empty)
+la="$tmp/la"
+mkdir -p "$la/s" "$la/bin" "$la/run"
+chmod 0700 "$la/run"
+cp "$DASH" "$la/s/dash"
+for f in apps expose; do printf '%s\n' '#!/bin/sh' ':' >"$la/s/$f"; done
+cp "$dw/s/screens" "$la/s/screens"
+cp "$dw/bin/swaymsg" "$la/bin/swaymsg"
+sed -i "2i echo \"\$*\" >>'$la/swaymsg.log'" "$la/bin/swaymsg"
+cat >"$la/bin/eww" <<EOF
+#!/bin/bash
+echo "\$*" >>'$la/eww.log'
+[[ \$1 == --no-daemonize ]] && shift
+case \$1 in
+    open) echo opened >'$la/opened'; exit "\$OPEN_STATUS" ;;
+    active-windows)
+        [[ -n \$LISTED_AT && -s '$la/opened' ]] || exit 0
+        age=\$((\$(date +%s%3N) - \$(date -r '$la/opened' +%s%3N)))
+        ((age >= LISTED_AT * 1000)) && echo 'launcher: launcher-wide' ;;
+    close) exec sleep "\${CLOSE_SECONDS:-0}" ;;
+esac
+exit 0
+EOF
+chmod 0755 "$la/s/"* "$la/bin/"*
+# late_open STATUS LISTED_AT: `dash open launcher` with that status of the opening; then how long it took (ms), the last binding mode it asked (mode) and how many times it asked for the windows (queries)
+late_open() {
+    local start
+    : >"$la/eww.log"; : >"$la/swaymsg.log"; : >"$la/opened"
+    start=$(date +%s%3N)
+    OPEN_STATUS=$1 LISTED_AT=$2 PATH="$la/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$la/run" \
+        timeout 20 bash "$la/s/dash" open launcher </dev/null >/dev/null 2>&1 || true
+    ms=$(($(date +%s%3N) - start))
+    mode=$(sed -n 's/^-q mode //p' "$la/swaymsg.log" | tail -n1)
+    queries=$(grep -c '^active-windows$' "$la/eww.log" || true)
+}
+late_open 1 1
+if [[ $mode == launcher-pinned ]]; then
+    ok "a late answer, the window listed after 1 s: the launcher's mode entered (after $ms ms)"
+else no "a late answer, the window listed after 1 s: mode [$mode] after $ms ms, $queries queries"; fi
+late_open 1 ''
+if [[ $mode == default ]] && ((ms >= 2000 && ms < 4500)); then
+    ok "a late answer, the window never listed: looked for up to 3 s, then taken for failed (after $ms ms)"
+else no "a late answer, the window never listed: mode [$mode] after $ms ms"; fi
+late_open 0 ''
+if [[ $mode == default && $queries == 1 ]]; then
+    ok "an opening answered in time whose window is not listed: taken for failed at once"
+else no "an opening answered in time, not listed: mode [$mode], $queries queries after $ms ms"; fi
+late_open 0 0
+if [[ $mode == launcher-pinned && $queries == 1 ]]; then ok "an opening answered in time: one query"
+else no "an opening answered in time: mode [$mode], $queries queries"; fi
+# `dash close`: a close that the command itself gives up on (5 s) takes no recovery; only a command that does not end
+printf '%s\n' '#!/bin/sh' "echo ran >>'$la/panic.log'" >"$la/s/panic"
+chmod 0755 "$la/s/panic"
+for seconds in 4 20; do
+    : >"$la/panic.log"
+    CLOSE_SECONDS=$seconds PATH="$la/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$la/run" \
+        timeout 30 bash "$la/s/dash" close </dev/null >/dev/null 2>&1 || true
+    ran=$(grep -c '^ran$' "$la/panic.log" || true)
+    if ((seconds == 4 && ran == 0)); then ok "a close answered after 4 s: no recovery"
+    elif ((seconds == 20 && ran == 1)); then ok "a close whose command does not end: the recovery runs"
+    else no "a close taking $seconds s: the recovery ran $ran times"; fi
 done
 
 case_ launch-applications
@@ -871,6 +953,7 @@ for f in apps screens expose; do printf '%s\n' '#!/bin/sh' "echo \"$f \$*\" >>'$
 cat >"$dr/bin/eww" <<EOF
 #!/bin/bash
 echo "\$*" >>'$dr/eww.log'
+[[ \$1 == --no-daemonize ]] && shift
 case \$1 in
     ping) echo pong ;;
     active-windows) echo 'launcher: launcher-wide' ;;
@@ -943,7 +1026,7 @@ dash_in() {
 did_work() {   # did_work SUBCOMMAND: the eww command that subcommand exists for was asked
     case $1 in
         close) grep -qx 'close dashboard launcher expose' "$dr/eww.log" 2>/dev/null ;;
-        open) grep -qx 'open launcher-wide --id launcher --arg mon=0' "$dr/eww.log" 2>/dev/null ;;
+        open) grep -qx -- '--no-daemonize open launcher-wide --id launcher --arg mon=0' "$dr/eww.log" 2>/dev/null ;;
     esac
 }
 if [[ -e /tmp/ink-dash.lock.d || -L /tmp/ink-dash.lock.d ]]; then
@@ -1175,22 +1258,22 @@ entry() {
     for p in "${places[@]}"; do rm -rf "$p"/ink-*; done
     if ((${#why[@]} == 0)); then echo "$name: ok"; else echo "$name: $(IFS=';'; echo "${why[*]}")"; fi
 }
-w_screens() { grep -q '^open bar --id bar-0 ' "$LOGS/eww" 2>/dev/null; }
-w_pill() { grep -q '^open winpill-r ' "$LOGS/eww" 2>/dev/null; }
+w_screens() { grep -q '^--no-daemonize open bar --id bar-0 ' "$LOGS/eww" 2>/dev/null; }
+w_pill() { grep -q '^--no-daemonize open winpill-r ' "$LOGS/eww" 2>/dev/null; }
 w_hide() { grep -qx 'close winpill-l winpill-r' "$LOGS/eww" 2>/dev/null; }
 w_guard() {   # it watched until it was stopped, and recovered from the mark only when the mark was in the runtime folder
     [[ $rc == 124 ]] || return 1
     if [[ $kind == good ]]; then [[ -e $LOGS/panic ]]; else [[ ! -e $LOGS/panic ]]; fi
 }
 w_game() { [[ $rc == 124 ]] && grep -q -- '-t subscribe' "$LOGS/swaymsg" 2>/dev/null; }
-w_pop() { grep -qx 'open win --arg mon=0' "$LOGS/eww" 2>/dev/null; }
+w_pop() { grep -qx -- '--no-daemonize open win --arg mon=0' "$LOGS/eww" 2>/dev/null; }
 w_caffeine_on() {   # swayidle restarted; the mode is on only where it can be kept
     grep -qx -- '-x swayidle' "$LOGS/pkill" 2>/dev/null || return 1
     if [[ $kind == good ]]; then [[ $(cat "$LOGS/out") == true ]]; else [[ $(cat "$LOGS/out") == false ]]; fi
 }
 w_caffeine_off() { grep -qx -- '-x swayidle' "$LOGS/pkill" 2>/dev/null && [[ $(cat "$LOGS/out") == false ]]; }
 w_ptr_at() { [[ $rc == 0 ]] && { [[ $kind != good ]] || [[ $(cat "$rf/run/ink-ptr" 2>/dev/null) == "3 4" ]]; }; }
-w_pointer() { grep -q '^open ptrprobe --arg mon=0' "$LOGS/eww" 2>/dev/null && ! grep -q forged "$LOGS/out"; }
+w_pointer() { grep -q '^--no-daemonize open ptrprobe --arg mon=0' "$LOGS/eww" 2>/dev/null && ! grep -q forged "$LOGS/out"; }
 w_panic() { grep -qx -- '-q mode default' "$LOGS/swaymsg" 2>/dev/null && grep -qx apply "$LOGS/screens" 2>/dev/null; }
 entry "screens apply" 10 'ink-screens.lock ink-screens.sig ink-eww-monitors ink-eww-monitors.lock' \
     'ink-screens.lock ink-screens.sig ink-eww-monitors ink-eww-monitors.lock' '' w_screens bash "$rf/s/screens" apply
@@ -1247,6 +1330,7 @@ if unshare --user --map-current-user --pid --fork --mount-proc true 2>/dev/null;
 #!/bin/bash
 echo "$*" >>"$EWW_LOG"
 touch "$STATE"
+[[ $1 == --no-daemonize ]] && shift
 case $1 in
     ping) echo pong ;;
     kill) : >"$STATE" ;;

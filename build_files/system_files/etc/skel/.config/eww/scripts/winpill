@@ -141,12 +141,12 @@ show_now() {
     want="$out $xl $xr $y"
     [[ $(rt_read "$LAST") == "$want" ]] && eww active-windows 2>/dev/null | grep -q '^winpill-r:' && return
     mon=$(monitor_of "$out"); [[ -n $mon ]] || return
-    # `eww open` starts a daemon of its own when none answers (while eww restarts): that one would race the real one
+    # nothing is opened while no widget program answers (eww restarts), and an opening never starts one (finding 0014)
     timeout 2 eww ping >/dev/null 2>&1 || return 0
     eww close winpill-l winpill-r 9>&- >/dev/null 2>&1
     rt_remove "$LAST"   # an opening that fails half way must not leave `quiet` as the record of a button on screen
-    eww open winpill-l --arg "mon=$mon" --pos "${xl}x${y}" --size "${BW}x${H}" 9>&- >/dev/null 2>&1 &&
-        eww open winpill-r --arg "mon=$mon" --pos "${xr}x${y}" --size "${BW}x${H}" 9>&- >/dev/null 2>&1 && rt_write "$LAST" "$want"
+    eww --no-daemonize open winpill-l --arg "mon=$mon" --pos "${xl}x${y}" --size "${BW}x${H}" 9>&- >/dev/null 2>&1 &&
+        eww --no-daemonize open winpill-r --arg "mon=$mon" --pos "${xr}x${y}" --size "${BW}x${H}" 9>&- >/dev/null 2>&1 && rt_write "$LAST" "$want"
 }
 
 lowest_free() { local n=1 used; used=$(swaymsg -t get_workspaces -r | jq -r '.[].num'); while grep -qx "$n" <<<"$used"; do n=$((n + 1)); done; echo "$n"; }
