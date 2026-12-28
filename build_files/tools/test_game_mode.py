@@ -9,10 +9,14 @@ folder of stand-ins, so a real `swaymsg` or `systemctl` cannot even be found:
   - `swaymsg` plays a window manager whose windows and keyboards are a file: it parses the text of a command as sway does
     (separators, quotes, variables), refuses a layout with a variant that it does not have, resets the active layout when
     a keymap changes, keeps the layouts given to an identifier for a keyboard plugged in later, and sends events;
-  - `systemctl` plays the unit: `start` runs the program, `stop` ends it, then runs `restore`;
+    A change of a screen is accepted whether the screen takes it or not, as sway answers: only `get_outputs` tells;
+  - `systemctl` plays the unit: `start` runs the program, `stop` ends it, then runs `restore`; and the group of the
+    containers with its two weights;
+  - `makoctl`, `eww` and `busctl` play the notification program, the widget program and the service of the power profiles,
+    each with its state in a file, absent or slow when a test says so;
   - every other program that a script could reach for only writes that it was started.
 Every call is written to a log with its arguments. The copy a test runs differs from the program by the path of the list
-of layouts (a short one), by the name of the variable that holds the window manager's socket, and, in the tests that say
+of layouts (a short one), by the path of the power supplies (none, so on mains), by the name of the variable that holds the window manager's socket, and, in the tests that say
 so, by its delays. Signals are sent only to processes that the tests started.
 
 --script runs the same tests against another copy of the program (used to see them fail on a changed one).
@@ -110,6 +114,18 @@ if "get_inputs" in args:
         out.append({"identifier": k["id"], "name": "x", "type": "keyboard", "xkb_layout_names": names,
                     "xkb_active_layout_index": k["index"], "xkb_active_layout_name": names[k["index"]]})
     print(json.dumps(out, indent=2)); sys.exit(0)
+if "get_outputs" in args:
+    note()
+    out = []
+    for o in state["outputs"]:
+        if o.get("unplugged"): continue
+        if o.get("off"): out.append({"name": o["name"], "type": "output", "active": False, "modes": []}); continue
+        out.append({"name": o["name"], "type": "output", "active": True, "power": o.get("power", True), "scale": 1.0,
+                    "adaptive_sync_status": "enabled" if o["sync"] else "disabled",
+                    "current_mode": dict(zip(("width", "height", "refresh"), o["mode"])),
+                    "modes": [dict(zip(("width", "height", "refresh"), m)) for m in o["modes"]],
+                    **({"features": {"adaptive_sync": o["syncs"], "hdr": False}} if o["syncs"] is not None else {})})
+    print(json.dumps(out, indent=2)); sys.exit(0)
 # a command: what follows the options, joined with spaces
 text = " ".join(a for a in args if a not in ("-r", "--"))
 def commands(text):
@@ -153,6 +169,28 @@ for cmd in commands(text):
     results.append(True)
     if refused(cmd):
         ran[-1] = w + ["REFUSED"]; results[-1] = False; continue
+    if w[0] == "output" and len(w) > 2:
+        todo = w[2:]
+        for o in state["outputs"]:
+            if o["name"] != w[1] and w[1] != "*": continue
+            was = json.dumps(o)
+            rest = list(todo)
+            while rest:
+                sub = rest.pop(0)
+                if sub == "mode":
+                    custom = rest[0] == "--custom" and bool(rest.pop(0))
+                    width, height, rate = re.fullmatch(r"(\d+)x(\d+)@(\d+\.\d+)Hz", rest.pop(0)).groups()
+                    want = [int(width), int(height), round(float(rate) * 1000)]
+                    same = [m for m in o["modes"] if m[:2] == want[:2]]
+                    if not custom:      # the nearest offered rate, or the screen's own choice of a mode
+                        want = min(same, key=lambda m: abs(m[2] - want[2])) if same else o["modes"][0]
+                    if want[2] not in o.get("rejects", []): o["mode"] = want
+                elif sub == "adaptive_sync" and rest[0] in ("on", "off"):
+                    o["sync"] = rest.pop(0) == "on" and not o.get("unsynced", False)
+                else:
+                    ran[-1] = w + ["UNKNOWN"]; results[-1] = False; break
+            if json.dumps(o) != was: event({"change": "unspecified"})
+        continue
     if w[0] != "input" or len(w) != 4:
         results[-1] = False; break
     _, ident, setting, value = w
@@ -193,6 +231,25 @@ with open(ROOT + "/log", "a") as f:
     f.write(json.dumps({"at": time.monotonic(), "prog": "systemctl", "argv": args}) + "\n")
 if os.path.exists(ROOT + "/no-systemctl"):
     sys.exit(1)
+if args[:1] == ["--user"] and args[1:2] in (["show"], ["set-property"]):
+    with open(ROOT + "/weights") as f:
+        weights = json.load(f)
+    time.sleep(weights.get("slow", 0))
+    if weights.get("absent"):
+        sys.exit(1)
+    if args[1:] == ["show", "user.slice", "--property=CPUWeight,IOWeight"]:
+        print("".join(f"{k}={weights[k]}\n" for k in ("CPUWeight", "IOWeight")), end="")
+        sys.exit(0)
+    if args[1:4] != ["set-property", "--runtime", "user.slice"] or len(args) != 6:
+        sys.exit(1)
+    for k, v in (a.split("=", 1) for a in args[4:]):
+        if k not in weights or v and not 1 <= int(v) <= 10000:
+            sys.exit(1)
+        weights[k] = v or "[not set]"
+    with open(ROOT + "/weights.new", "w") as f:
+        json.dump(weights, f)
+    os.replace(ROOT + "/weights.new", ROOT + "/weights")
+    sys.exit(0)
 pidfile = ROOT + "/unit.pid"
 def running():
     with open(os.environ["XDG_RUNTIME_DIR"] + "/ink-game-mode.lock", "a") as f:
@@ -218,13 +275,62 @@ else:
     sys.exit(1)
 '''
 
+# the programs of the desktop: their state is one file each
+FAKE_DESKTOP = r'''#!/usr/bin/python3 -I
+import json, os, sys, time
+ROOT, prog, args = %r, os.path.basename(sys.argv[0]), sys.argv[1:]
+with open(ROOT + "/log", "a") as f:
+    f.write(json.dumps({"at": time.monotonic(), "prog": prog, "argv": args}) + "\n")
+with open(f"{ROOT}/{prog}.state") as f:
+    state = json.load(f)
+if state.get("slow"):
+    time.sleep(state["slow"])
+if state.get("absent"):
+    print("Failed to connect", file=sys.stderr); sys.exit(1)
+def save():
+    with open(f"{ROOT}/{prog}.new{os.getpid()}", "w") as f:
+        json.dump(state, f)
+    os.replace(f"{ROOT}/{prog}.new{os.getpid()}", f"{ROOT}/{prog}.state")
+SERVICE = ["net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles"]
+if prog == "makoctl":
+    if args == ["mode"]:
+        pass
+    elif args[:2] == ["mode", "-a"] and len(args) == 3:
+        state["modes"].append(args[2]); save()          # as the program does: twice when it was there
+    elif args[:2] == ["mode", "-r"] and args[2:] and args[2] in state["modes"]:
+        state["modes"].remove(args[2]); save()
+    else:
+        sys.exit(1)
+    print("\n".join(state["modes"]))
+elif prog == "eww":
+    if args[:1] == ["update"]:
+        if not state.get("deaf"):
+            state["vars"].update(a.split("=", 1) for a in args[1:]); save()
+    elif args[:1] == ["get"]:
+        if args[1] not in state["vars"]:
+            print(f'Variable not found "{args[1]}"', file=sys.stderr); sys.exit(1)
+        print(state["vars"][args[1]])
+    elif args != ["ping"]:
+        sys.exit(1)
+else:
+    if args == ["--json=short", "get-property", *SERVICE, "ActiveProfile", "Profiles"]:
+        print(json.dumps({"type": "s", "data": state["active"]}))
+        print(json.dumps({"type": "aa{sv}", "data": [{"Driver": {"type": "s", "data": "x"}, "Profile": {"type": "s", "data": p}}
+                                                     for p in state["offered"]]}))
+    elif args[:-1] == ["set-property", *SERVICE, "ActiveProfile", "s"] \
+            and args[-1] in state["offered"] and not state.get("refuse"):
+        state["active"] = args[-1]; save()
+    else:
+        sys.exit(1)
+'''
+
 RECORDER = r'''#!/usr/bin/python3 -I
 import json, os, sys, time
 with open(%r + "/log", "a") as f:
     f.write(json.dumps({"at": time.monotonic(), "prog": os.path.basename(sys.argv[0]), "argv": sys.argv[1:]}) + "\n")
 '''
-FOREIGN = ["sh", "bash", "sudo", "pkexec", "run0", "kill", "pkill", "killall", "makoctl", "busctl", "powerprofilesctl", "eww",
-           "eww-wayland", "swaylock", "kanshictl", "notify-send", "distrobox-host-exec", "setxkbmap", "localectl"]
+FOREIGN = ["sh", "bash", "sudo", "pkexec", "run0", "kill", "pkill", "killall", "powerprofilesctl", "eww-wayland",
+           "swaylock", "kanshictl", "notify-send", "distrobox-host-exec", "setxkbmap", "localectl"]
 
 # what the lock command does (the docstring of the program), then becomes a lock program that runs on its own
 LOCK_CLIENT = r'''#!/usr/bin/python3 -I
@@ -250,9 +356,9 @@ os.execv("/usr/bin/python3", ["python3", "-I", "-c", "import os,sys,time\nend=ti
 '''
 
 
-def window(app_id=None, cls=None, focused=False, fullscreen=0, title="t", ident=[100]):
+def window(app_id=None, cls=None, focused=False, fullscreen=0, title="t", number=None, ident=[100]):
     ident[0] += 1
-    node = {"id": ident[0], "type": "con", "pid": 4242, "name": title, "focused": focused, "fullscreen_mode": fullscreen,
+    node = {"id": number or ident[0], "type": "con", "pid": 4242, "name": title, "focused": focused, "fullscreen_mode": fullscreen,
             "app_id": app_id, "nodes": [], "floating_nodes": []}
     if cls is not None or app_id is None:
         node["window_properties"] = {"class": cls} if cls is not None else {}
@@ -263,6 +369,23 @@ def tree(*tiled, floating=(), empty_focus=False):
     return {"type": "root", "nodes": [{"type": "output", "name": "DP-1", "nodes": [
         {"type": "workspace", "name": "1", "focused": empty_focus, "floating_nodes": list(floating),
          "nodes": [{"type": "con", "name": None, "nodes": list(tiled), "floating_nodes": []}]}], "floating_nodes": []}]}
+
+
+def screens(hidden=(), **windows):
+    """A tree of several screens; `hidden` are the windows of the scratchpad."""
+    return {"type": "root", "nodes": [
+        {"type": "output", "name": "__i3", "nodes": [{"type": "workspace", "name": "__i3_scratch", "nodes": [],
+                                                      "floating_nodes": list(hidden)}], "floating_nodes": []},
+        *({"type": "output", "name": name.replace("_", "-"), "floating_nodes": [], "nodes": [
+            {"type": "workspace", "name": name, "nodes": list(inside), "floating_nodes": []}]}
+          for name, inside in windows.items())]}
+
+
+def screen(name="DP-1", rate=60000, sync=False, syncs=True, **more):
+    """A screen of 3440x1440 that offers more rates at another size than at its own."""
+    return {"name": name, "mode": [3440, 1440, rate], "sync": sync, "syncs": syncs,
+            "modes": [[3440, 1440, 59973], [3440, 1440, 60000], [3440, 1440, 239984], [3440, 1440, 143923], [1920, 1080, 360000]],
+            **more}
 
 
 def keyboard(ident, layout="us,fr,fr", variant=",,bepo", index=0, **more):
@@ -291,14 +414,21 @@ class Case(unittest.TestCase):
             self.put(os.path.join(self.bin, name), RECORDER % self.root, 0o755)
         for name in ("log", "events", "journal"):
             self.put(os.path.join(self.root, name), "")
+        for name in ("makoctl", "eww", "busctl"):
+            self.put(os.path.join(self.bin, name), FAKE_DESKTOP % self.root, 0o755)
+        self.play("makoctl", modes=["default"])
+        self.play("eww", vars={"game": "false"})
+        self.play("busctl", active="balanced", offered=["power-saver", "balanced", "performance"])
+        self.weights()
         self.put(os.path.join(self.root, "layouts"), LAYOUT_LIST)
-        self.state = {"tree": tree(empty_focus=True), "keyboards": [], "refuse": []}
+        self.state = {"tree": tree(empty_focus=True), "keyboards": [], "refuse": [], "outputs": [screen()]}
         self.save()
 
     def copy(self, changes=None):
         with open(SCRIPT, encoding="utf-8") as f:
             text = f.read()
         swaps = {'LAYOUTS = "/usr/share/X11/xkb/rules/evdev.lst"': f"LAYOUTS = {self.root + '/layouts'!r}",
+                 'POWER = "/sys/class/power_supply"': f"POWER = {self.root + '/power'!r}",
                  '"SWAYSOCK"': '"TEST_WM_SOCKET"', **self.CHANGES, **(changes or {})}
         for old, new in swaps.items():
             self.assertIn(old, text)
@@ -353,6 +483,10 @@ class Case(unittest.TestCase):
             return json.loads(self.read(os.path.join(self.rt, RECORD)))
         except FileNotFoundError:
             return None
+
+    def kept(self, part="keyboards"):
+        """What the record holds for a part, None when there is nothing to put back."""
+        return ((self.record() or {}).get("parts") or {}).get(part)
 
     def held(self):
         with open(os.path.join(self.rt, INSTANCE), "a") as f:
@@ -409,8 +543,57 @@ class Case(unittest.TestCase):
         lines = [json.loads(line) for line in self.read(os.path.join(self.root, "log")).splitlines()]
         return [line for line in lines if prog is None or line["prog"] == prog]
 
-    def commands(self):
-        return [cmd for line in self.log("swaymsg") for cmd in line.get("ran", [])]
+    def commands(self, kind="input"):
+        return [cmd for line in self.log("swaymsg") for cmd in line.get("ran", []) if kind in (cmd[0], None)]
+
+    # the desktop and the machine
+
+    def play(self, prog, **values):
+        """The state of a program of the desktop, as one step; a value of None removes it."""
+        path = os.path.join(self.root, prog + ".state")
+        old = self.played(prog) if os.path.exists(path) else {}
+        self.put(path + ".test", json.dumps({k: v for k, v in {**old, **values}.items() if v is not None}))
+        os.replace(path + ".test", path)
+
+    def played(self, prog):
+        return json.loads(self.read(os.path.join(self.root, prog + ".state")))
+
+    def weights(self, cpu="[not set]", io="[not set]", **more):
+        self.put(os.path.join(self.root, "weights"), json.dumps({"CPUWeight": cpu, "IOWeight": io, **more}))
+
+    def weighed(self):
+        found = json.loads(self.read(os.path.join(self.root, "weights")))
+        return found["CPUWeight"], found["IOWeight"]
+
+    def supply(self, name, **files):
+        for file, text in files.items():
+            self.put(os.path.join(self.root, "power", name, file), text + "\n")
+
+    def outputs(self):
+        return {o["name"]: o for o in json.loads(self.read(os.path.join(self.root, "state")))["outputs"]}
+
+    def shows(self, name="DP-1"):
+        """(rate, variable refresh) of a screen."""
+        o = self.outputs()[name]
+        return o["mode"][2], o["sync"]
+
+    def set_output(self, name="DP-1", **values):
+        """A change of a screen made by another program, or by a hand on its cable."""
+        self.change(outputs=[{**o, **values} if o["name"] == name else o for o in self.outputs().values()])
+        self.event({"change": "unspecified"})
+
+    def quiet_mark(self):
+        return os.path.lexists(os.path.join(self.rt, "ink-game-mode.quiet"))
+
+    def desk(self):
+        """Everything but the keyboards that the game mode changes."""
+        return {"screen": self.shows(), "modes": self.played("makoctl")["modes"], "game": self.played("eww")["vars"].get("game"),
+                "mark": self.quiet_mark(), "weights": self.weighed(), "profile": self.played("busctl")["active"]}
+
+    BEFORE = {"screen": (60000, False), "modes": ["default"], "game": "false", "mark": False,
+              "weights": ("[not set]", "[not set]"), "profile": "balanced"}
+    PLAYING = {"screen": (239984, True), "modes": ["default", "do-not-disturb"], "game": "true", "mark": True,
+               "weights": ("10", "10"), "profile": "performance"}
 
     # the program
 
@@ -468,7 +651,8 @@ class Setting(Case):
         self.assertEqual(self.active(), {"1:1:A": ("fr", "bepo")})
         self.assertIsNone(self.record())
         self.assertFalse(self.held())
-        self.assertEqual([x["argv"] for x in self.log("systemctl")],
+        self.assertEqual(self.desk(), self.BEFORE)
+        self.assertEqual([x["argv"] for x in self.log("systemctl") if x["argv"][1] in ("start", "stop")],
                          [["--user", "start", "ink-game-mode.service"]] * 2 + [["--user", "stop", "ink-game-mode.service"]])
 
     def test_choice_kept_in_the_home(self):
@@ -500,7 +684,8 @@ class Setting(Case):
         done = self.tool("run")         # even when the unit starts it
         self.assertEqual(done.returncode, 0)
         self.assertEqual(self.active(), {"1:1:A": ("fr", "bepo")})
-        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.commands(None), [])
+        self.assertEqual(self.desk(), self.BEFORE)
         self.assertEqual(self.tool("off").returncode, 0)
 
     def test_status_and_unknown_argument(self):
@@ -620,9 +805,9 @@ class Games(Case):
             self.until(lambda: not self.all_english(), 1)
         self.tool("windows")
         written = json.dumps([line["argv"] for line in self.log()])
-        for part in ("pwned", "exit", "mod", "%s"):
+        for part in ("pwned", "exit", "${mod}", "%s"):
             self.assertNotIn(part, written)
-        self.assertEqual({line["prog"] for line in self.log()}, {"swaymsg"})
+        self.assertLessEqual({line["prog"] for line in self.log()}, {"swaymsg", "systemctl", "makoctl", "eww", "busctl"})
         self.assertNotIn("pwned", self.journal())
 
 
@@ -667,7 +852,7 @@ class Keyboards(Case):
         self.until(self.all_english, 1)
         self.focus("firefox")
         self.until(lambda: self.active() == {"1:1:A": ("fr", "bepo"), "1:2:B": ("fr", "bepo")}, 1)
-        self.until(lambda: self.record() is None, 1)
+        self.until(lambda: self.kept() is None, 1)
         # out of the game a change by hand stays
         self.edit("1:1:A", index=1)
         self.quiet()
@@ -695,7 +880,7 @@ class Keyboards(Case):
         self.quiet(0.5)
         self.focus("firefox")
         self.until(lambda: self.active() == {"1:1:A": ("fr", "bepo"), "0:0:New": ("fr", "bepo")}, 1)
-        self.until(lambda: self.record() is None, 1)
+        self.until(lambda: self.kept() is None, 1)
         self.assertEqual(self.active(), {"1:1:A": ("fr", "bepo"), "0:0:New": ("fr", "bepo")})
         self.assertEqual(len(self.commands()), 2)       # one switch in, one switch out: the new one was asked nothing
 
@@ -716,7 +901,7 @@ class Keyboards(Case):
         self.edit("1:1:A", unplugged=True)
         self.focus("firefox")
         self.until(lambda: self.active()["1:2:B"] == ("fr", "bepo"), 1)     # what it has when it comes back
-        self.until(lambda: self.record() is None, 1)
+        self.until(lambda: self.kept() is None, 1)
 
     def test_each_layout_put_back(self):
         before = [keyboard("1:1:A", index=2), keyboard("1:2:B", "fr", "bepo"), keyboard("1:3:C", index=0), keyboard("1:5:Z", index=1),
@@ -730,7 +915,7 @@ class Keyboards(Case):
         self.enter()
         self.focus(None)        # an empty workspace is no game
         self.until(lambda: self.keyboards() == before, 1)
-        self.until(lambda: self.record() is None, 1)
+        self.until(lambda: self.kept() is None, 1)
         self.assertNotIn("NO SUCH KEYMAP", json.dumps(self.commands()))
 
     def test_devices_of_one_identifier(self):
@@ -878,6 +1063,23 @@ class Lock(Case):
         self.quiet()
         self.assertEqual(self.keyboards(), self.before)
 
+    def test_answer_does_not_wait_for_the_other_parts(self):
+        """With every other program taking 3 s, a call of each under way or not: the lock command waits 0.6 s in all."""
+        for prog in ("makoctl", "eww", "busctl"):
+            self.play(prog, slow=3)
+        self.weights(slow=3)
+        self.start()
+        self.enter()
+        for wait in (0.1, 1.5):
+            self.quiet(wait)
+            begin = time.monotonic()
+            self.assertEqual(self.request(b"release\n"), b"released\n")
+            took = time.monotonic() - begin
+            self.assertEqual(self.keyboards(), self.before)
+            self.assertLess(took, 0.5)
+            self.until(self.all_english, 1)     # nothing holds the lock: the game goes on
+        self.assertEqual({line["prog"] for line in self.log()}, {"swaymsg", "systemctl", "makoctl", "eww", "busctl"})
+
     def test_two_lockers(self):
         self.start()
         self.enter()
@@ -945,20 +1147,82 @@ class Failure(Case):
         self.change(keyboards=self.before)
 
     def test_each_part_fails_alone(self):
-        bad = ('class Bad:\n    name = "bad"\n    follows_inputs = False\n    def __init__(self, record): pass\n'
-               '    def wanted(self, mode): return mode.in_game\n    def hold(self, mode): raise KeyError("x")\n'
-               '    def release(self): raise KeyError("y")\n\n\nPARTS = [Bad, Keyboards, Bad]')
-        self.script = self.copy({"PARTS = [Keyboards]": bad})
+        bad = ('class Bad(Part):\n    name = "bad"\n    def hold(self, state): raise KeyError("x")\n'
+               '    def release(self, final=False): raise KeyError("y")\n\n\nPARTS = [Bad, ')
+        self.script = self.copy({"PARTS = [": bad})
         p = self.start()
         self.focus(GAME)
         self.until(self.all_english, 1)
+        self.until(lambda: self.desk() == self.PLAYING, 3)
+        self.until(lambda: "ink-game-mode: bad: KeyError: 'x'" in self.journal(), 1)
         self.assertEqual(self.journal().count("ink-game-mode: bad: KeyError: 'x'"), 1, self.journal())
         self.focus("firefox")
         self.until(lambda: self.keyboards() == self.before, 1)
         self.enter()
         p.terminate()
-        p.wait(10)
+        self.assertEqual(p.wait(10), 1)
         self.assertEqual(self.keyboards(), self.before)
+        self.assertEqual(self.desk(), self.BEFORE)
+
+    def test_every_other_program_absent(self):
+        """Each part whose program is not there says so in one line that names it; the keyboards do not notice."""
+        for prog in ("makoctl", "eww", "busctl"):
+            self.play(prog, absent=True)
+        self.weights(absent=True)
+        self.change(refuse=["get_outputs"])
+        self.start()
+        self.enter()
+        for part in ("notifications", "widgets", "containers", "power profile", "screen"):
+            self.until(lambda: f"ink-game-mode: {part}: " in self.journal(), 2, part)
+        self.quiet(1.2)
+        self.assertEqual(len(self.journal().splitlines()), 5, self.journal())
+        self.focus("firefox")
+        self.until(lambda: self.keyboards() == self.before, 1)
+        self.until(lambda: self.record() is None, 3)
+
+    def test_slow_programs_do_not_delay_the_keyboards(self):
+        for prog in ("makoctl", "eww", "busctl"):
+            self.play(prog, slow=20)
+        self.start()
+        for _ in range(2):
+            self.enter(1)
+            self.focus("firefox")
+            self.until(lambda: self.keyboards() == self.before, 1)
+
+    def test_killed_at_every_call(self):
+        """As test_killed_at_every_request, for the calls of every part: whatever was asked for last, `restore` puts all
+        of it back."""
+        for leaving in (False, True):
+            for nth in range(1, 13):
+                self.change(keyboards=self.before, tree=tree(empty_focus=True))
+                armed = os.path.join(self.root, "armed")
+                self.script = self.copy({
+                    "LINGER = 2 ": "LINGER = 0 ",
+                    "def call(args, timeout=CALL_TIMEOUT, errors=False):\n":
+                    "DONE = []\ndef call(args, timeout=CALL_TIMEOUT, errors=False):\n    out = called(args, timeout, errors)\n"
+                    f"    if os.path.exists({armed!r}):\n        DONE.append(1)\n        if len(DONE) == {nth}:\n"
+                    "            os.kill(os.getpid(), 9)\n    return out\n\n\n"
+                    "def called(args, timeout, errors):\n"})
+                if not leaving:
+                    self.put(armed, "")
+                p = self.start()
+                self.focus(GAME)
+                if leaving:
+                    self.until(lambda: self.desk() == self.PLAYING, 4)
+                    self.put(armed, "")
+                    self.focus("firefox")
+                self.until(lambda: p.poll() is not None or
+                           (self.desk() == self.BEFORE and self.record() is None if leaving else self.desk() == self.PLAYING), 5)
+                self.quiet(0.1)
+                os.unlink(armed)
+                p.kill()
+                p.wait()
+                self.assertEqual(self.tool("restore").returncode, 0, self.journal())
+                calls = len(self.log())
+                self.assertEqual(self.tool("restore").returncode, 0)        # again: nothing is left to do
+                self.assertEqual(len(self.log()), calls)
+                self.assertEqual((self.keyboards(), self.desk()), (self.before, self.BEFORE), (leaving, nth))
+                self.assertIsNone(self.record())
 
     def test_refused_part_is_tried_again(self):
         self.change(refuse=["get_inputs"])
@@ -973,7 +1237,7 @@ class Failure(Case):
         self.assertEqual(self.active()["1:2:B"], ("fr", "bepo"))        # one keyboard refused, the other is back
         self.change(refuse=[])
         self.until(lambda: self.keyboards() == self.before, 5)
-        self.until(lambda: self.record() is None, 1)
+        self.until(lambda: self.kept() is None, 1)
 
     def test_window_manager_absent(self):
         os.unlink(os.path.join(self.bin, "swaymsg"))
@@ -1048,7 +1312,7 @@ class Failure(Case):
                     "    def request(asked):\n": "    def request(asked):\n        out = Keyboards.requested(asked)\n        SENT.append(1)\n"
                     f"        if len(SENT) == {nth + (2 if leaving else 0)} and os.path.exists({armed!r}):\n"
                     "            os.kill(os.getpid(), 9)\n        return out\n\n    @staticmethod\n    def requested(asked):\n",
-                    "PARTS = [Keyboards]": "PARTS = [Keyboards]\nSENT = []"})
+                    "PARTS = [": "SENT = []\nPARTS = ["})
                 if not leaving:
                     self.put(armed, "")
                 p = self.start()
@@ -1085,41 +1349,54 @@ class Failure(Case):
         first, env = listening("wm1")
         p = self.start(env)
         self.enter()
+        self.until(lambda: self.desk() == self.PLAYING, 3)
         p.kill()
         p.wait()
+        # the notification and widget programs end with the session; the service manager may not
+        self.play("makoctl", modes=["default"])
+        self.play("eww", vars={"game": "false"})
         _, env2 = listening("wm2")
         now = self.keyboards()
         self.assertEqual(self.tool("restore", env=env2).returncode, 0)
         self.assertEqual(self.keyboards(), now)     # a new window manager has its own layouts
         self.assertIsNone(self.record())
-        # the window manager ended: nothing is left to put back, and the program ends well
-        self.change(keyboards=self.before, tree=tree(empty_focus=True))
+        self.assertEqual({**self.desk(), "screen": None}, {**self.BEFORE, "screen": None})      # the rest is put back
+        # the window manager ended: nothing of it is left to put back, and the program ends well
+        self.change(keyboards=self.before, tree=tree(empty_focus=True), outputs=[screen()])
         p = self.start(env)
         self.enter()
+        self.until(lambda: self.desk() == self.PLAYING, 3)
         first.close()
         self.change(refuse=["get_", "input"])
         self.event("end")
         self.assertEqual(p.wait(10), 0)
         self.assertIsNone(self.record())
+        self.assertEqual({**self.desk(), "screen": None}, {**self.BEFORE, "screen": None})
 
     def test_no_privileged_call(self):
         self.tool("on")
         self.enter(3)
+        self.until(lambda: self.desk() == self.PLAYING, 3)
         self.focus("firefox")
         self.until(lambda: self.keyboards() == self.before, 1)
         self.tool("windows")
         self.tool("status")
         self.tool("off")
-        self.assertEqual({line["prog"] for line in self.log()}, {"swaymsg", "systemctl"})
+        self.assertEqual({line["prog"] for line in self.log()}, {"swaymsg", "systemctl", "makoctl", "eww", "busctl"})
         self.assertTrue(all(line["argv"][0] == "--user" for line in self.log("systemctl")))
+        # of the one system service it speaks to, nothing but the active profile is changed
+        self.assertEqual({tuple(line["argv"][1:5]) for line in self.log("busctl") if "get-property" not in line["argv"]},
+                         {("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles", "ActiveProfile")})
 
     def test_record_only_in_the_runtime_folder(self):
         def files():
             return {os.path.relpath(os.path.join(d, f), self.root) for top in (self.home, self.rt) for d, _, names in os.walk(top) for f in names}
         self.start()
         self.enter()
-        self.assertEqual(files(), {"home/.config/ink/game-mode"} | {f"rt/{n}" for n in (RECORD, INSTANCE, LOCKED, SOCK)})
-        for name in (RECORD, INSTANCE, LOCKED, SOCK):
+        self.until(lambda: self.desk() == self.PLAYING, 3)
+        names = (RECORD, INSTANCE, LOCKED, SOCK, "ink-game-mode.quiet")
+        self.assertEqual(files(), {"home/.config/ink/game-mode"} | {f"rt/{n}" for n in names})
+        for name in names:
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.rt, name)).st_mode) & 0o077, 0, name)
 
     def test_unusable_runtime_folder(self):
@@ -1143,7 +1420,9 @@ class Failure(Case):
         p = self.start()
         self.focus(GAME)
         self.until(lambda: "record" in self.journal(), 1)
-        self.assertEqual(self.commands(), [])
+        self.quiet()
+        self.assertEqual(self.commands(None), [])
+        self.assertEqual(self.desk(), self.BEFORE)
         os.rmdir(os.path.join(self.rt, RECORD + ".tmp"))
         self.until(self.all_english, 5)
         p.kill()
@@ -1200,7 +1479,7 @@ class Idle(Case):
         self.assertEqual(len(self.log()), calls)
         # a recognised window ends the looks at once
         self.enter()
-        self.quiet(0.5)
+        self.quiet(1.5)
         calls = len(self.log())
         self.quiet(1)
         self.assertEqual(len(self.log()), calls)
@@ -1212,6 +1491,427 @@ class Idle(Case):
         self.quiet(1.8)
         self.change(tree=tree(window(cls=GAME, focused=True)))
         self.until(self.all_english, 1)
+
+
+class Screen(Case):
+    CHANGES = {"CHECK = 2 ": "CHECK = 0.6 ", "SETTLE = 1.5 ": "SETTLE = 0.3 ", "LINGER = 2 ": "LINGER = 0.5 ",
+               "LOOK_BACK = 0.4 ": "LOOK_BACK = 0.1 "}
+    FAST = (239984, True)
+
+    def play_on(self, name="DP-1", seconds=2):
+        self.focus(GAME)
+        self.until(lambda: self.shows(name) == self.FAST, seconds)
+
+    def test_highest_rate_at_the_same_size(self):
+        self.start()
+        self.play_on()
+        self.assertEqual(self.outputs()["DP-1"]["mode"], [3440, 1440, 239984])       # not the 360 Hz of the smaller size
+        self.quiet(1)
+        self.assertEqual(len(self.commands("output")), 1)
+
+    def test_screen_that_needs_nothing(self):
+        custom = {"mode": [3000, 1000, 75000]}      # a size of the person's own, that the screen does not offer
+        for o in (screen(rate=239984, sync=True), screen(syncs=False, **custom), screen(rate=239984, syncs=False)):
+            self.change(outputs=[o], tree=tree(empty_focus=True))
+            p = self.start()
+            self.focus(GAME)
+            self.quiet()
+            self.focus("firefox")
+            self.quiet()
+            self.assertEqual(self.commands("output"), [])
+            p.terminate()
+            self.assertEqual(p.wait(10), 0)
+
+    def test_variable_refresh_only_when_supported(self):
+        self.change(outputs=[screen(syncs=False)])
+        p = self.start()
+        self.focus(GAME)
+        self.until(lambda: self.shows() == (239984, False), 2)
+        self.quiet()
+        p.terminate()
+        p.wait(10)
+        self.change(outputs=[screen(syncs=None)], tree=tree(empty_focus=True))      # one that does not say
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.shows() == (239984, False), 2)
+        self.quiet()
+        self.assertNotIn("adaptive_sync", json.dumps(self.commands("output")))
+        self.assertEqual(self.journal(), "")
+
+    def test_kept_while_the_game_is_open(self):
+        self.start()
+        self.play_on()
+        self.change(tree=tree(window(cls=GAME), window(app_id="firefox", focused=True)))
+        self.event({"change": "focus", "container": {}})
+        self.quiet(1.5)
+        self.assertEqual(self.shows(), self.FAST)
+        self.assertEqual(len(self.commands("output")), 1)
+
+    def test_kept_while_the_game_is_minimised(self):
+        game = window(cls=GAME, focused=True)
+        self.start()
+        self.change(tree=screens(DP_1=[game]))
+        self.event({"change": "focus", "container": {}})
+        self.until(lambda: self.shows() == self.FAST, 2)
+        self.change(tree=screens(hidden=[{**game, "focused": False}], DP_1=[window(app_id="foot", focused=True)]))
+        self.event({"change": "focus", "container": {}})
+        self.quiet(1.5)
+        self.assertEqual(len(self.commands("output")), 1)
+        self.change(tree=screens(DP_1=[window(app_id="foot", focused=True)]))
+        self.event({"change": "close", "container": {}})
+        self.until(lambda: self.shows() == (60000, False), 5)
+
+    def test_put_back_after_the_last_window(self):
+        for former in (screen(rate=59973, sync=True), screen(mode=[3440, 1440, 75000]), screen()):
+            if former == screen():
+                self.script = self.copy({new: old for old, new in self.CHANGES.items()})        # with the real delays
+            self.change(outputs=[former], tree=tree(empty_focus=True))
+            p = self.start()
+            self.play_on()
+            two = tree(window(cls=GAME), window(cls="steam_app_7"), window(app_id="foot", focused=True))
+            self.change(tree=two)
+            self.event({"change": "new", "container": {}}, {"change": "focus", "container": {}})
+            self.quiet(0.3)
+            self.change(tree=tree(window(cls=GAME), window(app_id="foot", focused=True)))
+            self.event({"change": "close", "container": {}})
+            self.quiet(2.5 if former == screen() else 0.8)
+            self.assertEqual(self.shows(), self.FAST)       # one is still open
+            self.change(tree=tree(window(app_id="foot", focused=True)))
+            self.event({"change": "close", "container": {}})
+            self.until(lambda: self.outputs()["DP-1"] == former, 5)
+            self.until(lambda: self.record() is None, 1)
+            p.terminate()
+            self.assertEqual(p.wait(10), 0)
+
+    def test_game_that_opens_another_window(self):
+        """A launcher closes, the game opens: the screen does not go back and forth."""
+        self.start()
+        self.play_on()
+        self.change(tree=tree(empty_focus=True))
+        self.event({"change": "close", "container": {}})
+        self.quiet(0.2)
+        self.focus("steam_app_7")
+        self.quiet(1)
+        self.assertEqual(len(self.commands("output")), 1)
+
+    def test_game_that_opens_while_the_screen_is_put_back(self):
+        self.script = self.copy({"SETTLE = 0.3 ": "SETTLE = 9 ", "LOOK_BACK = 0.1 ": "LOOK_BACK = 0.5 "})
+        self.start()
+        self.play_on()
+        self.quiet(1)
+        self.change(tree=tree(empty_focus=True))
+        self.event({"change": "close", "container": {}})
+        self.until(lambda: self.shows() == (60000, False), 3)
+        self.play_on()
+
+    def test_game_moved_to_another_screen(self):
+        self.change(outputs=[screen(), screen("HDMI-A-1", rate=59973)])
+        self.start()
+        game = window(cls=GAME, focused=True)
+        for first, second in (("DP-1", "HDMI-A-1"), ("HDMI-A-1", "DP-1")) * 2:
+            self.change(tree=screens(**{first.replace("-", "_"): [game]}))
+            self.event({"change": "move", "container": {}})
+            self.until(lambda: self.shows(first) == self.FAST, 2)
+            self.until(lambda: self.shows(second) == (60000 if second == "DP-1" else 59973, False), 5)
+        self.focus("firefox")
+        self.until(lambda: self.shows("HDMI-A-1") == (59973, False) and self.shows() == (60000, False), 5)
+
+    def test_refused_rate_not_asked_again(self):
+        self.change(outputs=[screen(rejects=[239984])])
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: "DP-1 does not take 239.984 Hz" in self.journal(), 3)
+        self.until(lambda: self.shows() == (60000, True), 1)
+        self.quiet(1)
+        fast = lambda: [c for c in self.commands("output") if "3440x1440@239.984Hz" in c]
+        self.assertEqual(len(fast()), 1)
+        for name in ("firefox", GAME):      # focus, reload, plug: not asked again while a game window is open
+            self.change(tree=tree(window(cls=GAME, focused=name == GAME), window(app_id="foot", focused=name != GAME)))
+            self.event({"change": "focus", "container": {}}, {"change": "reload"}, {"change": "unspecified"})
+            self.quiet(1)
+        self.assertEqual((len(fast()), self.shows()), (1, (60000, True)))
+        self.assertEqual(self.journal().count("does not take"), 1)
+        self.focus("firefox")
+        self.until(lambda: self.shows() == (60000, False), 5)
+        self.until(lambda: self.record() is None, 1)
+        self.focus(GAME)
+        self.until(lambda: len(fast()) == 2, 2)
+
+    def test_refused_variable_refresh(self):
+        self.change(outputs=[screen(unsynced=True)])
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: "does not take the variable refresh" in self.journal(), 3)
+        asked = len(self.commands("output"))
+        self.event({"change": "unspecified"})
+        self.quiet(1)
+        self.assertEqual((len(self.commands("output")), self.shows()), (asked, (239984, False)))
+
+    def test_only_rate_and_variable_refresh_are_sent(self):
+        self.change(outputs=[screen(), screen("HDMI-A-1", rate=59973)])
+        p = self.start()
+        self.play_on()
+        self.quiet(0.3)
+        self.set_output(mode=[3440, 1440, 60000], sync=False)
+        self.until(lambda: self.shows() == self.FAST, 3)
+        self.focus("firefox")
+        self.until(lambda: self.shows() == (60000, False), 5)
+        self.play_on()
+        p.terminate()
+        p.wait(10)
+        self.assertEqual(self.shows(), (60000, False))
+        for command in self.commands("output"):
+            self.assertRegex(" ".join(command), r"^output DP-1( mode 3440x1440@\d+\.\d{3}Hz)?( adaptive_sync (on|off))?$")
+
+    def test_size_changed_by_the_person_stays(self):
+        self.start()
+        self.play_on()
+        self.quiet(0.3)
+        self.set_output(mode=[1920, 1080, 360000])
+        self.focus("firefox")
+        self.until(lambda: self.record() is None, 5)
+        self.assertEqual(self.outputs()["DP-1"]["mode"], [1920, 1080, 360000])
+
+    def test_set_again_by_another_program(self):
+        """The screen profile of the person comes back at a reload: held again; again and again: left, and said once."""
+        self.start()
+        self.play_on()
+        self.quiet(0.3)
+        for _ in range(3):
+            self.set_output(mode=[3440, 1440, 60000], sync=False)
+            self.until(lambda: self.shows() == self.FAST, 3)
+            self.quiet(0.3)
+        for _ in range(3):
+            self.set_output(mode=[3440, 1440, 60000], sync=False)
+            self.quiet(1)
+        self.assertEqual(self.shows(), (60000, False))
+        self.assertEqual(len(self.commands("output")), 4)
+        self.assertEqual(self.journal().count("another program"), 1, self.journal())
+
+    def test_set_again_just_after_its_own_change(self):
+        """A screen that took the rate, then lost it to another program within moments, is no screen that refuses."""
+        self.script = self.copy({"CHECK = 0.6 ": "CHECK = 2 ", "LOOK_BACK = 0.1 ": "LOOK_BACK = 1.5 "})
+        self.start()
+        self.play_on()
+        self.quiet(0.5)
+        self.set_output(mode=[3440, 1440, 60000], sync=False)
+        self.until(lambda: self.shows() == self.FAST, 3)
+        self.assertEqual(self.journal(), "")
+
+    def test_reload_that_forgets_the_settings(self):
+        self.start()
+        self.play_on()
+        self.quiet(0.3)
+        self.change(outputs=[screen()])
+        self.event({"change": "reload"})
+        self.until(lambda: self.shows() == self.FAST, 3)
+
+    def test_screen_unplugged_in_the_game(self):
+        self.start()
+        self.play_on()
+        self.quiet(0.3)
+        self.set_output(unplugged=True)
+        self.focus("firefox")
+        self.until(lambda: self.record() is None, 5)
+        self.assertEqual(self.shows(), (60000, False))      # what it has when it comes back
+
+    def test_former_settings_refused(self):
+        p = self.start()
+        self.play_on()
+        self.quiet(0.3)
+        self.set_output(rejects=[60000])
+        self.focus("firefox")
+        self.until(lambda: "the former settings of DP-1 were refused" in self.journal(), 5)
+        asked = len(self.commands("output"))
+        self.quiet(1.5)
+        self.assertEqual(len(self.commands("output")), asked)
+        self.set_output(rejects=[])
+        self.assertEqual(self.record()["parts"]["screen"]["screens"]["DP-1"]["rate"], 60000)
+        p.terminate()       # tried again at the end
+        self.assertEqual(p.wait(10), 0)
+        self.assertEqual((self.shows(), self.record()), ((60000, False), None))
+
+    def test_hostile_names(self):
+        for name in ('DP-1" mode 1x1; exit', "*", "-", "--", "a b", "DP;exit", "DP-1\nexit", "$mod", "é", "D" * 100, ""):
+            self.put(os.path.join(self.root, "journal"), "")
+            self.change(outputs=[screen(name)], tree={"type": "root", "nodes": [
+                {"type": "output", "name": name, "nodes": [window(cls=GAME, focused=True)], "floating_nodes": []}]})
+            p = self.start()
+            self.until(lambda: "ink-game-mode: screen: " in self.journal(), 2, repr(name))
+            p.terminate()
+            p.wait(10)
+            self.assertEqual(self.commands("output"), [])
+            self.assertEqual(len(self.journal().splitlines()), 1)
+        path = os.path.join(self.rt, RECORD)
+        good = {"width": 3440, "height": 1440, "rate": 60000, "listed": True, "sync": False}
+        for entries in ({"*": good}, {'DP-1" exit': good}, {"DP-1": {**good, "rate": "60 exit"}}, {"DP-1": {**good, "width": -1}}, ["DP-1"],
+                        {"DP-1": {**good, "sync": "on; exit"}}, {"DP-1": 3}):
+            self.put(path, json.dumps({"version": 1, "parts": {"screen": {"wm": "", "screens": entries}}}))
+            self.assertEqual(self.tool("restore").returncode, 0)
+            self.assertEqual(self.commands("output"), [])
+
+    def test_killed_and_started_again(self):
+        self.start().kill()
+        p = self.start()
+        self.play_on()
+        p.kill()
+        p.wait()
+        asked = len(self.commands("output"))
+        self.change(refuse=["get_tree"])
+        self.start()            # nothing is put back before it is known that no game is open
+        self.event({"change": "unspecified"})
+        self.quiet(1)
+        self.change(refuse=[])
+        self.quiet(1)           # the game is still open: what it had is the record's, not what is seen now
+        self.assertEqual((self.shows(), len(self.commands("output"))), (self.FAST, asked))
+        self.focus("firefox")
+        self.until(lambda: self.shows() == (60000, False), 5)
+
+
+class Desktop(Case):
+    def modes(self):
+        return self.played("makoctl")["modes"]
+
+    def test_notifications_silenced(self):
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.modes() == ["default", "do-not-disturb"], 2)
+        self.focus("steam_app_7")       # another game: once is enough
+        self.quiet()
+        self.assertEqual(self.modes(), ["default", "do-not-disturb"])
+        self.focus("firefox")
+        self.until(lambda: self.modes() == ["default"], 2)
+        self.assertLessEqual({tuple(x["argv"][:2]) for x in self.log("makoctl")}, {("mode",), ("mode", "-a"), ("mode", "-r")})
+
+    def test_silence_added_once_across_a_restart(self):
+        p = self.start()
+        self.focus(GAME)
+        self.until(lambda: "do-not-disturb" in self.modes(), 2)
+        p.kill()
+        p.wait()
+        calls = len(self.log("makoctl"))
+        self.start()
+        self.until(lambda: len(self.log("makoctl")) > calls, 2)
+        self.quiet(0.3)
+        self.assertEqual(self.modes(), ["default", "do-not-disturb"])
+        self.focus("firefox")
+        self.until(lambda: self.modes() == ["default"], 2)
+
+    def test_silence_of_the_person_kept(self):
+        self.play("makoctl", modes=["default", "do-not-disturb"])
+        p = self.start()
+        self.focus(GAME)
+        self.until(lambda: self.desk()["mark"], 2)
+        self.quiet()
+        self.focus("firefox")
+        self.quiet(1)
+        self.assertEqual(self.modes(), ["default", "do-not-disturb"])
+        self.assertEqual([x for x in self.log("makoctl") if len(x["argv"]) > 1], [])
+        # after a kill too: the record says that it was theirs
+        self.focus(GAME)
+        self.until(lambda: self.kept("notifications"), 2)
+        p.kill()
+        p.wait()
+        self.tool("restore")
+        self.assertEqual(self.modes(), ["default", "do-not-disturb"])
+
+    def test_silence_ended_by_the_person_in_the_game(self):
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: "do-not-disturb" in self.modes(), 2)
+        self.quiet(0.3)
+        self.play("makoctl", modes=["default"])
+        self.focus("firefox")
+        self.until(lambda: self.kept("notifications") is None, 2)
+        self.assertEqual((self.modes(), self.journal()), (["default"], ""))
+
+    def test_watchers_paused(self):
+        self.script = self.copy({"REWRITE = 30 ": "REWRITE = 1 "})
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.quiet_mark() and self.played("eww")["vars"]["game"] == "true", 2)
+        st = os.lstat(os.path.join(self.rt, "ink-game-mode.quiet"))
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+        # a widget program started again forgets it
+        for _ in range(3):
+            self.play("eww", vars={"game": "false"})
+            self.until(lambda: self.played("eww")["vars"]["game"] == "true", 3)
+        self.focus("firefox")
+        self.until(lambda: not self.quiet_mark(), 3)
+        self.quiet()
+        calls = len(self.log("eww"))
+        self.quiet(1.5)
+        self.assertEqual(len(self.log("eww")), calls)       # written again in a game only
+
+    def test_mark_of_another_kind_is_replaced(self):
+        target = os.path.join(self.root, "target")
+        self.put(target, "keep")
+        os.symlink(target, os.path.join(self.rt, "ink-game-mode.quiet"))
+        self.change(tree=tree(window(cls=GAME, focused=True)))      # held at once: nothing removed it before
+        self.start()
+        mark = os.path.join(self.rt, "ink-game-mode.quiet")
+        self.until(lambda: os.path.lexists(mark) and stat.S_ISREG(os.lstat(mark).st_mode), 2)
+        self.assertEqual(self.read(target), "keep")
+
+    def test_watchers_resume(self):
+        p = self.start()
+        for leave in (lambda: self.focus("firefox"), lambda: self.focus(None), p.terminate):
+            self.focus(GAME)
+            self.until(lambda: self.quiet_mark() and self.played("eww")["vars"]["game"] == "true", 2)
+            leave()
+            self.until(lambda: not self.quiet_mark() and self.played("eww")["vars"]["game"] == "false", 3)
+        self.assertEqual(p.wait(10), 0)
+
+    def test_mark_left_behind(self):
+        """One that no record explains is removed, or the watchers would stay stopped."""
+        self.put(os.path.join(self.rt, "ink-game-mode.quiet"), "")
+        self.start()
+        self.until(lambda: not self.quiet_mark(), 2)
+
+    def test_widgets_that_do_not_take_the_variable(self):
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.played("eww")["vars"]["game"] == "true", 2)
+        self.play("eww", deaf=True)
+        self.focus("firefox")
+        self.until(lambda: "ink-game-mode: widgets: " in self.journal(), 3)
+        self.play("eww", deaf=None)
+        self.until(lambda: self.played("eww")["vars"]["game"] == "false", 5)
+        self.until(lambda: self.kept("widgets") is None, 1)
+
+    def test_privacy_indicator_not_paused(self):
+        """Nothing but the variable `game` is ever written to the widgets, and the indicator does not read it; that the
+        polls that do are the right ones is a rule of check-look.py (game-pause)."""
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.desk() == self.PLAYING, 3)
+        self.focus("firefox")
+        self.until(lambda: self.desk() == self.BEFORE, 5)
+        self.assertLessEqual({tuple(x["argv"]) for x in self.log("eww")},
+                             {("update", "game=true"), ("update", "game=false"), ("get", "game"), ("ping",)})
+        with open(os.path.join(HERE, "..", "system_files/etc/skel/.config/eww/eww.yuck"), encoding="utf-8") as f:
+            polls = re.findall(r"\(def(?:poll|listen) (\S*priv\S*)([^()]*)", f.read())
+        self.assertTrue(polls)
+        self.assertFalse([name for name, options in polls if "game" in options])
+
+    def test_locked_session(self):
+        """Not in a game while it is locked; the game is still open: its screen and the profile stay."""
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.desk() == self.PLAYING, 3)
+        with open(os.path.join(self.rt, LOCKED), "a") as lock, socket.socket(socket.AF_UNIX) as s:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            folder = os.open(self.rt, os.O_RDONLY)
+            s.connect(f"/proc/self/fd/{folder}/{SOCK}")
+            os.close(folder)
+            s.sendall(b"release\n")
+            self.assertEqual(s.recv(64), b"released\n")
+            locked = {**self.BEFORE, "screen": self.PLAYING["screen"], "profile": "performance"}
+            self.until(lambda: self.desk() == locked, 3)
+            self.quiet(2.5)
+            self.assertEqual(self.desk(), locked)
+        self.until(lambda: self.desk() == self.PLAYING, 3)
 
 
 class Machine(Case):
@@ -1228,6 +1928,117 @@ class Machine(Case):
         p.terminate()
         p.wait(10)
         self.assertIsNone(game.poll())
+
+    def test_container_weights(self):
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.weighed() == ("10", "10"), 2)
+        for x in self.log("systemctl"):
+            if "set-property" in x["argv"]:
+                self.assertEqual(x["argv"][:4], ["--user", "set-property", "--runtime", "user.slice"])
+
+    def test_container_weights_put_back(self):
+        for cpu, io in (("[not set]", "[not set]"), ("50", "[not set]"), ("200", "300")):
+            self.weights(cpu, io)
+            p = self.start()
+            self.focus(GAME)
+            self.until(lambda: self.weighed() == ("10", "10"), 2)
+            self.focus("firefox")
+            self.until(lambda: self.weighed() == (cpu, io), 2)
+            # killed twice: the former ones are the record's
+            for _ in range(2):
+                self.focus(GAME)
+                self.until(lambda: self.weighed() == ("10", "10"), 2)
+                p.kill()
+                p.wait()
+                p = self.start()
+                self.quiet(0.4)
+            p.terminate()
+            p.wait(10)
+            self.assertEqual(self.weighed(), (cpu, io))
+            self.focus(None)
+
+    def profile(self):
+        return self.played("busctl")["active"]
+
+    def test_performance_on_mains(self):
+        for supplies in ({}, {"AC": {"type": "Mains", "online": "1"}, "BAT0": {"type": "Battery", "status": "Discharging"}},
+                         {"mouse": {"type": "Battery", "scope": "Device", "status": "Discharging"}},
+                         {"BAT0": {"type": "Battery", "status": "Full"}}):
+            for name, files in supplies.items():
+                self.supply(name, **files)
+            p = self.start()
+            self.focus(GAME)
+            self.until(lambda: self.profile() == "performance", 2, supplies)
+            p.terminate()
+            p.wait(10)
+            self.assertEqual(self.profile(), "balanced")
+            self.focus(None)
+            shutil.rmtree(os.path.join(self.root, "power"), ignore_errors=True)
+        # not offered, or active already: nothing is asked for
+        for state in ({"offered": ["balanced"]}, {"active": "performance", "offered": ["balanced", "performance"]}):
+            self.play("busctl", **state)
+            self.put(os.path.join(self.root, "log"), "")
+            p = self.start()
+            self.focus(GAME)
+            self.until(lambda: self.log("busctl"), 2)
+            self.quiet(0.3)
+            p.terminate()
+            p.wait(10)
+            self.assertEqual([x for x in self.log("busctl") if "set-property" in x["argv"]], [])
+            self.focus(None)
+
+    def test_profile_put_back_unless_changed(self):
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.profile() == "performance", 2)
+        self.change(tree=tree(window(cls=GAME), window(app_id="foot", focused=True)))
+        self.event({"change": "focus", "container": {}})
+        self.quiet(2.5)
+        self.assertEqual(self.profile(), "performance")     # the game is still open
+        self.focus("firefox")
+        self.until(lambda: self.profile() == "balanced", 5)
+        self.focus(GAME)
+        self.until(lambda: self.profile() == "performance", 2)
+        self.quiet(0.3)
+        self.play("busctl", active="power-saver")
+        self.focus("firefox")
+        self.until(lambda: self.record() is None, 5)
+        self.assertEqual(self.profile(), "power-saver")
+
+    def test_profile_chosen_before_a_restart_kept(self):
+        p = self.start()
+        self.focus(GAME)
+        self.until(lambda: self.profile() == "performance", 2)
+        p.kill()
+        p.wait()
+        self.play("busctl", active="power-saver")
+        self.start()
+        self.quiet(1)
+        self.assertEqual(self.profile(), "power-saver")
+
+    def test_battery_leaves_the_profile(self):
+        self.supply("AC", type="Mains", online="0")
+        self.supply("BAT0", type="Battery", status="Discharging")
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.shows()[1], 2)
+        self.quiet()
+        self.assertEqual((self.profile(), self.log("busctl")), ("balanced", []))
+
+    def test_unplugged_in_the_game(self):
+        self.script = self.copy({"MAINS_EVERY = 10 ": "MAINS_EVERY = 0.3 "})
+        self.supply("AC", type="Mains", online="1")
+        self.supply("BAT0", type="Battery", status="Charging")
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.profile() == "performance", 2)
+        self.supply("AC", online="0")
+        self.supply("BAT0", status="Discharging")
+        self.until(lambda: self.profile() == "balanced", 3)
+        calls = len(self.log("busctl"))
+        self.quiet(1)
+        self.assertEqual(len(self.log("busctl")), calls)
 
 
 if __name__ == "__main__":
