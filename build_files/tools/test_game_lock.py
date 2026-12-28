@@ -440,6 +440,24 @@ class Lock(game.Case):
         self.serve(lambda c: time.sleep(3))
         self.assertLess(self.lock()["after"], 1.0)
 
+    def test_start_that_took_the_whole_second(self):
+        """Nothing is left: the lock starts at once, and the layouts are asked for all the same, without waiting."""
+        asked = []
+        self.serve(lambda c: (asked.append(c.recv(64)), time.sleep(3)))
+        self.before_lock = ["/usr/bin/bash", "-c", '/usr/bin/sleep 2; exec "$1"', "_"]
+        seen = self.lock()
+        self.assertLess(seen["after"], 2.4)
+        self.assertEqual(seen["argv"], self.PLAIN)
+        self.assertEqual(asked, [b"release\n"])
+        self.assertEqual(len(self.said()), 1)
+
+    def test_process_that_was_another_program(self):
+        """`exec ink-lock` in a shell that has been there for a while: the request is the exec, not the start of the shell."""
+        self.before_lock = ["/usr/bin/bash", "-c", '/usr/bin/sleep 5.5; exec "$1"', "_"]
+        seen = self.lock()
+        self.assertIn(f"DP-1:{self.picture}", seen["argv"])
+        self.assertLess(seen["after"], 6.5)
+
     def test_screens_that_are_no_screens(self):
         for answer in ('{"name": 3}', '[3, null, {"active": true}]', "[" * 5000, '"x"', "", '[{"name": "DP-1", "active": true, "make": 3}]'):
             with self.subTest(answer[:40]):
@@ -571,7 +589,10 @@ class Lock(game.Case):
                 self.serve(lambda c: (asked.append(c.recv(64)), c.send(b"released\n")))
                 try:
                     self.assertEqual(self.assert_locks()["held"], [])
-                    self.assertEqual(asked, [b"release\n"])     # the layouts are asked for all the same
+                    self.assertEqual(asked, [b"release-until-closed\n"])    # the layouts are asked for all the same
+                    said = self.said()
+                    self.assertEqual(len(said), 1, said)
+                    self.assertIn("the mark of the lock could not be taken", said[0])
                     self.assertFalse(os.path.exists(elsewhere))
                 finally:
                     self.remove_socket()
@@ -583,7 +604,57 @@ class Lock(game.Case):
         with open(os.path.join(self.rt, game.LOCKED), "a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             self.assert_locks()
-        self.assertEqual(asked, [b"release\n"])
+        self.assertEqual(asked, [b"release-until-closed\n"])
+
+    def test_no_mark_and_the_real_program(self):
+        """The keyboards are not taken again behind the lock, and are once it is over."""
+        path = os.path.join(self.rt, game.LOCKED)
+        self.in_a_game()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        os.mkdir(path)
+        for _ in range(2):
+            seen = self.assert_locks()
+            self.assertEqual([self.layouts_of(k) for k in seen["keyboards"]], [("fr", "bepo"), ("fr", "")])
+            self.assert_locks()         # a second command while the screen is locked
+            self.focus(game.GAME)
+            self.edit("2:2:two", index=1)
+            time.sleep(2.5)             # longer than a client that says nothing is kept
+            self.assertTrue(self.own())
+            self.put(os.path.join(self.root, "unlock"), "")
+            self.wait(self.english, "in the game again", 3)
+            os.unlink(os.path.join(self.root, "unlock"))
+        # the mark can be taken again while such a lock lasts
+        self.assert_locks()
+        os.rmdir(path)
+        self.assertEqual(len(self.assert_locks()["held"]), 1)
+        time.sleep(0.5)
+        self.assertTrue(self.own())
+        self.unlock()
+        self.wait(self.english, "in the game again", 3)
+
+    def test_program_killed_before_the_lock(self):
+        """Nobody listens, and the record says that the keyboards are still in English (US)."""
+        p = self.in_a_game()
+        p.kill()
+        p.wait()
+        self.assert_locks()
+        said = self.said()
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("the game mode has ended without giving the keyboards", said[0])
+        self.assertEqual(self.tool("restore").returncode, 0)
+        self.assert_locks()
+        self.assertEqual(self.said(), [])
+        record = os.path.join(self.rt, game.RECORD)
+        for text in ("", "[" * 5000, "[]", '{"parts": {"keyboards": 3}}', '{"parts": {"power profile": {}}}'):
+            self.put(record, text)
+            self.assert_locks()
+            self.assertEqual(self.said(), [], text[:20])
+        os.unlink(record)
+        os.mkfifo(record)
+        self.assert_locks()
 
     def test_broken_runtime_folder(self):
         asked = []

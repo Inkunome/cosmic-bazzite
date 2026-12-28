@@ -20,7 +20,9 @@ How the lock command has the layouts back before it locks (feature 0017 R-17), w
      descriptor: the lock is over when the last process that holds it has ended, however it ended;
   2. it connects to the socket `ink-game-mode.sock`, sends `release` and a line feed, and waits, for a bounded time, for
      the answer: `released` once the keyboards have their own layouts, or `failed`. It locks in every case.
-Until the flock is free the session is not in a game, for a `run` started meanwhile too.
+Until the flock is free the session is not in a game, for a `run` started meanwhile too. When it cannot take that flock,
+it sends `release-until-closed` instead and lets the lock program inherit the connection: the lock is over when the last
+process that holds it has ended. A `run` started meanwhile does not know of such a lock.
 """
 import collections
 import fcntl
@@ -1287,6 +1289,7 @@ class Mode:
         self.recognised = False     # a game has the focus
         self.focused = None         # the identities of the focused window, None when no window has the focus
         self.locked = False
+        self.tied = set()           # the connections that stand for a lock without a mark: it lasts as long as they do
         self.waiting = self.lock_over = False       # a thread waits for the end of the lock; it saw it
         self.stopping = self.broken = False
         self.look_from = self.look_at = None
@@ -1492,7 +1495,8 @@ class Mode:
         if data and b"\n" not in text and len(text) < 64:
             return
         answer = None
-        if text == b"release\n":
+        locks = text in (b"release\n", b"release-until-closed\n")
+        if locks:
             self.locked = True
             answer = b"released\n" if self.settle() else b"failed\n"
         elif text == b"status\n":
@@ -1502,32 +1506,53 @@ class Mode:
                 client.send(answer)
             except OSError:
                 pass
-        self.close_client(client)
-        if text == b"release\n":
+        if text == b"release-until-closed\n":
+            self.clients[client][1] = None
+            self.tied.add(client)
+            self.selector.modify(client, selectors.EVENT_READ, lambda: self.tied_client(client))
+        else:
+            self.close_client(client)
+        if locks:
             self.watch_lock()
+
+    def tied_client(self, client):
+        """Nothing more is asked on such a connection: what can be read is its end."""
+        try:
+            if client.recv(64):
+                return
+        except BlockingIOError:
+            return
+        except OSError:
+            pass
+        self.close_client(client)
+        self.watch_lock(over=True)
 
     def close_client(self, client):
         self.selector.unregister(client)
         client.close()
         del self.clients[client]
+        self.tied.discard(client)
 
-    def watch_lock(self):
-        """Learn whether the session is locked, and wait for the end of it on a thread: no look is repeated for it."""
+    def watch_lock(self, over=False):
+        """Learn whether the session is locked, and wait for the end of it on a thread: no look is repeated for it. `over`:
+        a lock without a mark has ended."""
         if self.waiting:
             return
         try:
             fd = runtime_file(self.folder, LOCKED)
-            self.locked = not flocked(fd)
         except OSError as e:
-            # only the next change of focus holds the keyboards again: no window gets it while the screen is locked
+            # when nothing else says that a lock is over, only the next change of focus holds the keyboards again: no
+            # window gets it while the screen is locked
             say(f"the end of the lock cannot be seen ({e})")
-            self.locked = False
-            return
-        if self.locked:
+            fd = None
+        marked = fd is not None and not flocked(fd)
+        self.locked = marked or bool(self.tied)
+        if marked:
             self.waiting = True
             threading.Thread(target=self.wait_lock, args=(fd,), daemon=True).start()
-        else:
+        elif fd is not None:
             os.close(fd)
+        if not self.locked and (over or fd is not None):
             self.sync_due = time.monotonic()
 
     def wait_lock(self, fd):
@@ -1557,7 +1582,7 @@ class Mode:
         """Do what its time has come for."""
         now = time.monotonic()
         for client, (_, end) in list(self.clients.items()):
-            if now >= end:
+            if end is not None and now >= end:
                 self.close_client(client)
         if self.subscribe_at is not None and now >= self.subscribe_at:
             self.subscribe()

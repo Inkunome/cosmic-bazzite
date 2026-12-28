@@ -224,7 +224,11 @@ def ask_release(folder, marked, end):
             # no file, or one that nobody listens to; a queue that is full is a program that does not answer
             return None if e.errno in (errno.ENOENT, errno.ECONNREFUSED) else b""
         try:
-            s.sendall(b"release\n")
+            if marked:
+                s.sendall(b"release\n")
+            else:
+                inherited(s.fileno())       # the lock is then over when the lock program has ended, and this with it
+                s.sendall(b"release-until-closed\n")
             while b"\n" not in answer and len(answer) < 64:
                 if not select.select([s], [], [], max(end - time.monotonic(), 0))[0]:
                     break
