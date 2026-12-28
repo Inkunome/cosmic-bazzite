@@ -127,8 +127,8 @@ open_kind() {
     local kind=$1 idx w h
     [[ $kind == launcher || $kind == dashboard || $kind == expose ]] || { echo "usage: dash open launcher|dashboard|expose" >&2; return 1; }
     eww close dashboard launcher expose layoutpop-ptr >/dev/null 2>&1
-    # `eww open` starts a second daemon when the first one does not answer in time (disk stall, busy): that copy then owns
-    # the launcher while every close goes to the other one, and the panel stays stuck. So only start one when none runs.
+    # no opening below may start a widget program (--no-daemonize, finding 0014): a second one takes the launcher while
+    # every close goes to the first. So one is started here, knowingly, and only when none runs.
     if ! timeout 3 eww ping >/dev/null 2>&1; then
         if pgrep -x eww-wayland >/dev/null; then
             sleep 2; timeout 3 eww ping >/dev/null 2>&1 || { swaymsg -q mode default; return 1; }   # busy: try again, never open
@@ -147,12 +147,17 @@ open_kind() {
     digits_only w h || { w=1; h=0; }   # a size that is not digits: the landscape layout
     idx=$("$here/screens" map | awk -v o="$out" '$1 == o {print $2}')
     [[ -n $idx ]] || idx=$(swaymsg -t get_outputs -r | jq -r --arg o "$out" '[.[] | select(.active) | .name] | index($o)')
-    if [[ $kind == expose ]]; then eww update picked=""; "$here/expose" refresh; eww open expose --id expose --arg "mon=$idx"
-    elif ((h > w)); then eww open "$kind-long" --id "$kind" --arg "mon=$idx"
-    elif [[ $kind == dashboard ]] && ((w >= 2560)); then eww open dashboard-xl --id dashboard --arg "mon=$idx"
-    else eww open "$kind-wide" --id "$kind" --arg "mon=$idx"; fi
+    # an opening that failed may only be one whose answer was late: the window is then looked for until `end`, 3 s on
+    local end=0
+    if [[ $kind == expose ]]; then eww update picked=""; "$here/expose" refresh; eww --no-daemonize open expose --id expose --arg "mon=$idx" || end=$((SECONDS + 3))
+    elif ((h > w)); then eww --no-daemonize open "$kind-long" --id "$kind" --arg "mon=$idx" || end=$((SECONDS + 3))
+    elif [[ $kind == dashboard ]] && ((w >= 2560)); then eww --no-daemonize open dashboard-xl --id dashboard --arg "mon=$idx" || end=$((SECONDS + 3))
+    else eww --no-daemonize open "$kind-wide" --id "$kind" --arg "mon=$idx" || end=$((SECONDS + 3)); fi
     # the binding mode only if the panel really opened: a mode without its panel would eat the keyboard
-    if ! eww active-windows 2>/dev/null | grep -q "^$kind:"; then swaymsg -q mode default; return 1; fi
+    until timeout "$((end > SECONDS ? end - SECONDS : 5))" eww active-windows 2>/dev/null | grep -q "^$kind:"; do
+        ((SECONDS < end)) || { swaymsg -q mode default; return 1; }
+        sleep 0.1
+    done
     # the launcher also owns Up, Down and Tab (see the "launcher" mode in the sway config); Return goes to its search field
     if [[ $kind == launcher ]]; then swaymsg -q mode launcher-pinned; else swaymsg -q mode dash; fi
 }

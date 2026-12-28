@@ -1,7 +1,8 @@
 #!/bin/bash
-# Two eww daemons can run at once (an `eww open` that cannot reach the first one starts a second): the new one takes over the
-# socket and holds the launcher, the old one keeps the bar, and nothing can close the launcher any more. `ewwguard watch`
-# (run by sway) looks every 3 s and, when two processes listen on eww's socket for two checks in a row, runs `panic`.
+# Two eww daemons can run at once (an `eww open` without --no-daemonize that cannot connect to the first one starts a
+# second): the new one takes over the socket and holds the launcher, the old one keeps the bar, and nothing can close
+# the launcher any more. `ewwguard watch` (run by sway) looks every 3 s and, when two processes listen on eww's socket
+# for two checks in a row, runs `panic`.
 #
 # It also runs `panic` when the launcher's script leaves its mark (feature 0009 R-50, plan 0009 T-13): eww did not answer
 # the launcher's close within 3 s, and the launcher's script starts no program (R-31), so it leaves an empty file of a
