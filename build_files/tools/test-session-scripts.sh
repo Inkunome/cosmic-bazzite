@@ -37,7 +37,7 @@
 #                     case with another copy of the recovery, to see it fail on the old one); since plan 0009 T-22 also
 #                     with the watcher the child of an orphaned script of eww, which is stopped without it
 #   dash-lock-removal (finding L-3 of the re-check T-12) `dash close` removes a lock of the session's commands left over
-#                     for more than 40 s only while holding the flock of ink-dash.lock.reap in the runtime folder, as
+#                     for more than 45 s only while holding the flock of ink-dash.lock.reap in the runtime folder, as
 #                     the launcher's script does: while the test holds it the left-over lock stays; once free, it is
 #                     removed (DASH=<file> runs the case with another copy of dash)
 #   dash-writable-reap (plan 0009 T-22, finding L-3 of the re-check T-20) `dash open launcher` with a left-over lock and
@@ -640,7 +640,7 @@ DLOCK="$dl/run/ink-dash.lock.d"
 mkdir "$DLOCK"
 touch -d '60 seconds ago' "$DLOCK"
 # run with the locale of the session that runs the test; with LANG=fr_FR.UTF-8 the case also shows that the age of the
-# lock is read whatever the locale's decimal sign (find -mmin +0.67 is refused under such a locale)
+# lock is read whatever the locale's decimal sign (find -mmin +0.75 is refused under such a locale)
 dash_close() { PATH="$dl/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$dl/run" timeout 20 bash "$dl/s/dash" close </dev/null >/dev/null 2>&1 || true; }
 exec 7>>"$dl/run/ink-dash.lock.reap"
 flock 7

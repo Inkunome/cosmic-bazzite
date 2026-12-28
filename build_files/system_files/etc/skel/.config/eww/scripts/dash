@@ -82,15 +82,15 @@ rt_open() {
     return "$r"
 }
 # ── end of the session's runtime folder ──
-# a lock older than 40 s is left over from a command that was killed. The limits of a slow close and a slow opening of a
+# a lock older than 45 s is left over from a command that was killed. The limits of a slow close and a slow opening of a
 # widget program that answers late add up to about 36 s (5 s for each question to it): a younger lock may still be held,
-# and taking it would let two commands open and close at once. The cost of one that is really left over: until it is 40 s
+# and taking it would let two commands open and close at once. The cost of one that is really left over: until it is 45 s
 # old the launcher does not open (a close goes on without the lock, and the recovery key removes it). It is removed only while holding the flock of
 # ink-dash.lock.reap in the runtime folder, which the launcher's script takes for the same removal, so that two commands
 # that judge the same left-over lock cannot both remove it and then both hold it (finding L-3 of plan 0009's re-check
 # T-12); the flock is tried, never waited for, and its descriptor is closed before anything else runs (the file is used
 # only when it is not a link and, if it exists, this user's and private, as in the launcher's script). find reads the
-# fraction of a minute by the locale's decimal sign, and refuses `0.67` under a locale that writes `0,67`: it runs in
+# fraction of a minute by the locale's decimal sign, and refuses `0.75` under a locale that writes `0,75`: it runs in
 # the C locale. These four functions run only through in_runtime, inside the folder it entered, so their paths are
 # relative to it.
 # remove_writable NAME removes a regular file of this user that its group or others may write to: an earlier version of
@@ -110,7 +110,7 @@ remove_writable() {
 remove_left_over() {
     remove_writable ink-dash.lock.reap
     rt_usable ink-dash.lock.reap || return 1
-    { flock -n 9 && [[ -n $(LC_ALL=C find "$LOCK" -maxdepth 0 -mmin +0.67 2>/dev/null) ]] && rmdir "$LOCK"; } 9>>ink-dash.lock.reap 2>/dev/null
+    { flock -n 9 && [[ -n $(LC_ALL=C find "$LOCK" -maxdepth 0 -mmin +0.75 2>/dev/null) ]] && rmdir "$LOCK"; } 9>>ink-dash.lock.reap 2>/dev/null
 }
 # shellcheck disable=SC2329 # run through in_runtime
 take_lock() { mkdir "$LOCK" 2>/dev/null; }

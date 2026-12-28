@@ -716,7 +716,7 @@ DASH_LOCK = "ink-dash.lock.d"
 DASH_REAP = "ink-dash.lock.reap"
 # seconds after which a lock is taken for one left over by a command that was killed: above the limits of a slow close and
 # a slow opening added up; the same age in scripts/dash, which says what it costs
-DASH_LOCK_STALE = 40.2
+DASH_LOCK_STALE = 45.0
 # the mark of a close eww did not answer (feature 0009 R-50, plan 0009 T-13): a literal here and in scripts/ewwguard
 STUCK_MARK = "ink-eww-stuck"
 # the lock of one start at a time, which also holds the generation the last start was made for (cmd_run)
@@ -887,7 +887,7 @@ def take_dash_lock(dfd):
 def close_dash():
     """Close the launcher as `dash close` does, without starting that script: starting a script that a shell interprets
     starts a shell (feature 0009 R-31, Q-19). Wait up to 2 s for the lock that orders the session's open and close
-    commands (take_dash_lock: removing one left over for more than 40 s, closing without it when it stays held or when
+    commands (take_dash_lock: removing one left over for more than 45 s, closing without it when it stays held or when
     there is no usable runtime folder), leave the window manager's launcher mode, then close the three windows within
     6 s. The mode and the window names are literals of this script. A step that fails is passed over and `dash close`'s
     last resort (the `panic` script, a shell script) is not started from here: when eww does not carry out the close within 6 s (close_carried_out), the mark of

@@ -2342,7 +2342,7 @@ class Close(Base):
 
     def test_closing_keeps_the_lock_of_the_session_commands(self):
         """As `dash close`: the close waits up to 2 s for the lock that orders the session's open and close commands,
-        closes without it when it stays held (and leaves it to its holder), removes one left over for more than 40 s,
+        closes without it when it stays held (and leaves it to its holder), removes one left over for more than 45 s,
         and releases the lock it took."""
         e = self.e
         e.app("zqxclose", "Zqxclose")
@@ -2368,7 +2368,7 @@ class Close(Base):
                     os.rmdir(lock)
 
     def test_a_left_over_lock_is_removed_only_by_the_holder_of_its_removal(self):
-        """Finding L-3 of the re-check T-12: two commands that judge the same left-over lock (older than 40 s) could
+        """Finding L-3 of the re-check T-12: two commands that judge the same left-over lock (older than 45 s) could
         both remove it, the second removing the lock the first had just taken, and both hold it. A left-over lock is
         removed only while holding the flock of ink-dash.lock.reap in the runtime folder (which `dash` takes too):
         while another holds it, the close leaves the lock alone, waits its 2 s and closes without it; once it is free,
