@@ -12,6 +12,8 @@ import configparser
 import fcntl
 import json
 import os
+import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -64,8 +66,60 @@ import json, os, sys
 if "get_outputs" in sys.argv:
     if os.path.exists(%r):
         import time; time.sleep(30)
-    print(json.dumps([{"name": "DP-1", "active": True}])); sys.exit(0)
+    print(json.dumps([{"name": n, "active": True} for n in %r])); sys.exit(0)
 os.execv(%r, [%r, *sys.argv[1:]])
+'''
+
+# A disk that stopped answering. The kernel holds the reader of a file system whose server has taken the request and says
+# nothing, and a kill does not end that wait. Run in a mount namespace of its own: DEAF is `lookup` or `read`, the request
+# that the server takes and leaves; after LAST seconds the server ends, which frees whoever is held.
+SILENT_DISK = r'''
+import ctypes, os, struct, sys, time
+WHERE, DEAF, LAST, READY = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
+S_IFDIR, S_IFREG, SIZE = 0o40000, 0o100000, 100000
+fuse = os.open("/dev/fuse", os.O_RDWR)
+libc = ctypes.CDLL(None, use_errno=True)
+options = f"fd={fuse},rootmode={S_IFDIR:o},user_id={os.getuid()},group_id={os.getgid()}"
+if libc.mount(b"silent", WHERE.encode(), b"fuse", 0, options.encode()):
+    sys.exit(f"mount: {os.strerror(ctypes.get_errno())}")
+if os.fork():
+    os.close(fuse)
+    os.execv(sys.argv[5], sys.argv[5:])
+null = os.open("/dev/null", os.O_RDWR)
+for n in (0, 1, 2):
+    os.dup2(null, n)
+def attr(node):
+    mode = S_IFDIR | 0o755 if node == 1 else S_IFREG | 0o644
+    return struct.pack("<6Q3I7I", node, 0 if node == 1 else SIZE, 1, 0, 0, 0, 0, 0, 0, mode, 1, os.getuid(), os.getgid(), 0, 4096, 0)
+end = time.monotonic() + LAST
+os.set_blocking(fuse, False)
+while time.monotonic() < end:
+    try:
+        ask = os.read(fuse, 1 << 20)
+    except BlockingIOError:
+        time.sleep(0.002)
+        continue
+    _, what, number, node = struct.unpack_from("<IIQQ", ask)
+    error, answer = 0, b""
+    if what == 26:                                  # init
+        answer = struct.pack("<4I2H2I2HI7I", 7, 31, 1 << 16, 0, 16, 12, 1 << 16, 1, 0, 0, 0, *[0] * 7)
+    elif what == 1 and DEAF != "lookup":
+        answer = struct.pack("<4Q2I", 2, 0, 0, 0, 0, 0) + attr(2)
+    elif what == 3:                                 # attributes
+        answer = struct.pack("<Q2I", 0, 0, 0) + attr(node)
+    elif what in (14, 27):                          # open
+        answer = struct.pack("<Q2I", 1, 0, 0)
+    elif what in (1, 15):                           # the look-up, or the reading, that is never answered
+        open(READY, "a").write(DEAF)
+        continue
+    elif what in (2, 36, 42):                       # no answer is expected
+        continue
+    elif what not in (18, 25, 29):
+        error = -38
+    try:
+        os.write(fuse, struct.pack("<IiQ", 16 + len(answer), error, number) + answer)
+    except OSError:
+        pass
 '''
 
 
@@ -74,7 +128,10 @@ class Lock(game.Case):
         super().setUp()
         manager = os.path.join(self.root, "window-manager")
         os.rename(os.path.join(self.bin, "swaymsg"), manager)
-        self.put(os.path.join(self.bin, "swaymsg"), SWAYMSG % (os.path.join(self.root, "stuck"), manager, manager), 0o755)
+        self.screens = lambda *names: self.put(os.path.join(self.bin, "swaymsg"), SWAYMSG % (
+            os.path.join(self.root, "stuck"), names, manager, manager), 0o755)
+        self.screens("DP-1")
+        self.before_lock = []       # what the lock command is started through
         self.lock_program = self.lock_copy()
         folder = os.open(self.root, os.O_RDONLY)
         self.addCleanup(os.close, folder)
@@ -118,7 +175,7 @@ class Lock(game.Case):
     def lock(self, env=None):
         """Run ink-lock; returns what the lock program saw, with `after`, the seconds since the request."""
         before, count = time.monotonic(), len(self.locks())
-        done = subprocess.run([self.lock_program], env={**self.env, **(env or {})}, cwd=self.root, stdin=subprocess.DEVNULL,
+        done = subprocess.run([*self.before_lock, self.lock_program], env={**self.env, **(env or {})}, cwd=self.root, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=20)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stderr, "")
@@ -262,9 +319,123 @@ class Lock(game.Case):
         os.mkfifo(config)
         self.assertLess(self.lock()["after"], 1.0)
 
+    PLAIN = ["-f", "--show-keyboard-layout"]
+
+    def test_disk_that_does_not_answer(self):
+        """An image, or the configuration, on a disk whose reader cannot be ended, not even by a kill. The lock starts,
+        and the lock program is given no file of that disk."""
+        disk, ready = os.path.join(self.root, "disk"), os.path.join(self.root, "asked")
+        os.mkdir(disk)
+        self.screens("DP-1", "DP-2")
+        config, more = (os.path.join(self.home, ".config", p) for p in ("sway/config", "ink/sway.d/x.conf"))
+        os.makedirs(os.path.dirname(more))
+        good = ["-i", f"DP-1:{self.picture}", "-s", "fill"]
+        for deaf in ("lookup", "read"):
+            self.before_lock = ["/usr/bin/unshare", "--user", "--map-current-user", "--keep-caps", "--mount",
+                                "/usr/bin/python3", "-I", "-c", SILENT_DISK, disk, deaf, "6", ready]
+            for name, there, wanted in (("an image", f"output DP-1 bg {self.picture} fill\noutput DP-2 bg {disk}/a.png fill\n",
+                                         [] if deaf == "lookup" else good),
+                                        ("the configuration", None, [])):
+                with self.subTest(name, deaf=deaf):
+                    if there:
+                        self.put(config, there)
+                    else:
+                        self.put(config, f"output * bg {self.picture} fill\n")
+                        os.symlink(f"{disk}/x.conf", more)
+                    seen = self.lock()
+                    self.assertTrue(os.path.exists(ready), "nobody asked the disk for anything: the case shows nothing")
+                    self.assertEqual(seen["argv"], [*self.PLAIN, *wanted])
+                    self.assertLess(seen["after"], 1.0)
+                    os.unlink(ready)
+                    os.path.lexists(more) and os.unlink(more)
+
+    def test_every_step_that_fails_still_locks(self):
+        """Whatever fails before the lock program starts, with whatever exception, ends in the plain colour at worst."""
+        steps = {"started": 1, "look_up": 1, "layouts_back": 1, "pictures_in_time": 1, "leave_behind": 1, "options": 1,
+                 "runtime_folder": 1, "mark_locked": 1, "ask_release": 1, "wallpapers": 1, "outputs": 1, "readable": 1}
+        text = self.read(INK_LOCK)
+        for step in steps:
+            for error in ("OSError(5, 'x')", "MemoryError()", "KeyboardInterrupt()", "SystemExit(3)", "UnicodeError()"):
+                with self.subTest(step, error=error):
+                    head = re.search(rf"^def {step}\(.*\):\n", text, re.M)[0]
+                    self.lock_program = self.lock_copy(**{head: f"{head}    raise {error}\n"})
+                    seen = self.lock()
+                    self.assertEqual(seen["argv"][:2], self.PLAIN)
+                    self.assertLess(seen["after"], 1.0)
+
+    def test_no_process_can_be_created(self):
+        self.lock_program = self.lock_copy(**{"    pid = os.fork()\n": "    raise BlockingIOError(11, 'no process')\n"})
+        self.assertEqual(self.lock()["argv"], self.PLAIN)
+
+    def test_lock_program_that_does_not_start_with_these_words(self):
+        """The first start is refused: a name with a NUL or half a character, words that are too long."""
+        for word in ("a\\0b", "\\ud800", "x' * (1 << 22) + 'x"):
+            with self.subTest(word[:12]):
+                self.lock_program = self.lock_copy(**{"chosen = attempt(lambda: options(found), [])": f"chosen = ['{word}']"})
+                self.assertEqual(self.lock()["argv"], self.PLAIN)
+        # not there at all: said, and the status tells the caller
+        self.lock_program = self.lock_copy()
+        os.unlink(os.path.join(self.bin, "swaylock"))
+        done = subprocess.run([self.lock_program], env=self.env, cwd=self.root, stdin=subprocess.DEVNULL, timeout=20)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("the screen is not locked", self.said()[-1])
+
+    def test_answer_of_the_look_up_is_data(self):
+        """What the other process sends is held to a screen's name and an absolute path."""
+        good = f"b'DP-1\\0{self.picture}'"
+        for sent in ("b''", "b'x' * 9000", "b'DP-1'", "b'\\0/x'", "b'DP-1\\0x'", "b'-i\\0/x'", "b'DP-1\\0/a\\nb'", "b'DP 1\\0/x'",
+                     "b'DP-1:\\0/x'", "b'\\xff\\0/x'"):
+            with self.subTest(sent):
+                self.lock_program = self.lock_copy(**{"            for name, path in pictures():\n":
+                    f"            its.send({sent}); its.send({good}); its.send({good})\n            for name, path in ():\n"})
+                # an empty message is the end of the answer
+                self.assertEqual(self.lock()["argv"], [*self.PLAIN] if sent == "b''" else
+                                 [*self.PLAIN, "-i", f"DP-1:{self.picture}", "-s", "fill"])
+        many = "            for n in range(200):\n                its.send(b'D%d\\0/x' % n)\n            for name, path in ():\n"
+        self.lock_program = self.lock_copy(**{"            for name, path in pictures():\n": many})
+        self.assertEqual(self.lock()["argv"].count("-i"), 32)
+
+    def test_images_that_are_not_given(self):
+        config = os.path.join(self.home, ".config/sway/config")
+        big, pipe, folder = (os.path.join(self.root, n) for n in ("big.png", "pipe.png", "folder.png"))
+        with open(big, "wb") as f:
+            f.truncate((64 << 20) + 1)
+        os.mkfifo(pipe)
+        os.mkdir(folder)
+        for path in (big, pipe, folder, os.path.join(self.root, "none.png")):
+            with self.subTest(path):
+                self.put(config, f"output * bg {path} fill\n")
+                seen = self.lock()
+                self.assertEqual(seen["argv"], self.PLAIN)
+                self.assertLess(seen["after"], 1.0)
+        # the lock program expands a path as a shell does: what it would read otherwise is quoted
+        self.put(config, b"output * bg \"$HOME/x $(touch bad) `a`;*.png\" fill\n".replace(b"$HOME", self.root.encode()).decode())
+        name = os.path.join(self.root, "x $(touch bad) `a`;*.png")
+        self.put(name, "")
+        word = self.lock()["argv"][3].partition(":")[2]
+        self.assertEqual(shlex.split(word), [name])
+        self.assertEqual(re.sub(r"\\.", "", word), re.sub(r"[^\w/.-]", "", name))
+
+    def test_nothing_is_left_running(self):
+        """The process that looks up, and the window manager's client that it waits for, end with the lock's start."""
+        self.put(os.path.join(self.bin, "swaymsg"), f"#!/bin/sh\necho $$ $PPID >{self.root}/pids\nexec sleep 30\n", 0o755)
+        self.lock()
+        pids = self.read(os.path.join(self.root, "pids")).split()
+        self.assertEqual(len(pids), 2)
+
+        def ended():
+            for pid in pids:
+                try:
+                    if self.read(f"/proc/{pid}/stat").rpartition(")")[2].split()[0] != "Z":
+                        return False
+                except OSError:
+                    pass
+            return True
+        self.wait(ended, "they end", 2)
+
     def test_slow_start_is_counted(self):
         """The second runs from the request, not from the first line of the program, which a busy machine starts late."""
-        self.lock_program = self.lock_copy(**{"\nclass Later:": "\ntime.sleep(0.45)\n\n\nclass Later:"})
+        self.lock_program = self.lock_copy(**{"\nPLAIN = ": "\ntime.sleep(0.45)\nPLAIN = "})
         self.put(os.path.join(self.root, "stuck"), "")
         self.serve(lambda c: time.sleep(3))
         self.assertLess(self.lock()["after"], 1.0)
