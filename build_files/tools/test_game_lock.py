@@ -262,6 +262,13 @@ class Lock(game.Case):
         os.mkfifo(config)
         self.assertLess(self.lock()["after"], 1.0)
 
+    def test_slow_start_is_counted(self):
+        """The second runs from the request, not from the first line of the program, which a busy machine starts late."""
+        self.lock_program = self.lock_copy(**{"\nclass Later:": "\ntime.sleep(0.45)\n\n\nclass Later:"})
+        self.put(os.path.join(self.root, "stuck"), "")
+        self.serve(lambda c: time.sleep(3))
+        self.assertLess(self.lock()["after"], 1.0)
+
     def test_screens_that_are_no_screens(self):
         for answer in ('{"name": 3}', '[3, null, {"active": true}]', "[" * 5000, '"x"', "", '[{"name": "DP-1", "active": true, "make": 3}]'):
             with self.subTest(answer[:40]):

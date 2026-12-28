@@ -21,8 +21,8 @@ import errno, fcntl, socket, stat, threading, time
 HOME = os.path.expanduser("~")
 FILES = [f"{HOME}/.config/sway/config"] + sorted(glob.glob(f"{HOME}/.config/ink/sway.d/*.conf"))
 LINE = re.compile(r'^\s*output\s+("[^"]+"|\S+)\s+(?:bg|background)\s+("[^"]+"|\S+)\s+(\S+)', re.I)
-# seconds, from the start of this program: the lock program must start within one second of the request, whatever the
-# window manager and the game mode do; the rest of that second is for the start of the two programs
+# seconds, from the request, which is the start of this process (started()): the lock program must start within one
+# second of it, whatever the window manager and the game mode do; the rest of that second is for the start of that program
 WAIT = 0.75
 GAME_MODE_WAIT = 0.65       # the part of it in which the game mode may answer
 JOURNAL = "/run/systemd/journal/socket"
@@ -170,8 +170,22 @@ def layouts_back(end):
         pass
 
 
+def started():
+    """When this process was started, on the clock of time.monotonic(): on a busy machine the first line of a program comes
+    late. A process of 5 s or more was something else before (`exec` in a shell): the time is then counted from now."""
+    now = time.monotonic()
+    try:
+        with open("/proc/self/stat", encoding="ascii", errors="replace") as f:
+            ticks = int(f.read().rpartition(")")[2].split()[19])
+        age = time.clock_gettime(time.CLOCK_BOOTTIME) - ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        age = 0
+    # a start slower than 0.6 s still leaves the programs a moment to answer
+    return now - min(age, 0.6) if 0 < age < 5 else now
+
+
 def main(argv):
-    begin = time.monotonic()
+    begin = started()
     found, screens = Later(wallpapers, {}), Later(outputs, [])
     dry = os.environ.get("INK_LOCK_DRY")
     if not dry:
