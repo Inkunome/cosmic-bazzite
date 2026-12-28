@@ -373,20 +373,23 @@ os.execv("/usr/bin/python3", ["python3", "-I", "-c", "import os,sys,time\nend=ti
 # added to the copy of the program: when each request of its main thread to the window manager starts and ends
 REQUESTS_NOTED = r'''
 def noted(inner):
-    def call(args, *rest, **more):
+    def note(edge):
+        fd = os.open(%r, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
+        os.write(fd, f"{time.monotonic()} {edge}\n".encode())
+        os.close(fd)
+
+    def run(args, *rest, **more):
         if args[0] != "swaymsg" or threading.current_thread() is not threading.main_thread():
             return inner(args, *rest, **more)
-        for edge in (1, -1):
-            fd = os.open(%r, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
-            os.write(fd, f"{time.monotonic()} {edge}\n".encode())
-            os.close(fd)
-            if edge == 1:
-                out = inner(args, *rest, **more)
-        return out
-    return call
+        note(1)
+        try:
+            return inner(args, *rest, **more)
+        finally:
+            note(-1)
+    return run
 
 
-call = noted(call)
+subprocess.run = noted(subprocess.run)      # the program `swaymsg` alone: what `call` does around it is the program's own
 
 
 '''
@@ -840,13 +843,14 @@ class Case(unittest.TestCase):
     def journal(self):
         return self.read(os.path.join(self.root, "journal"))
 
-    def until(self, test, seconds, what="not seen in time"):
-        """Wait until `test` holds. A limit of a second or less is one of a requirement on the keyboards: see timely()."""
-        begin = time.monotonic()
-        end = begin + (20 if seconds <= 1 else seconds)
+    def until(self, test, seconds, what="not seen in time", own=False):
+        """Wait until `test` holds. A limit of a second or less is one of a requirement on the keyboards: see timely(),
+        which `own` asks for with a longer limit."""
+        begin, own = time.monotonic(), own or seconds <= 1
+        end = begin + (20 if own else seconds)
         while True:
             if test():
-                if seconds <= 1:
+                if own:
                     self.timely(begin, time.monotonic(), seconds, what)
                 return
             if time.monotonic() > end:
@@ -854,7 +858,9 @@ class Case(unittest.TestCase):
                           f"commands: {self.commands()[-12:]}")
             time.sleep(0.01)
 
-    REQUESTS = 12       # to the window manager for one change of six keyboards; a real one takes milliseconds for each
+    # to the window manager for one change of six keyboards, or for each second of a limit that covers several; a real one
+    # takes milliseconds for each
+    REQUESTS = 12
 
     def timely(self, begin, end, seconds, what="not in time"):
         """What was asked at `begin` and seen at `end` took at most `seconds`. On a busy machine most of that is the start
@@ -875,10 +881,10 @@ class Case(unittest.TestCase):
                 if overlap > 0:
                     asking, count = asking + overlap, count + 1
                 since = None
-        own = end - begin - asking
-        if own > seconds or count > self.REQUESTS:
+        own, allowed = end - begin - asking, self.REQUESTS * max(1, seconds)
+        if own > seconds or count > allowed:
             self.fail(f"{what}: {end - begin:.2f} s, of which {own:.2f} s ({seconds} allowed) out of its {count} requests to "
-                      f"the window manager ({self.REQUESTS} allowed); journal: {self.journal()}")
+                      f"the window manager ({allowed} allowed); journal: {self.journal()}")
 
     def all_english(self):
         return all(v == ("us", "") for v in self.active().values())
@@ -1199,10 +1205,10 @@ class Keyboards(Case):
                     self.enter()
                     self.change(refuse=[refuse])
                     self.focus("firefox")
-                    self.until(lambda: "was refused" in self.journal(), 3)
+                    self.until(lambda: "was refused" in self.journal(), 3, own=True)
                     self.put(armed, "")
                     self.change(refuse=[])
-                    self.until(lambda: p.poll() is not None or self.keyboards() == before and self.kept() is None, 4)
+                    self.until(lambda: p.poll() is not None or self.keyboards() == before and self.kept() is None, 4, own=True)
                     os.unlink(armed)
                     p.poll() is None and p.kill()
                     p.wait()
@@ -1802,13 +1808,13 @@ class Failure(Case):
                 p = self.start()
                 self.focus(GAME)
                 if leaving:
-                    self.until(self.all_english, 2)
+                    self.until(self.all_english, 2, own=True)
                     self.put(armed, "")
                     self.focus("firefox")
-                    done = lambda: self.keyboards() == before and self.record() is None
+                    done =lambda: self.keyboards() == before and self.record() is None
                 else:
                     done = self.all_english
-                self.until(lambda: p.poll() is not None or done(), 3)
+                self.until(lambda: p.poll() is not None or done(), 3, own=True)
                 self.quiet(0.2)
                 killed = p.poll() is not None
                 os.path.exists(armed) and os.unlink(armed)
