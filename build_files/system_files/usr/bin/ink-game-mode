@@ -52,6 +52,7 @@ LOOK_SPAN = 30          # seconds after a focus event in which a window may stil
 LOOK_EVERY = 1
 CALL_TIMEOUT = 3        # seconds given to a request to the window manager
 INPUT_PAUSE = 0.2       # between two looks at the keyboards that input events ask for
+WINDOW_PAUSE = 0.05     # before the look that a window opened, closed or moved asks for: they can come in numbers
 ROUNDS = 3              # times a keyboard is asked for a layout before it is given up
 RETRIES = (1, 2, 4, 8, 16)      # seconds before each new try of what failed; then only the next event tries again
 RESUBSCRIBE = (0, 1, 2)
@@ -361,11 +362,36 @@ class Keyboards:
 
     # what is asked for
 
-    def send(self, ident, steps):
-        """Ask for each (setting, value) in turn, up to the first one refused; True when all were accepted. The values
-        are an index or codes of listed_layouts."""
-        return all(call(["swaymsg", "-q", "--", f'input "{ident}" {setting} "{value}"'])[0] == 0
-                   for setting, value in steps)
+    def send(self, wanted):
+        """Ask for the steps [(setting, value)] of each keyboard of `wanted`, up to its first one refused; returns the
+        keyboards for which all were accepted. The values are an index or codes of listed_layouts. The first steps of
+        all the keyboards go in one request, then the second ones: a start of `swaymsg` for each would not hold within
+        a second on a busy machine with many keyboards (R-12)."""
+        going, turn = dict(wanted), 0
+        while any(turn < len(steps) for steps in going.values()):
+            asked = [(ident, *steps[turn]) for ident, steps in going.items() if turn < len(steps)]
+            for ident, accepted in zip([ident for ident, _, _ in asked], self.request(asked), strict=True):
+                if not accepted:
+                    del going[ident]
+            turn += 1
+        return set(going)
+
+    @staticmethod
+    def request(asked):
+        """Whether the window manager accepted each (identifier, setting, value), in order."""
+        out = []
+        for i in range(0, len(asked), 50):      # an argument has a length limit
+            some = asked[i:i + 50]
+            _, answer = call(["swaymsg", "-r", "--", "; ".join(f'input "{ident}" {setting} "{value}"' for ident, setting, value in some)])
+            try:
+                results = json.loads(answer.decode("utf-8", "replace"))
+            except (ValueError, RecursionError):
+                results = []
+            results = results if isinstance(results, list) else []
+            # a list cut short is one that stopped at an error
+            out += [n < len(results) and isinstance(results[n], dict) and results[n].get("success") is True
+                    for n in range(len(some))]
+        return out
 
     @staticmethod
     def whole(codes):
@@ -414,8 +440,7 @@ class Keyboards:
             entering = False        # one plugged in between two turns has arrived, too
             if not wrong or turn == ROUNDS:
                 break
-            for ident, steps in wrong.items():
-                self.send(ident, steps)     # the next turn sees what came of it
+            self.send(wrong)        # the next turn sees what came of it
         for ident in wrong:
             self.leave(ident, f"it does not take the layout {ENGLISH}")
         if wrong:
@@ -449,9 +474,9 @@ class Keyboards:
                     wrong[ident] = steps
             if not wrong or turn == ROUNDS:
                 break
-            for ident, steps in wrong.items():
-                if self.send(ident, steps) and ident not in seen:
-                    todo = {k: v for k, v in todo.items() if k != ident}    # nothing to look at: it was accepted
+            # an accepted request for a keyboard that is not there is done: there is nothing to look at
+            absent = {ident for ident in self.send(wrong) if ident not in seen}
+            todo = {ident: former for ident, former in todo.items() if ident not in absent}
         return {ident: todo[ident] for ident in wrong}
 
     def missing(self, ident, former, devices):
@@ -664,8 +689,9 @@ class Mode:
                 self.listed = listed_games()        # R-7
                 self.look_from, self.look_at = now, now + LOOK_EVERY
                 self.retries = 0
-            if change in ("focus", "new", "close", "move"):
                 self.sync_due = now
+            elif change in ("new", "close", "move") and self.sync_due is None:
+                self.sync_due = now + WINDOW_PAUSE
         elif "first" in event:
             if event["first"] is True:
                 self.sync_due = now
@@ -740,9 +766,9 @@ class Mode:
             fd = runtime_file(self.folder, LOCKED)
             self.locked = not flocked(fd)
         except OSError as e:
+            # only the next change of focus holds the keyboards again: no window gets it while the screen is locked
             say(f"the end of the lock cannot be seen ({e})")
             self.locked = False
-            self.sync_due = time.monotonic()
             return
         if self.locked:
             self.waiting = True

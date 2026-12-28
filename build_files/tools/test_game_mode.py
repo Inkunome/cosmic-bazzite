@@ -81,9 +81,9 @@ def pairs(layout, variant):
 lock = open(ROOT + "/state.lock", "a")
 if "subscribe" in args:
     note()
-    sys.stdout.write('{"first": true, "payload": ""}\n'); sys.stdout.flush()
     with open(ROOT + "/events") as f:
         f.seek(0, 2)
+        sys.stdout.write('{"first": true, "payload": ""}\n'); sys.stdout.flush()
         while os.getppid() != 1:
             line = f.readline()
             if line == '"end"\n':
@@ -95,10 +95,10 @@ if "subscribe" in args:
     sys.exit(0)
 fcntl.flock(lock, fcntl.LOCK_EX)
 state = load()
-for word in state["refuse"]:
-    if word in " ".join(args):
-        note(refused=True)
-        sys.exit(2)
+refused = lambda text: any(word in text for word in state["refuse"])
+if "-t" in args and refused(" ".join(args)):
+    note()
+    sys.exit(2)
 if "get_tree" in args:
     note(); print(json.dumps(state["tree"], indent=2)); sys.exit(0)
 if "get_inputs" in args:
@@ -111,7 +111,7 @@ if "get_inputs" in args:
                     "xkb_active_layout_index": k["index"], "xkb_active_layout_name": names[k["index"]]})
     print(json.dumps(out, indent=2)); sys.exit(0)
 # a command: what follows the options, joined with spaces
-text = " ".join(a for a in args if a not in ("-q", "--"))
+text = " ".join(a for a in args if a not in ("-r", "--"))
 def commands(text):
     """The command list as sway cuts it: separators outside quotes, a backslash escapes."""
     out, cur, quote, esc = [], "", "", False
@@ -145,13 +145,16 @@ def words(cmd):
             s += c
         return s
     return [strip(w).replace("$mod", "Mod4") for w in out]
-ran, status = [], 0
+ran, results = [], []
 for cmd in commands(text):
     w = words(cmd)
     if not w: continue
     ran.append(w)
+    results.append(True)
+    if refused(cmd):
+        ran[-1] = w + ["REFUSED"]; results[-1] = False; continue
     if w[0] != "input" or len(w) != 4:
-        status = 2; break
+        results[-1] = False; break
     _, ident, setting, value = w
     hit = [k for k in state["keyboards"] if k["id"] == ident]
     live = [k for k in hit if not k.get("unplugged")]
@@ -167,18 +170,19 @@ for cmd in commands(text):
         for k in hit:
             new = {**k, setting[4:]: value}
             if any(p not in NAMES for p in pairs(new["layout"], new["variant"])):
-                ran[-1] = w + ["NO SUCH KEYMAP"]; status = 2; break
+                ran[-1] = w + ["NO SUCH KEYMAP"]; results[-1] = False; break
             if k.get("deaf"): continue
             if new != k:
                 k.update(new); k["index"] = 0
             event({"change": "xkb_keymap", "input": {"identifier": k["id"]}})
     else:
-        status = 2
-note(ran=ran, status=status)       # before the state shows it
+        results[-1] = False
+note(ran=ran)       # before the state shows it
 with open(ROOT + "/state.new", "w") as f:
     json.dump(state, f)
 os.replace(ROOT + "/state.new", ROOT + "/state")
-sys.exit(status)
+print(json.dumps([{"success": r} for r in results], indent=2))
+sys.exit(0 if all(results) else 2)
 '''
 
 FAKE_SYSTEMCTL = r'''#!/usr/bin/python3 -I
@@ -695,6 +699,15 @@ class Keyboards(Case):
         self.assertEqual(self.active(), {"1:1:A": ("fr", "bepo"), "0:0:New": ("fr", "bepo")})
         self.assertEqual(len(self.commands()), 2)       # one switch in, one switch out: the new one was asked nothing
 
+    def test_game_window_closed(self):
+        self.change(keyboards=[keyboard("1:1:A", index=2)])
+        self.start()
+        self.enter()
+        self.quiet()
+        self.change(tree=tree(empty_focus=True))        # the last window of a workspace: no window gets the focus after it
+        self.event({"change": "close", "container": {}})
+        self.until(lambda: self.active()["1:1:A"] == ("fr", "bepo"), 1)
+
     def test_keyboard_unplugged_in_the_game(self):
         self.change(keyboards=[keyboard("1:1:A", index=2), keyboard("1:2:B", "fr", "bepo")])
         self.start()
@@ -783,6 +796,14 @@ class Keyboards(Case):
         self.focus(GAME)
         self.until(lambda: "1:1:A" in self.journal(), 3)
         self.until(lambda: self.active() == {"1:1:A": ("fr", "bepo")}, 1)
+
+    def test_nothing_follows_a_refused_step(self):
+        self.change(keyboards=[keyboard("1:1:A", "fr", "bepo"), keyboard("1:2:B", index=2)], refuse=['"1:1:A" xkb_variant ""'])
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: "1:1:A" in self.journal(), 3)
+        self.assertEqual(self.active(), {"1:1:A": ("fr", "bepo"), "1:2:B": ("us", "")})
+        self.assertFalse([c for c in self.commands() if c[1:3] == ["1:1:A", "xkb_layout"]])      # `us` with `bepo`
 
     def test_after_a_reload(self):
         first = [keyboard("1:1:A", index=2), keyboard("1:2:B", "fr", "bepo")]
@@ -882,6 +903,17 @@ class Lock(Case):
         self.enter()
         self.assertEqual(self.request(b"release\n"), b"released\n")
         self.until(self.all_english, 1)
+
+    def test_end_of_the_lock_that_cannot_be_seen(self):
+        self.start()
+        self.enter()
+        path = os.path.join(self.rt, LOCKED)
+        os.unlink(path)
+        os.mkdir(path)
+        self.assertEqual(self.request(b"release\n"), b"released\n")
+        self.quiet()
+        self.assertEqual(self.keyboards(), self.before)     # not taken back under a lock that may still be there
+        self.enter()
 
     def test_other_requests(self):
         self.start()
@@ -1007,18 +1039,16 @@ class Failure(Case):
         always finds the way back."""
         before = [keyboard("1:1:A", index=2), keyboard("1:4:D", "fr,de", "bepo,nodeadkeys", index=1)]
         for leaving in (False, True):
-            for nth in range(1, 7):
+            for nth in range(1, 6):
                 self.change(keyboards=before, tree=tree(empty_focus=True), refuse=[])
                 self.put(os.path.join(self.root, "log"), "")
-                # send() of the copy ends the process once its nth request is done
-                guard = ("        global SENT\n        for setting, value in steps:\n            if call([\"swaymsg\", \"-q\", \"--\", "
-                         "f'input \"{ident}\" {setting} \"{value}\"'])[0] != 0:\n                return False\n            SENT += 1\n"
-                         "            if SENT == %d and os.path.exists(%r):\n                os.kill(os.getpid(), 9)\n        return True\n")
                 armed = os.path.join(self.root, "armed")
-                text = self.read(SCRIPT)
-                body = text[text.index("        return all(call([\"swaymsg\", \"-q\", \"--\""):text.index("    @staticmethod\n    def whole")]
-                self.script = self.copy({body: guard % (nth + (3 if leaving else 0), armed) + "\n",
-                                         "PARTS = [Keyboards]": "PARTS = [Keyboards]\nSENT = 0"})
+                # the copy ends itself once its nth request is done
+                self.script = self.copy({
+                    "    def request(asked):\n": "    def request(asked):\n        out = Keyboards.requested(asked)\n        SENT.append(1)\n"
+                    f"        if len(SENT) == {nth + (2 if leaving else 0)} and os.path.exists({armed!r}):\n"
+                    "            os.kill(os.getpid(), 9)\n        return out\n\n    @staticmethod\n    def requested(asked):\n",
+                    "PARTS = [Keyboards]": "PARTS = [Keyboards]\nSENT = []"})
                 if not leaving:
                     self.put(armed, "")
                 p = self.start()
@@ -1040,7 +1070,7 @@ class Failure(Case):
                 self.assertEqual(self.tool("restore").returncode, 0)
                 self.assertEqual(self.keyboards(), before, (leaving, nth))
                 self.assertNotIn("NO SUCH KEYMAP", json.dumps(self.commands()), (leaving, nth))
-                if nth <= (5 if leaving else 3):      # the number of requests that each way takes
+                if nth <= (4 if leaving else 2):      # the number of requests that each way takes
                     self.assertTrue(killed, (leaving, nth))
 
     def test_record_of_another_window_manager(self):
