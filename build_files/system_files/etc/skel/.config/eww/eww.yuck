@@ -6,10 +6,6 @@
 (defpoll sink :interval "1s" :initial "{\"vol\":0,\"muted\":false}" "~/.config/eww/scripts/audio sink")
 (defpoll adev :interval "2s" :run-while {vol_pill || vol_pop} :initial "{\"sinks\":[],\"sources\":[]}" "~/.config/eww/scripts/audio devices")
 (defpoll src :interval "1s" :initial "{\"vol\":0,\"muted\":false}" "~/.config/eww/scripts/audio source")
-;; feature 0017 R-27: `game` is set by the game mode's program (`eww update game=true`, then false); while it is true
-;; the polls of the notification list and the quick settings do not run and their last values stay. No other poll
-;; reads it: `priv`, the microphone, camera and screen sharing indicator, is a safety indicator (R-29).
-(defvar game false)
 (defpoll nt :interval "2s" :run-while {!game} :initial "{\"dnd\":false,\"count\":0,\"items\":[]}" "~/.config/eww/scripts/notifs")
 (defvar dock_apps "[]")
 ;; batteries (the laptop's, or the weakest device UPower knows): scripts/battery
@@ -852,3 +848,9 @@
   :stacking "overlay"
   :namespace "ink-pop"
   (batpop))
+
+;; ── game mode ──
+;; feature 0017 R-27: `game` is set by the game mode's program (`eww update game=true`, then false); while it is true
+;; the polls of the notification list and the quick settings do not run and their last values stay. No other poll
+;; reads it: `priv`, the microphone, camera and screen sharing indicator, is a safety indicator (R-29).
+(defvar game false)
