@@ -1,0 +1,399 @@
+#!/usr/bin/python3 -I
+"""Tests of the lock command and of the unit of the game mode (feature 0017 R-2, R-17, R-38).
+
+    python3 -I build_files/tools/test_game_lock.py [unittest arguments]
+
+The throwaway home, runtime folder and stand-ins are those of test_game_mode.py, with the same isolation: no program of
+a real session can be found. Here `ink-lock` runs with the search path of the stand-ins, its `swaylock` one records when
+it started and in which layouts the keyboards then were, moves to the background as the real one does, and keeps what it
+inherited until the test unlocks. The game mode is the real `ink-game-mode run`, or something that misbehaves in its place.
+"""
+import configparser
+import fcntl
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import test_game_mode as game  # noqa: E402
+
+FILES = os.path.join(HERE, "..", "system_files")
+INK_LOCK = os.path.abspath(os.path.join(FILES, "usr", "bin", "ink-lock"))
+UNITS = os.path.join(FILES, "usr", "lib", "systemd", "user")
+UNIT = "ink-game-mode.service"
+OWN = [("us", ""), ("fr", ""), ("fr", "bepo")]
+
+SWAYLOCK = r'''#!/usr/bin/python3 -I
+import json, os, sys, time
+ROOT = %r
+started = time.monotonic()
+with open(ROOT + "/state") as f:
+    state = json.load(f)
+held = []
+for n in os.listdir("/proc/self/fd"):
+    try:
+        if os.readlink("/proc/self/fd/" + n).endswith("/ink-game-mode.locked"):
+            held.append(int(n))
+    except OSError:
+        pass
+with open(ROOT + "/locks", "a") as f:
+    f.write(json.dumps({"at": started, "argv": sys.argv[1:], "keyboards": state["keyboards"], "held": held}) + "\n")
+# as `swaylock -f`: the caller gets its status once a child has taken over, and that child keeps the descriptors
+if os.fork():
+    os._exit(0)
+os.setsid()
+null = os.open("/dev/null", os.O_RDWR)
+for n in (0, 1, 2):
+    os.dup2(null, n)
+end = time.monotonic() + 30
+while not os.path.exists(ROOT + "/unlock") and time.monotonic() < end:
+    time.sleep(0.02)
+'''
+
+# one screen for `ink-lock`, everything else as the window manager of test_game_mode.py
+SWAYMSG = r'''#!/usr/bin/python3 -I
+import json, os, sys
+if "get_outputs" in sys.argv:
+    print(json.dumps([{"name": "DP-1", "active": True}])); sys.exit(0)
+os.execv(%r, [%r, *sys.argv[1:]])
+'''
+
+
+class Lock(game.Case):
+    def setUp(self):
+        super().setUp()
+        manager = os.path.join(self.root, "window-manager")
+        os.rename(os.path.join(self.bin, "swaymsg"), manager)
+        self.put(os.path.join(self.bin, "swaymsg"), SWAYMSG % (manager, manager), 0o755)
+        self.put(os.path.join(self.bin, "swaylock"), SWAYLOCK % self.root, 0o755)
+        self.picture = os.path.join(self.root, "wall.png")
+        self.put(self.picture, "")
+        self.put(os.path.join(self.home, ".config/sway/config"), f"output * bg {self.picture} fill\n")
+
+    # helpers
+
+    def locks(self):
+        try:
+            return [json.loads(line) for line in self.read(os.path.join(self.root, "locks")).splitlines()]
+        except FileNotFoundError:
+            return []
+
+    def lock(self, env=None):
+        """Run ink-lock; returns what the lock program saw, with `after`, the seconds since the request."""
+        before, count = time.monotonic(), len(self.locks())
+        done = subprocess.run([INK_LOCK], env={**self.env, **(env or {})}, cwd=self.root, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=20)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr, "")
+        seen = self.locks()[count:]
+        self.assertEqual(len(seen), 1, "the lock program started once")
+        return {**seen[0], "after": seen[0]["at"] - before}
+
+    def assert_locks(self, env=None):
+        seen = self.lock(env)
+        self.assertLess(seen["after"], 1.0)
+        self.assertEqual(seen["argv"], ["-f", "-i", f"DP-1:{self.picture}", "-s", "fill"])
+        return seen
+
+    def unlock(self):
+        self.put(os.path.join(self.root, "unlock"), "")
+        self.wait(self.free, "the lock is over")
+        os.unlink(os.path.join(self.root, "unlock"))
+
+    def free(self):
+        with open(os.path.join(self.rt, game.LOCKED), "a") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                return False
+
+    def wait(self, what, say, span=10):
+        end = time.monotonic() + span
+        while not what():
+            self.assertLess(time.monotonic(), end, say)
+            time.sleep(0.02)
+
+    def english(self):
+        return set(self.active().values()) == {("us", "")}
+
+    def own(self):
+        return [self.layouts_of(k) for k in self.keyboards()] == [("fr", "bepo"), ("fr", "")]
+
+    @staticmethod
+    def layouts_of(k):
+        variants = k["variant"].split(",")
+        return k["layout"].split(",")[k["index"]], variants[k["index"]] if k["index"] < len(variants) else ""
+
+    def in_a_game(self):
+        """The real program, with a game focused and two keyboards of the person's in English (US)."""
+        self.change(keyboards=[game.keyboard("1:1:one", index=2), game.keyboard("2:2:two", index=1)])
+        self.choose()
+        with open(os.path.join(self.root, "journal"), "a") as journal:
+            p = subprocess.Popen([self.script, "run"], env=self.env, cwd=self.root, stdin=subprocess.DEVNULL,
+                                 stdout=journal, stderr=journal)
+        self.procs.append(p)
+        self.wait(lambda: os.path.exists(os.path.join(self.rt, game.SOCK)), "the program listens")
+        self.focus(game.GAME)
+        self.wait(self.english, "in a game")
+        return p
+
+    def serve(self, answer):
+        """A game mode that is not the program: `answer(connection)` for each request."""
+        path = os.path.join(self.rt, game.SOCK)
+        folder = os.open(self.rt, os.O_RDONLY)
+        self.addCleanup(os.close, folder)
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(f"/proc/self/fd/{folder}/{game.SOCK}")
+        server.listen(4)
+        self.addCleanup(server.close)
+
+        def follow():
+            try:
+                while True:
+                    connection, _ = server.accept()
+                    with connection:
+                        answer(connection)
+            except OSError:
+                pass
+        threading.Thread(target=follow, daemon=True).start()
+
+    def remove_socket(self):
+        try:
+            os.unlink(os.path.join(self.rt, game.SOCK))
+        except FileNotFoundError:
+            pass
+
+    # R-17
+
+    def test_layouts_back_before_the_lock_and_lock_never_held(self):
+        program = self.in_a_game()
+        seen = self.assert_locks()
+        self.assertEqual([self.layouts_of(k) for k in seen["keyboards"]], [("fr", "bepo"), ("fr", "")])
+        # behind the lock screen, the game keeps the focus of the window manager and nothing takes the keyboards again
+        self.focus(game.GAME)
+        self.edit("2:2:two", index=1)
+        time.sleep(0.5)
+        self.assertTrue(self.own())
+        self.unlock()
+        self.wait(self.english, "in the game again")
+        # a program that is stuck does not hold the screen open, and gives the layouts back when it goes on
+        program.send_signal(signal.SIGSTOP)
+        try:
+            seen = self.assert_locks()
+            self.assertEqual({self.layouts_of(k) for k in seen["keyboards"]}, {("us", "")})
+        finally:
+            program.send_signal(signal.SIGCONT)
+        self.wait(self.own, "the request that waited is carried out")
+        time.sleep(0.3)
+        self.assertTrue(self.own())
+
+    def test_lock_program_keeps_the_mark_in_the_background(self):
+        seen = self.assert_locks()
+        self.assertEqual(len(seen["held"]), 1)
+        self.assertGreater(seen["held"][0], 2)
+        self.assertFalse(self.free(), "ink-lock has ended, the lock program holds the mark")
+        self.unlock()
+
+    def test_second_lock_while_locked(self):
+        self.assertEqual(len(self.assert_locks()["held"]), 1)
+        self.assertEqual(len(self.assert_locks()["held"]), 1)
+
+    def test_game_mode_off(self):
+        seen = self.assert_locks()
+        self.assertEqual(self.commands(), [])
+        self.assertLess(seen["after"], 0.5)
+
+    def test_dry_run_asks_and_marks_nothing(self):
+        asked = []
+        self.serve(lambda c: asked.append(c.recv(64)))
+        done = subprocess.run([INK_LOCK], env={**self.env, "INK_LOCK_DRY": "1"}, cwd=self.root, capture_output=True,
+                              text=True, timeout=20)
+        self.assertEqual(done.stdout, f"swaylock -f -i DP-1:{self.picture} -s fill\n")
+        self.assertEqual((asked, self.locks()), ([], []))
+        self.assertFalse(os.path.exists(os.path.join(self.rt, game.LOCKED)))
+
+    def test_answers_that_are_wrong_or_late(self):
+        def silent(c):
+            c.recv(64)
+            time.sleep(3)
+
+        def trickle(c):
+            c.recv(64)
+            for _ in range(20):
+                c.send(b"r")
+                time.sleep(0.2)
+
+        for name, answer in {"never answers": silent, "one byte at a time": trickle,
+                             "closes at once": lambda c: None, "garbage": lambda c: c.send(os.urandom(4096)),
+                             "failed": lambda c: (c.recv(64), c.send(b"failed\n"))}.items():
+            with self.subTest(name):
+                self.serve(answer)
+                try:
+                    self.assertEqual(len(self.assert_locks()["held"]), 1)
+                finally:
+                    self.remove_socket()
+
+    def test_answer_waited_for(self):
+        def slow(c):
+            c.recv(64)
+            time.sleep(0.3)
+            self.put(os.path.join(self.root, "answered"), str(time.monotonic()))
+            c.send(b"released\n")
+        self.serve(slow)
+        seen = self.assert_locks()
+        self.assertGreater(seen["at"], float(self.read(os.path.join(self.root, "answered"))))
+
+    def test_socket_never_accepted(self):
+        """A full queue of connections: nobody accepts any more."""
+        folder = os.open(self.rt, os.O_RDONLY)
+        self.addCleanup(os.close, folder)
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(f"/proc/self/fd/{folder}/{game.SOCK}")
+            server.listen(0)
+            waiting = []
+            for _ in range(3):
+                s = socket.socket(socket.AF_UNIX)
+                s.setblocking(False)
+                s.connect_ex(f"/proc/self/fd/{folder}/{game.SOCK}")
+                waiting.append(s)
+                self.assert_locks()
+            for s in waiting:
+                s.close()
+
+    def test_socket_path_that_is_no_socket(self):
+        path = os.path.join(self.rt, game.SOCK)
+        dead = os.open(self.rt, os.O_RDONLY)
+        self.addCleanup(os.close, dead)
+
+        def left_by_a_killed_program():
+            with socket.socket(socket.AF_UNIX) as s:
+                s.bind(f"/proc/self/fd/{dead}/{game.SOCK}")
+
+        for name, make, remove in (("a file", lambda: self.put(path, "x"), os.unlink),
+                                   ("a folder", lambda: os.mkdir(path), os.rmdir),
+                                   ("a pipe", lambda: os.mkfifo(path), os.unlink),
+                                   ("nobody listens", left_by_a_killed_program, os.unlink)):
+            with self.subTest(name):
+                make()
+                try:
+                    self.assert_locks()
+                finally:
+                    remove(path)
+
+    def test_mark_that_cannot_be_taken(self):
+        path = os.path.join(self.rt, game.LOCKED)
+        elsewhere = os.path.join(self.root, "elsewhere")
+
+        def shared_file():
+            self.put(path, "", 0o666)
+
+        for name, make, remove in (("a folder", lambda: os.mkdir(path), os.rmdir),
+                                   ("a pipe", lambda: os.mkfifo(path), os.unlink),
+                                   ("a link", lambda: os.symlink(elsewhere, path), os.unlink),
+                                   ("a file that others write", shared_file, os.unlink)):
+            with self.subTest(name):
+                make()
+                asked = []
+                self.serve(lambda c: (asked.append(c.recv(64)), c.send(b"released\n")))
+                try:
+                    self.assertEqual(self.assert_locks()["held"], [])
+                    self.assertEqual(asked, [b"release\n"])     # the layouts are asked for all the same
+                    self.assertFalse(os.path.exists(elsewhere))
+                finally:
+                    self.remove_socket()
+                    remove(path)
+
+    def test_mark_held_by_another_for_ever(self):
+        asked = []
+        self.serve(lambda c: (asked.append(c.recv(64)), c.send(b"released\n")))
+        with open(os.path.join(self.rt, game.LOCKED), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assert_locks()
+        self.assertEqual(asked, [b"release\n"])
+
+    def test_broken_runtime_folder(self):
+        asked = []
+        self.serve(lambda c: asked.append(c.recv(64)))
+        link = os.path.join(self.root, "link")
+        os.symlink(self.rt, link)
+        for name, value in {"unset": None, "empty": "", "relative": "rt", "absent": self.rt + "-none", "a link": link,
+                            "a file": self.picture, "a last part of dots": self.rt + "/."}.items():
+            with self.subTest(name):
+                env = dict(self.env)
+                env.pop("XDG_RUNTIME_DIR")
+                if value is not None:
+                    env["XDG_RUNTIME_DIR"] = value
+                self.env, kept = env, self.env
+                try:
+                    self.assertEqual(self.assert_locks()["held"], [])
+                finally:
+                    self.env = kept
+        with self.subTest("others may write to it"):
+            os.chmod(self.rt, 0o777)
+            self.assertEqual(self.assert_locks()["held"], [])
+            os.chmod(self.rt, 0o700)
+        self.assertEqual(asked, [])
+
+
+class Unit(game.Case):
+    """R-2 and R-38: what the image ships to start the program with the session and after a kill. No service manager
+    runs here: the file is read, and a kill is followed by hand in the order it declares."""
+
+    def unit(self):
+        parser = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+        parser.optionxform = str
+        with open(os.path.join(UNITS, UNIT), encoding="utf-8") as f:
+            parser.read_file(f)
+        return parser
+
+    def test_choice_holds_after_a_restart(self):
+        unit = self.unit()
+        link = os.path.join(UNITS, "sway-session.target.wants", UNIT)
+        self.assertEqual(os.readlink(link), f"../{UNIT}")
+        # the file that `on` writes is the one that lets the unit start
+        self.env["PATH"] = self.bin
+        self.put(os.path.join(self.bin, "systemctl"), "#!/usr/bin/python3 -I\n", 0o755)
+        self.assertEqual(self.tool("on").returncode, 0)
+        condition = unit["Unit"]["ConditionPathExists"].replace("%h", self.home)
+        self.assertTrue(os.path.exists(condition))
+        self.assertEqual(self.tool("off").returncode, 0)
+        self.assertFalse(os.path.exists(condition))
+        self.assertEqual(unit["Unit"]["PartOf"], "sway-session.target")
+        self.assertEqual(unit["Unit"]["After"], "sway-session.target")
+
+    def test_back_within_ten_seconds_of_a_kill(self):
+        unit = self.unit()
+        service = unit["Service"]
+        self.assertEqual(unit["Unit"]["StartLimitIntervalSec"], "0")
+        self.assertEqual(service["Restart"], "always")
+        self.assertLessEqual(int(service["RestartSec"]), 5)
+        start, after = (service[key].split() for key in ("ExecStart", "ExecStopPost"))
+        self.assertEqual((start, after), (["/usr/bin/ink-game-mode", "run"], ["/usr/bin/ink-game-mode", "restore"]))
+        self.change(keyboards=[game.keyboard("1:1:one", index=2)])
+        self.choose()
+        self.focus(game.GAME)
+        p = subprocess.Popen([self.script, start[1]], env=self.env, cwd=self.root, stdin=subprocess.DEVNULL)
+        self.procs.append(p)
+        end = time.monotonic() + 10
+        while self.active() != {"1:1:one": ("us", "")}:
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.02)
+        p.kill()
+        p.wait()
+        killed = time.monotonic()
+        self.assertEqual(self.tool(after[1]).returncode, 0)
+        self.assertEqual(self.active(), {"1:1:one": ("fr", "bepo")})
+        self.assertLess(time.monotonic() - killed, 10)
+
+
+if __name__ == "__main__":
+    unittest.main()

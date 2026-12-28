@@ -155,7 +155,7 @@ systemctl enable nix-daemon.socket
 ## Default dotfiles live in /etc/skel for new users; `ink-sync` copies them into
 ## an existing home. Sway itself is selected from the GDM session menu.
 cp -a /ctx/system_files/. /
-chmod +x /usr/bin/ink-layout /usr/bin/ink-sync /usr/bin/ink-lock /usr/bin/ink-ssh-load /usr/bin/ink-gameguard \
+chmod +x /usr/bin/ink-layout /usr/bin/ink-sync /usr/bin/ink-lock /usr/bin/ink-ssh-load /usr/bin/ink-gameguard /usr/bin/ink-game-mode \
     /etc/skel/.config/eww/scripts/*
 
 # Fonts of the Pixel Guild look: IBM Plex Sans and Mono come from Fedora (ibm-plex-sans-fonts, ibm-plex-mono-fonts,
