@@ -353,10 +353,12 @@ fd = os.open("ink-game-mode.locked", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o6
 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
 os.set_inheritable(fd, True)
 s = socket.socket(socket.AF_UNIX)
-s.settimeout(1)
+s.settimeout(20)        # Case.timely tells whether the answer came in time
+begin = time.monotonic()
 s.connect("ink-game-mode.sock")
 s.sendall(b"release\n")
-print(s.recv(64).decode(), end="", flush=True)
+answer = s.recv(64).decode()
+print(begin, time.monotonic(), answer, end="", flush=True)
 if os.fork():
     os._exit(0)
 os.setsid()
@@ -365,6 +367,28 @@ for n in (0, 1, 2):
     os.dup2(null, n)
 os.execv("/usr/bin/python3", ["python3", "-I", "-c", "import os,sys,time\nend=time.time()+30\n"
          "while not os.path.exists(sys.argv[1]) and time.time()<end: time.sleep(0.02)", marks])
+'''
+
+
+# added to the copy of the program: when each request of its main thread to the window manager starts and ends
+REQUESTS_NOTED = r'''
+def noted(inner):
+    def call(args, *rest, **more):
+        if args[0] != "swaymsg" or threading.current_thread() is not threading.main_thread():
+            return inner(args, *rest, **more)
+        for edge in (1, -1):
+            fd = os.open(%r, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
+            os.write(fd, f"{time.monotonic()} {edge}\n".encode())
+            os.close(fd)
+            if edge == 1:
+                out = inner(args, *rest, **more)
+        return out
+    return call
+
+
+call = noted(call)
+
+
 '''
 
 
@@ -611,6 +635,7 @@ class Case(unittest.TestCase):
         swaps = {'LAYOUTS = "/usr/share/X11/xkb/rules/evdev.lst"': f"LAYOUTS = {self.root + '/layouts'!r}",
                  'POWER = "/sys/class/power_supply"': f"POWER = {self.root + '/power'!r}",
                  'BUS = "/run/dbus/system_bus_socket"': 'BUS = "/proc/self/cwd/bus"',      # it runs in the throwaway folder
+                 '\nif __name__ == "__main__":\n': REQUESTS_NOTED % (self.root + "/requests") + 'if __name__ == "__main__":\n',
                  '"SWAYSOCK"': '"TEST_WM_SOCKET"', **self.CHANGES, **(changes or {})}
         for old, new in swaps.items():
             self.assertIn(old, text)
@@ -816,14 +841,44 @@ class Case(unittest.TestCase):
         return self.read(os.path.join(self.root, "journal"))
 
     def until(self, test, seconds, what="not seen in time"):
-        end = time.monotonic() + seconds
+        """Wait until `test` holds. A limit of a second or less is one of a requirement on the keyboards: see timely()."""
+        begin = time.monotonic()
+        end = begin + (20 if seconds <= 1 else seconds)
         while True:
             if test():
+                if seconds <= 1:
+                    self.timely(begin, time.monotonic(), seconds, what)
                 return
             if time.monotonic() > end:
                 self.fail(f"{what} ({seconds} s); active: {self.active()}; journal: {self.journal()}; "
                           f"commands: {self.commands()[-12:]}")
             time.sleep(0.01)
+
+    REQUESTS = 12       # to the window manager for one change of six keyboards; a real one takes milliseconds for each
+
+    def timely(self, begin, end, seconds, what="not in time"):
+        """What was asked at `begin` and seen at `end` took at most `seconds`. On a busy machine most of that is the start
+        of the stand-in of `swaymsg`, a Python program: the limit is then on the rest of it, which is what the program
+        itself spent, its waits and the calls of any other program included, and the requests it made are counted."""
+        if end - begin <= seconds:
+            return
+        try:
+            edges = [line.split() for line in self.read(os.path.join(self.root, "requests")).splitlines()]
+        except FileNotFoundError:
+            edges = []
+        asking, count, since = 0.0, 0, None
+        for at, edge in [(float(at), edge) for at, edge in edges] + [(end, "-1")]:
+            if edge == "1":     # one that a killed program left open is followed by another start
+                since = at
+            elif since is not None:
+                overlap = min(at, end) - max(since, begin)
+                if overlap > 0:
+                    asking, count = asking + overlap, count + 1
+                since = None
+        own = end - begin - asking
+        if own > seconds or count > self.REQUESTS:
+            self.fail(f"{what}: {end - begin:.2f} s, of which {own:.2f} s ({seconds} allowed) out of its {count} requests to "
+                      f"the window manager ({self.REQUESTS} allowed); journal: {self.journal()}")
 
     def all_english(self):
         return all(v == ("us", "") for v in self.active().values())
@@ -1183,13 +1238,13 @@ class Keyboards(Case):
         self.enter()
         self.change(refuse=["xkb_switch_layout"])
         self.focus("firefox")
-        self.until(lambda: "was refused" in self.journal(), 3)
+        self.until(lambda: "was refused" in self.journal(), 20)     # no limit of a requirement: all its tries were made
         self.assertIsNotNone(self.kept())
         self.change(refuse=[], tree=tree(window(cls=GAME, focused=True)), keyboards=[keyboard("1:1:A", index=1)])
         self.event({"change": "focus", "container": {}})
         self.until(self.all_english, 1)
         self.focus("firefox")
-        self.until(lambda: self.keyboards() == [keyboard("1:1:A", index=1)], 2)
+        self.until(lambda: self.keyboards() == [keyboard("1:1:A", index=1)], 1)
 
     def test_game_entered_again_after_a_half_refused_return(self):
         self.change(keyboards=[keyboard("1:2:B", "fr", "bepo")])
@@ -1355,9 +1410,11 @@ class Lock(Case):
         path = os.path.join(self.root, "lock-client")
         self.put(path, LOCK_CLIENT, 0o755)
         done = subprocess.run([path, os.path.join(self.root, "unlock")], env=self.env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         self.assertEqual(done.returncode, 0, done.stderr)
-        return done.stdout
+        begin, end, answer = done.stdout.split(" ", 2)
+        self.timely(float(begin), float(end), 1, "the answer to the lock command")
+        return answer
 
     def unlock(self):
         self.put(os.path.join(self.root, "unlock"), "")
@@ -1369,7 +1426,7 @@ class Lock(Case):
         finally:
             os.close(folder)
 
-    def request(self, data, wait=3):
+    def request(self, data, wait=20):
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(wait)
             self.connect(s)
@@ -1411,7 +1468,8 @@ class Lock(Case):
         self.assertEqual(self.keyboards(), self.before)
 
     def test_answer_does_not_wait_for_the_other_parts(self):
-        """With every other program taking 3 s, a call of each under way or not: the lock command waits 0.6 s in all."""
+        """With every other program taking 3 s, a call of each under way or not: the lock command waits 0.6 s in all. A
+        wait for one of them would count whole in what the program spent (timely())."""
         for prog in ("makoctl", "eww", "busctl"):
             self.play(prog, slow=3)
         self.weights(slow=3)
@@ -1421,9 +1479,9 @@ class Lock(Case):
             self.quiet(wait)
             begin = time.monotonic()
             self.assertEqual(self.request(b"release\n"), b"released\n")
-            took = time.monotonic() - begin
+            end = time.monotonic()
             self.assertEqual(self.keyboards(), self.before)
-            self.assertLess(took, 0.5)
+            self.timely(begin, end, 0.5, "the answer")
             self.until(self.all_english, 1)     # nothing holds the lock: the game goes on
         self.assertEqual({line["prog"] for line in self.log()}, {"swaymsg", "systemctl", "makoctl", "eww", "busctl"})
 
