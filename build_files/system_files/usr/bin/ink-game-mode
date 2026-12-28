@@ -1193,7 +1193,8 @@ class Mode:
 
     def apply(self, inputs_only=False):
         """Hold or release the keyboards, then tell the other parts, which do not make this thread wait."""
-        well, _ = guarded(Keyboards.name, self.keyboards.hold if self.in_game else self.keyboards.release)
+        held = self.in_game and self.server is not None     # with no socket, no lock command could have them back (R-17)
+        well, _ = guarded(Keyboards.name, self.keyboards.hold if held else self.keyboards.release)
         if not well or not inputs_only:
             self.plan_retry(well)
         if not inputs_only:
@@ -1347,12 +1348,13 @@ class Mode:
                 os.unlink(SOCKET, dir_fd=self.folder)       # left by a program killed: this one holds the lock
             except FileNotFoundError:
                 pass
-            self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK)
-            self.server.bind(f"/proc/self/fd/{self.folder}/{SOCKET}")
-            self.server.listen(8)
-            self.selector.register(self.server, selectors.EVENT_READ, self.accept)
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK)
+            server.bind(f"/proc/self/fd/{self.folder}/{SOCKET}")
+            server.listen(8)
+            self.selector.register(server, selectors.EVENT_READ, self.accept)
+            self.server = server
         except OSError as e:
-            say(f"the lock command cannot be answered ({e.strerror})")
+            say(f"the lock command could not ask for the layouts back ({e.strerror}): the keyboards are left as they are")
         finally:
             os.umask(old)
 
@@ -1474,8 +1476,9 @@ class Mode:
             signal.signal(number, self.stop)
         signal.set_wakeup_fd(self.wake_w, warn_on_full_buffer=False)
         try:
-            self.watch_lock()
+            # in this order: a lock command that came too early to be heard has left its mark, which is seen here
             self.listen()
+            self.watch_lock()
             for runner in self.runners:
                 runner.start()
             while not self.stopping:

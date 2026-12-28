@@ -1106,6 +1106,66 @@ class Lock(Case):
         self.assertEqual(self.request(b"release\n"), b"released\n")
         self.until(self.all_english, 1)
 
+    def test_lock_taken_while_the_program_starts(self):
+        """Between the first look at the lock and the socket, a lock command finds nobody to ask: the mark that it leaves is
+        seen before anything is held."""
+        waits, go = (os.path.join(self.root, n) for n in ("waits", "go"))
+        self.script = self.copy({"    def listen(self):\n": f"    def listen(self):\n        open({waits!r}, 'w').close()\n"
+                                 f"        while not os.path.exists({go!r}):\n            time.sleep(0.01)\n"})
+        self.change(tree=tree(window(cls=GAME, focused=True)))
+        self.choose()
+        with open(os.path.join(self.root, "journal"), "a") as err:
+            self.procs.append(subprocess.Popen([self.script, "run"], env=self.env, cwd=self.root, stdout=err, stderr=err))
+        self.until(lambda: os.path.exists(waits), 5)
+        with open(os.path.join(self.rt, LOCKED), "a") as lock:
+            os.chmod(os.path.join(self.rt, LOCKED), 0o600)
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.put(go, "")
+            self.until(lambda: any("get_tree" in x["argv"] for x in self.log("swaymsg")), 5)
+            self.quiet(1)
+            self.assertEqual((self.commands(), self.keyboards()), ([], self.before))
+        self.until(self.all_english, 1)
+
+    def test_no_socket_no_keyboards(self):
+        """A lock command that cannot ask for the layouts would find the keyboards in English (US)."""
+        os.mkdir(os.path.join(self.rt, SOCK))
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.played("makoctl")["modes"] != ["default"], 3)       # the other parts are held
+        self.quiet(1)
+        self.assertEqual((self.commands(), self.keyboards()), ([], self.before))
+        self.assertEqual(len(self.journal().splitlines()), 1, self.journal())
+        self.assertIn("keyboards", self.journal())
+
+    def test_request_of_another_user(self):
+        """The caller's identity comes from the kernel. A copy that takes itself for another user stands for a caller that
+        is one: no second user is at hand here."""
+        self.script = self.copy({"if uid != os.getuid() or": "if uid != os.getuid() + 1 or"})
+        self.start()
+        self.enter()
+        for request in (b"release\n", b"status\n"):
+            try:
+                self.assertEqual(self.request(request), b"")
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+        self.assertTrue(self.all_english())
+
+    def test_waiting_for_the_end_of_the_lock_costs_nothing(self):
+        p = self.start()
+        self.enter()
+        self.lock()
+        self.until(lambda: self.desk()["modes"] == ["default"], 3)
+        self.quiet(1)
+
+        def spent():
+            fields = self.read(f"/proc/{p.pid}/stat").rpartition(")")[2].split()
+            return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        before = spent()
+        self.quiet(1.5)
+        self.assertLess(spent() - before, 0.1)
+        self.unlock()
+        self.until(self.all_english, 1)
+
     def test_end_of_the_lock_that_cannot_be_seen(self):
         self.start()
         self.enter()
@@ -1408,9 +1468,15 @@ class Failure(Case):
             done = self.tool("run", env={"XDG_RUNTIME_DIR": path})
             self.assertEqual(done.returncode, 1, path)
             self.assertIn("runtime folder", done.stderr)
-        os.chmod(self.rt, 0o777)
-        self.assertEqual(self.tool("run").returncode, 1)
+        for mode in (0o777, 0o770, 0o720, 0o702):
+            os.chmod(self.rt, mode)
+            done = self.tool("run")
+            self.assertEqual(done.returncode, 1, oct(mode))
+            self.assertIn("runtime folder", done.stderr)
         os.chmod(self.rt, 0o700)
+        # a folder of another user: one of the system, as this program sees its owner
+        self.assertNotEqual(os.stat("/usr").st_uid, os.getuid())
+        self.assertIn("no usable runtime folder", self.tool("run", env={"XDG_RUNTIME_DIR": "/usr"}).stderr)
         self.assertEqual(self.commands(), [])
         self.assertEqual(os.listdir(self.rt), [])
 

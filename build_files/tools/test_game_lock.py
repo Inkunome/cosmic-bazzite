@@ -6,7 +6,7 @@
 The throwaway home, runtime folder and stand-ins are those of test_game_mode.py, with the same isolation: no program of
 a real session can be found. Here `ink-lock` runs with the search path of the stand-ins, its `swaylock` one records when
 it started and in which layouts the keyboards then were, moves to the background as the real one does, and keeps what it
-inherited until the test unlocks. The game mode is the real `ink-game-mode run`, or something that misbehaves in its place.
+inherited until the test unlocks. The copy of `ink-lock` that runs writes to a journal of the test's own. The game mode is the real `ink-game-mode run`, or something that misbehaves in its place.
 """
 import configparser
 import fcntl
@@ -62,6 +62,8 @@ while not os.path.exists(ROOT + "/unlock") and time.monotonic() < end:
 SWAYMSG = r'''#!/usr/bin/python3 -I
 import json, os, sys
 if "get_outputs" in sys.argv:
+    if os.path.exists(%r):
+        import time; time.sleep(30)
     print(json.dumps([{"name": "DP-1", "active": True}])); sys.exit(0)
 os.execv(%r, [%r, *sys.argv[1:]])
 '''
@@ -72,13 +74,40 @@ class Lock(game.Case):
         super().setUp()
         manager = os.path.join(self.root, "window-manager")
         os.rename(os.path.join(self.bin, "swaymsg"), manager)
-        self.put(os.path.join(self.bin, "swaymsg"), SWAYMSG % (manager, manager), 0o755)
+        self.put(os.path.join(self.bin, "swaymsg"), SWAYMSG % (os.path.join(self.root, "stuck"), manager, manager), 0o755)
+        self.lock_program = self.lock_copy()
+        folder = os.open(self.root, os.O_RDONLY)
+        self.addCleanup(os.close, folder)
+        self.journal_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK)
+        self.addCleanup(self.journal_socket.close)
+        self.journal_socket.bind(f"/proc/self/fd/{folder}/journal.sock")
         self.put(os.path.join(self.bin, "swaylock"), SWAYLOCK % self.root, 0o755)
         self.picture = os.path.join(self.root, "wall.png")
         self.put(self.picture, "")
         self.put(os.path.join(self.home, ".config/sway/config"), f"output * bg {self.picture} fill\n")
 
     # helpers
+
+    def lock_copy(self, **changes):
+        text = self.read(INK_LOCK)
+        # relative to its working folder: the path of a throwaway folder can be too long for a socket
+        for old, new in {'"/run/systemd/journal/socket"': '"journal.sock"', **changes}.items():
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        path = os.path.join(self.root, "ink-lock")
+        self.put(path, text, 0o755)
+        return path
+
+    def said(self):
+        """The lines sent to the journal since the last call."""
+        out = []
+        while True:
+            try:
+                fields = dict(line.split("=", 1) for line in self.journal_socket.recv(65536).decode().splitlines())
+            except BlockingIOError:
+                return out
+            self.assertEqual(fields["SYSLOG_IDENTIFIER"], "ink-lock")
+            out.append(fields["MESSAGE"])
 
     def locks(self):
         try:
@@ -89,7 +118,7 @@ class Lock(game.Case):
     def lock(self, env=None):
         """Run ink-lock; returns what the lock program saw, with `after`, the seconds since the request."""
         before, count = time.monotonic(), len(self.locks())
-        done = subprocess.run([INK_LOCK], env={**self.env, **(env or {})}, cwd=self.root, stdin=subprocess.DEVNULL,
+        done = subprocess.run([self.lock_program], env={**self.env, **(env or {})}, cwd=self.root, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=20)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stderr, "")
@@ -100,7 +129,7 @@ class Lock(game.Case):
     def assert_locks(self, env=None):
         seen = self.lock(env)
         self.assertLess(seen["after"], 1.0)
-        self.assertEqual(seen["argv"], ["-f", "-i", f"DP-1:{self.picture}", "-s", "fill"])
+        self.assertEqual(seen["argv"], ["-f", "--show-keyboard-layout", "-i", f"DP-1:{self.picture}", "-s", "fill"])
         return seen
 
     def unlock(self):
@@ -178,6 +207,7 @@ class Lock(game.Case):
         program = self.in_a_game()
         seen = self.assert_locks()
         self.assertEqual([self.layouts_of(k) for k in seen["keyboards"]], [("fr", "bepo"), ("fr", "")])
+        self.assertEqual(self.said(), [])
         # behind the lock screen, the game keeps the focus of the window manager and nothing takes the keyboards again
         self.focus(game.GAME)
         self.edit("2:2:two", index=1)
@@ -190,6 +220,9 @@ class Lock(game.Case):
         try:
             seen = self.assert_locks()
             self.assertEqual({self.layouts_of(k) for k in seen["keyboards"]}, {("us", "")})
+            said = self.said()
+            self.assertEqual(len(said), 1, said)
+            self.assertIn("did not answer in time", said[0])
         finally:
             program.send_signal(signal.SIGCONT)
         self.wait(self.own, "the request that waited is carried out")
@@ -211,13 +244,63 @@ class Lock(game.Case):
         seen = self.assert_locks()
         self.assertEqual(self.commands(), [])
         self.assertLess(seen["after"], 0.5)
+        self.assertEqual(self.said(), [])
+
+    def test_window_manager_that_does_not_answer(self):
+        """Nothing that the lock asks for may hold it, together or apart; what is not known is the plain colour."""
+        self.put(os.path.join(self.root, "stuck"), "")
+        seen = self.lock()
+        self.assertLess(seen["after"], 1.0)
+        self.assertEqual((seen["argv"], self.said()), (["-f", "--show-keyboard-layout"], []))
+        self.serve(lambda c: time.sleep(3))
+        seen = self.lock()
+        self.assertLess(seen["after"], 1.0)
+        self.assertEqual((seen["argv"], len(self.said())), (["-f", "--show-keyboard-layout"], 1))
+        # a configuration that cannot be read to its end, as one on a disk that does not answer
+        config = os.path.join(self.home, ".config/sway/config")
+        os.unlink(config)
+        os.mkfifo(config)
+        self.assertLess(self.lock()["after"], 1.0)
+
+    def test_screens_that_are_no_screens(self):
+        for answer in ('{"name": 3}', '[3, null, {"active": true}]', "[" * 5000, '"x"', "", '[{"name": "DP-1", "active": true, "make": 3}]'):
+            with self.subTest(answer[:40]):
+                self.put(os.path.join(self.bin, "swaymsg"), f"#!/bin/sh\nprintf '%s' '{answer}'\n", 0o755)
+                self.assertEqual(self.lock()["argv"][:2], ["-f", "--show-keyboard-layout"])
+
+    def test_layout_shown_while_typing(self):
+        """swaylock's hide-keyboard-layout wins over the option to show it: no configuration of the image may have it."""
+        with open(os.path.join(FILES, "etc/skel/.config/swaylock/config"), encoding="utf-8") as f:
+            keys = [line.partition("=")[0].strip() for line in f]
+        self.assertNotIn("hide-keyboard-layout", keys)
+        found = [os.path.join(d, n) for d, _, names in os.walk(FILES) for n in names
+                 if "swaylock" in os.path.join(d, n) and not os.path.join(d, n).endswith("etc/skel/.config/swaylock/config")]
+        self.assertEqual(found, [], "another configuration of swaylock in the image: look at it here too")
+        with open(os.path.join(FILES, "etc/skel/.config/eww/scripts/power"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"lock\) eww close quick >/dev/null 2>&1 & exec ink-lock ;;")
+
+    def test_journal_that_does_not_read(self):
+        self.serve(lambda c: (c.recv(64), c.send(b"failed\n")))
+        folder = os.open(self.root, os.O_RDONLY)
+        self.addCleanup(os.close, folder)
+        sent = 1
+        while sent:         # until its queue is full, not only what one sender may have in flight
+            sent = 0
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as s:
+                try:
+                    while True:
+                        s.sendto(b"x", f"/proc/self/fd/{folder}/journal.sock")
+                        sent += 1
+                except BlockingIOError:
+                    pass
+        self.assert_locks()
 
     def test_dry_run_asks_and_marks_nothing(self):
         asked = []
         self.serve(lambda c: asked.append(c.recv(64)))
-        done = subprocess.run([INK_LOCK], env={**self.env, "INK_LOCK_DRY": "1"}, cwd=self.root, capture_output=True,
+        done = subprocess.run([self.lock_program], env={**self.env, "INK_LOCK_DRY": "1"}, cwd=self.root, capture_output=True,
                               text=True, timeout=20)
-        self.assertEqual(done.stdout, f"swaylock -f -i DP-1:{self.picture} -s fill\n")
+        self.assertEqual(done.stdout, f"swaylock -f --show-keyboard-layout -i DP-1:{self.picture} -s fill\n")
         self.assertEqual((asked, self.locks()), ([], []))
         self.assertFalse(os.path.exists(os.path.join(self.rt, game.LOCKED)))
 
@@ -232,6 +315,7 @@ class Lock(game.Case):
                 c.send(b"r")
                 time.sleep(0.2)
 
+        self.assertEqual(self.said(), [])
         for name, answer in {"never answers": silent, "one byte at a time": trickle,
                              "closes at once": lambda c: None, "garbage": lambda c: c.send(os.urandom(4096)),
                              "failed": lambda c: (c.recv(64), c.send(b"failed\n"))}.items():
@@ -239,6 +323,9 @@ class Lock(game.Case):
                 self.serve(answer)
                 try:
                     self.assertEqual(len(self.assert_locks()["held"]), 1)
+                    said = self.said()
+                    self.assertEqual(len(said), 1, said)
+                    self.assertIn("could not give" if name == "failed" else "did not answer in time", said[0])
                 finally:
                     self.remove_socket()
 
@@ -337,10 +424,14 @@ class Lock(game.Case):
                     self.assertEqual(self.assert_locks()["held"], [])
                 finally:
                     self.env = kept
-        with self.subTest("others may write to it"):
-            os.chmod(self.rt, 0o777)
+        for mode in (0o777, 0o770, 0o720, 0o702):
+            with self.subTest("others may write to it", mode=oct(mode)):
+                os.chmod(self.rt, mode)
+                self.assertEqual(self.assert_locks()["held"], [])
+                os.chmod(self.rt, 0o700)
+        with self.subTest("of another user"):       # a copy that takes itself for another one stands for it
+            self.lock_program = self.lock_copy(**{"st.st_uid == os.getuid()": "st.st_uid == os.getuid() + 1"})
             self.assertEqual(self.assert_locks()["held"], [])
-            os.chmod(self.rt, 0o700)
         self.assertEqual(asked, [])
 
 

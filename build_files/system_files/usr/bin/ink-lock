@@ -7,20 +7,25 @@ screen can be named by its connector (DP-1) or by "<make> <model> <serial>". Any
 back to the colour of the swaylock config. Arguments are passed on to swaylock.
 
 In a game, the game mode holds the keyboards in English (US): before locking, it is asked for each keyboard's own
-layout, so that the password is typed with it (feature 0017 R-17; the protocol is described in ink-game-mode).
+layout, so that the password is typed with it (feature 0017 R-17; the protocol is described in ink-game-mode). When they
+are not back in time the journal says so, and the lock screen shows the layout in use while you type.
+
+Everything that could make the screen wait shares one second: past it, what is not known yet is done without.
 
   ink-lock          lock now (what Super+L, the power menu and swayidle run)
   INK_LOCK_DRY=1 ink-lock    print the swaylock command instead of running it
 """
 import glob, json, os, re, shlex, subprocess, sys
-import fcntl, socket, stat, time
+import errno, fcntl, socket, stat, threading, time
 
 HOME = os.path.expanduser("~")
 FILES = [f"{HOME}/.config/sway/config"] + sorted(glob.glob(f"{HOME}/.config/ink/sway.d/*.conf"))
 LINE = re.compile(r'^\s*output\s+("[^"]+"|\S+)\s+(?:bg|background)\s+("[^"]+"|\S+)\s+(\S+)', re.I)
-# seconds given to the game mode, all steps together: the lock program must start within one second of the request
-# whatever the game mode does, and the rest of that second is for this program itself
-GAME_MODE_WAIT = 0.6
+# seconds, from the start of this program: the lock program must start within one second of the request, whatever the
+# window manager and the game mode do; the rest of that second is for the start of the two programs
+WAIT = 0.75
+GAME_MODE_WAIT = 0.65       # the part of it in which the game mode may answer
+JOURNAL = "/run/systemd/journal/socket"
 
 
 def wallpapers():
@@ -43,12 +48,32 @@ def wallpapers():
     return found
 
 
+class Later:
+    """The value of `what()`, worked out beside the rest on a thread; `get(end)` waits for it until `end`, then gives it, or
+    `otherwise` when it is not there or failed. The thread ends with this program, which the lock program replaces."""
+
+    def __init__(self, what, otherwise):
+        self.value = otherwise
+        self.thread = threading.Thread(target=self.work, args=(what,), daemon=True)
+        self.thread.start()
+
+    def work(self, what):
+        try:
+            self.value = what()
+        except Exception:
+            pass
+
+    def get(self, end):
+        self.thread.join(max(end - time.monotonic(), 0))
+        return self.value
+
+
 def outputs():
-    try:
-        out = subprocess.run(["swaymsg", "-t", "get_outputs", "-r"], capture_output=True, text=True, check=True).stdout
-        return [o for o in json.loads(out) if o.get("active")]
-    except (OSError, subprocess.CalledProcessError, ValueError):
-        return []
+    """[(name, "<make> <model> <serial>")] of the active screens."""
+    out = subprocess.run(["swaymsg", "-t", "get_outputs", "-r"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, check=True).stdout
+    return [(o["name"], f'{o.get("make", "")} {o.get("model", "")} {o.get("serial", "")}')
+            for o in json.loads(out) if o.get("active")]
 
 
 def private(st):
@@ -88,26 +113,44 @@ def mark_locked(folder, end):
 
 
 def ask_release(folder, end):
-    """Ask the game mode for the layouts and wait for its answer, until `end` at the latest."""
+    """Ask the game mode for the layouts and wait for its answer, until `end` at the latest. Returns the answer, b"" when a
+    program is there and gives none, None when no game mode runs."""
     def left():
         return max(end - time.monotonic(), 0.001)
+    answer = b""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(left())
-        s.connect(f"/proc/self/fd/{folder}/ink-game-mode.sock")
-        s.sendall(b"release\n")
-        answer = b""
-        while b"\n" not in answer and len(answer) < 64 and time.monotonic() < end:
-            s.settimeout(left())
-            chunk = s.recv(64)
-            if not chunk:
-                break
-            answer += chunk
+        try:
+            s.connect(f"/proc/self/fd/{folder}/ink-game-mode.sock")
+        except OSError as e:
+            # no file, or one that nobody listens to; a queue that is full is a program that does not answer
+            return None if e.errno in (errno.ENOENT, errno.ECONNREFUSED) else b""
+        try:
+            s.sendall(b"release\n")
+            while b"\n" not in answer and len(answer) < 64 and time.monotonic() < end:
+                s.settimeout(left())
+                chunk = s.recv(64)
+                if not chunk:
+                    break
+                answer += chunk
+        except OSError:
+            pass
+    return answer
 
 
-def layouts_back():
+def journal(text):
+    """One line in the journal, whoever started this program (a widget's command has its output elsewhere). It is sent
+    without waiting: a journal that does not read must not keep the screen open."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as s:
+            s.sendto(f"MESSAGE=ink-lock: {text}\nPRIORITY=4\nSYSLOG_IDENTIFIER=ink-lock\n".encode(), JOURNAL)
+    except OSError:
+        pass
+
+
+def layouts_back(end):
     """The lock comes first: nothing that fails or does not answer here keeps the screen open, so every error is
     dropped and the caller locks in every case."""
-    end = time.monotonic() + GAME_MODE_WAIT
     try:
         folder = runtime_folder()
         if folder is None:
@@ -117,28 +160,35 @@ def layouts_back():
                 mark_locked(folder, min(end, time.monotonic() + 0.1))   # the request keeps its share of the time
             except OSError:
                 pass        # the layouts are still asked for
-            ask_release(folder, end)
+            answer = ask_release(folder, end)
         finally:
             os.close(folder)
+        if answer is not None and answer != b"released\n":
+            why = "could not give the keyboards their own layouts back" if answer == b"failed\n" else "did not answer in time"
+            journal(f"the game mode {why}: a keyboard may still be in English (US) on the lock screen, which shows it")
     except Exception:
-        pass                # most often: no game mode is running
+        pass
 
 
 def main(argv):
-    found = wallpapers()
-    args = ["swaylock", "-f"]
-    for o in outputs():
-        ident = f'{o.get("make", "")} {o.get("model", "")} {o.get("serial", "")}'
-        img = found.get(o["name"]) or found.get(ident) or found.get("*")
+    begin = time.monotonic()
+    found, screens = Later(wallpapers, {}), Later(outputs, [])
+    dry = os.environ.get("INK_LOCK_DRY")
+    if not dry:
+        layouts_back(begin + GAME_MODE_WAIT)
+    # the layout in use is shown while the person types: after a game it may not be theirs yet
+    args = ["swaylock", "-f", "--show-keyboard-layout"]
+    images = found.get(begin + WAIT)
+    for name, ident in screens.get(begin + WAIT):       # a screen not known in time gets the plain colour
+        img = images.get(name) or images.get(ident) or images.get("*")
         if img:
-            args += ["-i", f'{o["name"]}:{img}']
+            args += ["-i", f"{name}:{img}"]
     if "-i" in args:
         args += ["-s", "fill"]
     args += argv[1:]
-    if os.environ.get("INK_LOCK_DRY"):
+    if dry:
         print(" ".join(shlex.quote(a) for a in args))
         return 0
-    layouts_back()
     os.execvp(args[0], args)
 
 
