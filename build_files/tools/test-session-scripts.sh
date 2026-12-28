@@ -406,7 +406,7 @@ looked() { logged swaymsg 'get_tree\|get_workspaces'; }
 count() { local n; n=$(grep -c -- "$2" "$gq/$1.log" 2>/dev/null) || :; echo "${n:-0}"; }
 
 gq_start winpill
-if within 3000 logged eww '^open winpill-r '; then ok "buttons: placed before the game"; else no "buttons: not placed before the game"; fi
+if within 3000 logged eww '^--no-daemonize open winpill-r '; then ok "buttons: placed before the game"; else no "buttons: not placed before the game"; fi
 sleep 0.5; gq_clear
 touch "$MARK"
 if within 2500 logged eww '^close winpill-l winpill-r'; then ok "buttons: taken away when the mark appears"; else no "buttons: not taken away when the mark appears"; fi
@@ -418,13 +418,13 @@ else ok "buttons: with the mark there, no position looked up, at a look of each 
 if [[ -s $gq/eww.log ]]; then no "buttons: the widget program asked again with the mark there: $(tr '\n' ';' <"$gq/eww.log")"
 else ok "buttons: taken away once, the widget program not asked again"; fi
 rm -f "$MARK"
-if within 3000 logged eww '^open winpill-r '; then ok "buttons: placed again within 3 s of the mark's removal, with no event"
+if within 3000 logged eww '^--no-daemonize open winpill-r '; then ok "buttons: placed again within 3 s of the mark's removal, with no event"
 else no "buttons: not placed again within 3 s of the mark's removal"; fi
 gq_stop
 touch "$MARK"; rm -f "$gq/run/ink-winpill.last"; gq_clear
 gq_run bash "$gq/s/winpill" show </dev/null >/dev/null 2>&1 || true
 gq_run bash "$gq/s/winpill" show </dev/null >/dev/null 2>&1 || true
-if ! looked && [[ $(count eww '^close winpill-l winpill-r') == 1 && $(count eww '^open ') == 0 ]]; then
+if ! looked && [[ $(count eww '^close winpill-l winpill-r') == 1 && $(count eww '\(^\| \)open ') == 0 ]]; then
     ok "buttons: two placings with the mark there close them once and look up nothing"
 else no "buttons: two placings with the mark there: eww [$(tr '\n' ';' <"$gq/eww.log" 2>/dev/null || true)]"; fi
 
