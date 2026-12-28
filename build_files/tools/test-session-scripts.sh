@@ -91,6 +91,9 @@
 #   blocked-answer    (finding 0014, R-3) what item 11 of try-launcher.sh takes for a widget program that does not
 #                     answer: the command's own error after its 5 s; not an answer, an empty success or a command that
 #                     does not end (TRY=<file> runs the case with another copy of try-launcher.sh)
+#   poll-limits       (finding 0016) a poll of the bar (qs, notifs, audio) ends although a program that it asks never
+#                     answers, or ignores the signal that asks it to end: it prints Bluetooth as off, the rest as told,
+#                     and leaves no process behind (RT_SCRIPTS=<folder> runs the case with other copies of the scripts)
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -856,6 +859,73 @@ ba_case 1 0 'bar-0: bar' '' 0 "a list of windows"
 ba_case 1 0 '' '' 0 "a success with nothing"
 ba_case 1 0 '' '' 1 "a failure with no text"
 ba_case 1 30 '' 'late' 1 "a command that does not end"
+
+case_ poll-limits
+# one stand-in under the name of each program that the polls ask. Those named in HANGS never answer: MODE=mute ends when
+# it is asked to, MODE=deaf ignores that, and both have a process of their own that holds the same output
+pl="$tmp/polls"
+mkdir -p "$pl/bin" "$pl/home/.config/eww/scripts" "$pl/run"
+chmod 0700 "$pl/run"
+cp "$RT_SCRIPTS"/{caffeine,qs,notifs,audio} "$pl/home/.config/eww/scripts/"
+chmod 0755 "$pl/home/.config/eww/scripts/"*
+cat >"$pl/bin/standin" <<'EOF'
+#!/bin/bash
+name=${0##*/}
+if [[ " $HANGS " == *" $name "* ]]; then
+    [[ $MODE == mute ]] || trap '' TERM
+    sleep 120 &
+    echo "$$ $!" >>"$PIDS"
+    wait
+    exit 0
+fi
+case "$name $*" in
+    'nmcli -t -f WIFI g') echo enabled ;;
+    'nmcli -t -f active,ssid dev wifi') printf '%s\n' 'no:other' 'yes:home' ;;
+    'bluetoothctl show') printf '%s\n' 'Controller 00:00:00:00:00:00' '	Powered: yes' ;;
+    'makoctl mode') printf '%s\n' default do-not-disturb ;;
+    'makoctl list -j') echo '[{"id":2,"app_name":"a","summary":"s","body":"b"}]' ;;
+    'makoctl history -j') echo '[{"id":1,"app_name":"a","summary":"s","body":"b"}]' ;;
+    'busctl get-property '*) echo 's "balanced"' ;;
+    'brightnessctl -m -c backlight') echo 'x,backlight,1,42%,2' ;;
+    'wpctl get-volume '*) echo 'Volume: 0.40' ;;
+    'pactl get-default-'*) echo name ;;
+    'pactl -f json list '*) echo '[{"index":7,"name":"name","description":"d"}]' ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod 0755 "$pl/bin/standin"
+for p in nmcli bluetoothctl makoctl busctl brightnessctl wpctl pactl pgrep; do ln -s standin "$pl/bin/$p"; done
+# poll MODE HANGS WANTED SCRIPT ARGUMENT...: the poll with the programs HANGS that never answer; 60 s is no limit of
+# the scripts, only what tells a poll that ends from one that does not
+poll() {
+    local mode=$1 hangs=$2 wanted=$3 got rc=0 pid left='' said; shift 3
+    said="$* with ${hangs:-no program} ${hangs:+$mode}"
+    : >"$pl/pids"
+    got=$(HANGS=$hangs MODE=$mode PIDS="$pl/pids" HOME="$pl/home" XDG_RUNTIME_DIR="$pl/run" PATH="$pl/bin:/usr/bin:/bin" \
+        timeout -k 1 60 bash "$pl/home/.config/eww/scripts/$1" "${@:2}" </dev/null 2>/dev/null) || rc=$?
+    for pid in $(<"$pl/pids"); do
+        if ps -o stat= -p "$pid" 2>/dev/null | grep -qv Z; then left+=" $pid"; kill -KILL "$pid" 2>/dev/null || true; fi
+    done
+    if [[ $rc != 0 ]]; then no "$said: status $rc (124: it did not end)"
+    elif [[ $got != "$wanted" ]]; then no "$said: printed [$got]"
+    elif [[ -n $left ]]; then no "$said: processes left:$left"
+    elif [[ -n $hangs && ! -s $pl/pids ]]; then no "$said: none was asked"
+    else ok "$said: ${wanted:0:100}"; fi
+}
+qs_all='{"wifi":true,"ssid":"home","bt":true,"dnd":true,"night":false,"caffeine":false,"profile":"balanced","bright":42}'
+qs_none='{"wifi":false,"ssid":"","bt":false,"dnd":false,"night":false,"caffeine":false,"profile":"unknown","bright":-1}'
+devices='{"sinks":[{"id":7,"desc":"d","default":true}],"sources":[{"id":7,"desc":"d","default":true}]}'
+poll '' '' "$qs_all" qs
+poll '' '' '{"dnd":true,"count":1,"items":[{"id":1,"app":"a","summary":"s","body":"b"}]}' notifs
+poll '' '' '{"vol":40,"muted":false}' audio sink
+poll '' '' "$devices" audio devices
+for m in mute deaf; do
+    poll $m bluetoothctl "${qs_all/'"bt":true'/'"bt":false'}" qs
+    poll $m 'nmcli bluetoothctl makoctl busctl brightnessctl' "$qs_none" qs
+    poll $m makoctl '{"dnd":false,"count":0,"items":[]}' notifs
+    poll $m wpctl '{"vol":0,"muted":true}' audio source
+    poll $m pactl '{"sinks":[],"sources":[]}' audio devices
+done
 
 case_ launch-applications
 # launch beside a stand-in of each application, on a search path that holds nothing else but what launch itself needs:
