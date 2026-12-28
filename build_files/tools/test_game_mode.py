@@ -14,10 +14,12 @@ folder of stand-ins, so a real `swaymsg` or `systemctl` cannot even be found:
     containers with its two weights;
   - `makoctl`, `eww` and `busctl` play the notification program, the widget program and the service of the power profiles,
     each with its state in a file, absent or slow when a test says so;
+  - the system bus is a socket of the throwaway folder where the class PowerService plays the same service;
   - every other program that a script could reach for only writes that it was started.
-Every call is written to a log with its arguments. The copy a test runs differs from the program by the path of the list
-of layouts (a short one), by the path of the power supplies (none, so on mains), by the name of the variable that holds the window manager's socket, and, in the tests that say
-so, by its delays. Signals are sent only to processes that the tests started.
+Every call is written to a log with its arguments. No test runs the program itself, which would ask the machine's own
+system bus: the copy that a test runs differs from it by the path of the list of layouts (a short one), by the path of the
+power supplies (none, so on mains), by the socket of the system bus, by the name of the variable that holds the window
+manager's socket, and, in the tests that say so, by its delays. Signals are sent only to processes that the tests started.
 
 --script runs the same tests against another copy of the program (used to see them fail on a changed one).
 """
@@ -29,9 +31,11 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -403,6 +407,169 @@ def keyboard(ident, layout="us,fr,fr", variant=",,bepo", index=0, **more):
 GAME = "steam_app_620"
 
 
+class PowerService:
+    """The system bus and, on it, the service of the power profiles as tuned-ppd plays it: a hold makes its profile the
+    active one, and ends with ReleaseProfile, with the connection of the program that asked for it, or when a person
+    chooses a profile, which it says in a signal. What a person chose (`base` in the state) is what is active when no
+    hold is left. Its state is the one that the stand-in `busctl` reads; `refuse` stands for a session that is over:
+    every request that needs a right is refused. It parses each message whole, and drops a connection that sends another
+    one than those that a D-Bus client sends."""
+
+    def __init__(self, case):
+        self.case, self.lock, self.holds, self.asked = case, threading.RLock(), {}, []
+        self.numbers = iter(range(4000000001, 4000001000))
+        self.server = socket.socket(socket.AF_UNIX)
+        folder = os.open(case.root, os.O_RDONLY)
+        self.server.bind(f"/proc/self/fd/{folder}/bus")
+        os.close(folder)
+        self.server.listen(16)
+        self.connections = []
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def close(self):
+        self.server.close()
+        for c in self.connections:
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def accept(self):
+        try:
+            while True:
+                c, _ = self.server.accept()
+                self.connections.append(c)
+                threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+        except OSError:
+            pass
+
+    def held(self):
+        """How many times a hold was asked for."""
+        return len([x for x in self.asked if x[3] == "HoldProfile"])
+
+    def settle(self):
+        """The active profile that follows from the holds and the person's choice."""
+        state = self.case.played("busctl")
+        self.case.play("busctl", active="performance" if self.holds else state["base"], by_service=True)
+
+    def choose(self, profile):
+        with self.lock:
+            ended, self.holds = self.holds, {}
+            self.case.play("busctl", active=profile, base=profile, by_service=True)
+            for number, c in ended.items():
+                self.signal(c, number)
+
+    def signal(self, c, number):
+        self.put(c, 4, struct.pack("<I", number), (1, "o", "/net/hadess/PowerProfiles"), (2, "s", "net.hadess.PowerProfiles"),
+                 (3, "s", "ProfileReleased"), (8, "g", "u"))
+
+    @staticmethod
+    def put(c, kind, body, *fields):
+        head = b""
+        for code, sort, value in fields:
+            head += bytes(-len(head) % 8) + bytes([code, 1]) + sort.encode() + b"\0"
+            if sort == "u":
+                head += bytes(-len(head) % 4) + struct.pack("<I", value)
+            else:
+                size = b"" if sort == "g" else bytes(-len(head) % 4)
+                head += size + (bytes([len(value)]) if sort == "g" else struct.pack("<I", len(value))) + value.encode() + b"\0"
+        try:
+            c.sendall(struct.pack("<4B3I", 108, kind, 1, 1, len(body), 77, len(head)) + head + bytes(-len(head) % 8) + body)
+        except OSError:
+            pass
+
+    def serve(self, c):
+        read = c.makefile("rb")
+        try:
+            uid = str(os.getuid()).encode().hex().encode()
+            if read.read(1) != b"\0" or read.readline() != b"AUTH EXTERNAL " + uid + b"\r\n":
+                return
+            c.sendall(b"OK 0123456789abcdef0123456789abcdef\r\n")
+            if read.readline() != b"BEGIN\r\n":
+                return
+            while self.message(c, read):
+                pass
+        except (OSError, struct.error, ValueError):
+            pass
+        finally:
+            with self.lock:
+                mine = [number for number, owner in self.holds.items() if owner is c]
+                for number in mine:
+                    del self.holds[number]
+                if mine:
+                    self.settle()
+            read.close()
+            c.close()
+
+    def message(self, c, read):
+        head = read.read(16)
+        if len(head) < 16:
+            return False
+        order, kind, flags, version, size, serial, length = struct.unpack("<4B3I", head)
+        fields = read.read(length + -length % 8)[:length]
+        body = read.read(size)
+        if (order, kind, flags, version) != (108, 1, 0, 1) or not serial:       # flags: nothing may be asked of a person
+            return False
+        found, at = {}, 0
+        while at < length:
+            at += -at % 8
+            code, sort = fields[at], fields[at + 2:at + 3]
+            at += 4
+            if sort == b"g":
+                end = at + 1 + fields[at]
+                value, at = fields[at + 1:end], end + 1
+            else:
+                at += -at % 4
+                end = at + 4 + struct.unpack_from("<I", fields, at)[0]
+                value, at = fields[at + 4:end], end + 1
+            found[code] = value.decode()
+        values, at = [], 0
+        for sort in found.get(8, ""):
+            at += -at % 4
+            number = struct.unpack_from("<I", body, at)[0]
+            at += 4
+            if sort == "s":
+                values.append(body[at:at + number].decode())
+                if body[at + number:at + number + 1] != b"\0":
+                    return False
+                at += number + 1
+            else:
+                values.append(number)
+        if at != size:
+            return False
+        self.asked.append((found[6], found[1], found[2], found[3], *values))
+        return self.carry_out(c, serial, found, values)
+
+    def carry_out(self, c, serial, found, values):
+        reply = lambda signature="", body=b"": self.put(c, 2, body, (5, "u", serial), *([(8, "g", signature)] if signature else []))
+        refuse = lambda: self.put(c, 3, b"", (4, "s", "org.freedesktop.DBus.Error.AccessDenied"), (5, "u", serial))
+        if found[6] == "org.freedesktop.DBus":
+            if found[3] == "Hello":
+                reply("s", struct.pack("<I", 4) + b":1.5\0")
+                self.put(c, 4, struct.pack("<I", 4) + b":1.5\0", (3, "s", "NameAcquired"), (8, "g", "s"))
+            else:
+                reply()
+            return True
+        state = self.case.played("busctl")
+        time.sleep(state.get("slow", 0))
+        with self.lock:
+            if state.get("absent") or state.get("refuse"):
+                refuse()
+            elif found[3] == "HoldProfile" and values[0] in state["offered"]:
+                number = next(self.numbers)
+                self.holds[number] = c
+                self.settle()
+                reply("u", struct.pack("<I", number))
+            elif found[3] == "ReleaseProfile" and self.holds.get(values[0]) is c:
+                del self.holds[values[0]]
+                self.signal(c, values[0])
+                self.settle()
+                reply()
+            else:
+                refuse()
+        return True
+
+
 class Case(unittest.TestCase):
     CHANGES = {}
 
@@ -424,6 +591,9 @@ class Case(unittest.TestCase):
             self.put(os.path.join(self.root, name), "")
         for name in ("makoctl", "eww", "busctl"):
             self.put(os.path.join(self.bin, name), FAKE_DESKTOP % self.root, 0o755)
+        self.put(os.path.join(self.root, "busctl.state"), "{}")
+        self.power = PowerService(self)
+        self.addCleanup(self.power.close)
         self.play("makoctl", modes=["default"])
         # the image's own configuration of the notification program, as `ink-sync` puts it in a home
         self.mako = os.path.join(self.home, ".config/mako/config")
@@ -440,6 +610,7 @@ class Case(unittest.TestCase):
             text = f.read()
         swaps = {'LAYOUTS = "/usr/share/X11/xkb/rules/evdev.lst"': f"LAYOUTS = {self.root + '/layouts'!r}",
                  'POWER = "/sys/class/power_supply"': f"POWER = {self.root + '/power'!r}",
+                 'BUS = "/run/dbus/system_bus_socket"': 'BUS = "/proc/self/cwd/bus"',      # it runs in the throwaway folder
                  '"SWAYSOCK"': '"TEST_WM_SOCKET"', **self.CHANGES, **(changes or {})}
         for old, new in swaps.items():
             self.assertIn(old, text)
@@ -557,10 +728,28 @@ class Case(unittest.TestCase):
     def commands(self, kind="input"):
         return [cmd for line in self.log("swaymsg") for cmd in line.get("ran", []) if kind in (cmd[0], None)]
 
+    def listening(self, name):
+        """A socket that a window manager listens on, and the variable that names it to the program."""
+        s = socket.socket(socket.AF_UNIX)
+        self.addCleanup(s.close)
+        folder = os.open(self.root, os.O_RDONLY)
+        s.bind(f"/proc/self/fd/{folder}/{name}")
+        os.close(folder)
+        s.listen(16)
+        return s, {"TEST_WM_SOCKET": f"/proc/self/cwd/{name}"}      # its working folder is the throwaway one
+
     # the desktop and the machine
 
-    def play(self, prog, **values):
-        """The state of a program of the desktop, as one step; a value of None removes it."""
+    def play(self, prog, by_service=False, **values):
+        """The state of a program of the desktop, as one step; a value of None removes it. An active profile given by a
+        test is a person's choice, which ends every hold."""
+        if prog == "busctl" and not by_service:
+            with self.power.lock:
+                active = values.pop("active", None)
+                self.play(prog, by_service=True, **values)
+                if active:
+                    self.power.choose(active)
+            return
         path = os.path.join(self.root, prog + ".state")
         old = self.played(prog) if os.path.exists(path) else {}
         self.put(path + ".test", json.dumps({k: v for k, v in {**old, **values}.items() if v is not None}))
@@ -962,7 +1151,7 @@ class Keyboards(Case):
                     os.unlink(armed)
                     p.poll() is None and p.kill()
                     p.wait()
-                    self.script = SCRIPT
+                    self.script = self.copy()
                     self.assertEqual(self.tool("restore").returncode, 0, self.journal())
                     self.assertEqual((self.keyboards(), self.record()), (before, None))
 
@@ -1452,7 +1641,7 @@ class Failure(Case):
         self.until(lambda: "ink-game-mode: power profile: " in self.journal(), 2)
         self.quiet(2)
         tries = lambda: (len([x for x in self.log("swaymsg") if "get_inputs" in x["argv"]]),
-                         len([x for x in self.log("busctl") if "set-property" in x["argv"]]))
+                         self.power.held())
         before = tries()
         self.assertGreaterEqual(min(before), 4)
         self.quiet(1.5)
@@ -1574,26 +1763,18 @@ class Failure(Case):
                 if nth <= (4 if leaving else 2):      # the number of requests that each way takes
                     self.assertTrue(killed, (leaving, nth))
 
-    def listening(self, name):
-        s = socket.socket(socket.AF_UNIX)
-        self.addCleanup(s.close)
-        folder = os.open(self.root, os.O_RDONLY)
-        s.bind(f"/proc/self/fd/{folder}/{name}")
-        os.close(folder)
-        s.listen(16)
-        return s, {"TEST_WM_SOCKET": f"/proc/self/cwd/{name}"}      # its working folder is the throwaway one
-
     def alone(self, env):
-        """The program of the unit when no window manager answers; it does no first look."""
+        """The program of the unit when the window manager answers nothing, once it ended or looks for another one."""
         self.choose()
         self.change(refuse=["get_", "input"])
-        self.event("end")
         with open(os.path.join(self.root, "journal"), "a") as err:
             p = subprocess.Popen([self.script, "run"], env={**self.env, **env}, cwd=self.root, stdin=subprocess.DEVNULL,
                                  stdout=err, stderr=err)
         self.procs.append(p)
-        self.until(lambda: any("subscribe" in x["argv"] for x in self.log("swaymsg")), 10)
-        self.event("end")
+        end = time.monotonic() + 30
+        while p.poll() is None and not self.asked_environment() and time.monotonic() < end:
+            self.event("end")       # each subscription ends as soon as it is there
+            time.sleep(0.1)
         return p
 
     def asked_environment(self):
@@ -1643,10 +1824,6 @@ class Failure(Case):
         # it is there: the program is to be started again, and nobody waits for another one
         _, env = self.listening("wm1")
         p = self.alone(env)
-        end = time.monotonic() + 20
-        while p.poll() is None and time.monotonic() < end:
-            self.event("end")
-            time.sleep(0.1)
         self.assertEqual(p.poll(), 1)
         self.assertEqual(self.asked_environment(), 0)
 
@@ -1689,9 +1866,15 @@ class Failure(Case):
         self.tool("off")
         self.assertEqual({line["prog"] for line in self.log()}, {"swaymsg", "systemctl", "makoctl", "eww", "busctl"})
         self.assertTrue(all(line["argv"][0] == "--user" for line in self.log("systemctl")))
-        # of the one system service it speaks to, nothing but the active profile is changed
-        self.assertEqual({tuple(line["argv"][1:5]) for line in self.log("busctl") if "get-property" not in line["argv"]},
-                         {("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles", "ActiveProfile")})
+        # of the one system service it speaks to, nothing is set: its performance profile is held, then let go
+        self.assertEqual({line["argv"][1] for line in self.log("busctl")}, {"get-property"})
+        service = ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles")
+        bus = ("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+        rule = "type='signal',sender='net.hadess.PowerProfiles',interface='net.hadess.PowerProfiles',member='ProfileReleased'"
+        self.assertEqual(self.power.asked[:4], [
+            (*bus, "Hello"), (*bus, "AddMatch", rule),
+            (*service, "HoldProfile", "performance", "a game is open", "ink-game-mode"),
+            (*service, "ReleaseProfile", 4000000001)])
 
     def test_record_only_in_the_runtime_folder(self):
         def files():
@@ -2451,6 +2634,56 @@ class Machine(Case):
     def profile(self):
         return self.played("busctl")["active"]
 
+    HELD = " " * 16 + "self.held = ProfileHold(self.FAST, self.wake)\n"
+
+    def test_profile_back_once_the_session_is_over(self):
+        """R-37: with the window manager gone in a game, the service refuses every request that needs a right, from this
+        program, from `restore` and from the next start; and what a person chose is what the service kept."""
+        for how in ("killed", "window manager gone", "stopped"):
+            with self.subTest(how=how):
+                name = "wm-" + how.replace(" ", "-")
+                manager, env = self.listening(name)
+                p = self.start(env)
+                self.focus(GAME)
+                self.until(lambda: self.profile() == "performance", 3)
+                self.assertEqual(self.played("busctl")["base"], "balanced")
+                self.play("busctl", refuse=True)
+                if how == "killed":
+                    p.kill()
+                elif how == "stopped":
+                    p.terminate()
+                else:
+                    manager.close()
+                    self.change(refuse=["get_", "input"])
+                    self.event("end")
+                self.until(lambda: self.profile() == "balanced", 10)
+                p.wait(30)
+                self.assertEqual(self.tool("restore", env=env).returncode, 0)
+                self.assertIsNone(self.kept("power profile"))
+                self.assertEqual(self.profile(), "balanced")
+                self.play("busctl", refuse=False)
+                self.change(refuse=[])
+                self.focus(None)
+
+    def test_end_of_a_hold_said_by_another_program(self):
+        """Any program of the machine may send a signal to this one: only the number of the hold counts. And a bus that
+        says anything else ends nothing but the hold."""
+        self.start()
+        self.focus(GAME)
+        self.until(lambda: self.profile() == "performance", 2)
+        c = self.power.connections[-1]
+        for number in (0, 1, 4000000002, 2 ** 32 - 1):
+            self.power.signal(c, number)
+        self.power.put(c, 4, b"", (3, "s", "ProfileReleased"), (8, "g", "u"))
+        self.power.put(c, 4, b"\x01", (3, "s", "ProfileReleased"), (8, "g", "y"))
+        self.quiet(0.5)
+        self.assertEqual((self.profile(), self.power.held()), ("performance", 1))
+        self.assertIn("former", self.kept("power profile"))
+        c.sendall(struct.pack("<4B3I", 108, 4, 1, 1, 2 ** 31, 1, 2 ** 31))      # a message of 4 GiB
+        self.until(lambda: self.kept("power profile").get("decided"), 2)
+        self.until(lambda: self.profile() == "balanced", 2)
+        self.enter()
+
     def test_performance_on_mains(self):
         for supplies in ({}, {"AC": {"type": "Mains", "online": "1"}, "BAT0": {"type": "Battery", "status": "Discharging"}},
                          {"mouse": {"type": "Battery", "scope": "Device", "status": "Discharging"}},
@@ -2468,6 +2701,7 @@ class Machine(Case):
         # not offered, or active already: nothing is asked for
         for state in ({"offered": ["balanced"]}, {"active": "performance", "offered": ["balanced", "performance"]}):
             self.play("busctl", **state)
+            held = self.power.held()
             self.put(os.path.join(self.root, "log"), "")
             p = self.start()
             self.focus(GAME)
@@ -2475,7 +2709,7 @@ class Machine(Case):
             self.quiet(0.3)
             p.terminate()
             p.wait(10)
-            self.assertEqual([x for x in self.log("busctl") if "set-property" in x["argv"]], [])
+            self.assertEqual(self.power.held(), held)
             self.focus(None)
 
     def test_profile_put_back_unless_changed(self):
@@ -2518,6 +2752,7 @@ class Machine(Case):
                 self.until(lambda: self.profile() == "performance", 2)
                 self.quiet(0.3)
                 self.play("busctl", active=chosen)
+                self.until(lambda: self.kept("power profile").get("decided"), 2)      # the service said so
                 for _ in range(2):
                     p.kill()
                     p.wait()
@@ -2592,6 +2827,7 @@ class Machine(Case):
             self.until(lambda: self.profile() == "performance", 2)
             self.quiet(0.5)
         self.play("busctl", active="balanced")
+        self.until(lambda: self.kept("power profile").get("decided"), 2)
         for restore in (False, True):
             p.kill()
             p.wait()
@@ -2602,14 +2838,13 @@ class Machine(Case):
             self.assertEqual(self.profile(), "balanced")
 
     def test_profile_chosen_between_a_kill_and_the_restart(self):
-        """The record holds the former profile and does not say whether the change was made; the active one is neither."""
-        change = " " * 20 + "self.set(self.FAST)\n"
-        self.script = self.copy({change: " " * 20 + "os.abort()\n"})
+        """The record holds the former profile, whether the other one was held or not; the active one is neither."""
+        self.script = self.copy({self.HELD: " " * 16 + "os.abort()\n"})
         self.change(tree=tree(window(cls=GAME, focused=True)))
         self.choose()
         subprocess.run([self.script, "run"], env=self.env, cwd=self.root, stderr=subprocess.DEVNULL, timeout=20)
         self.play("busctl", active="power-saver")
-        self.script = SCRIPT
+        self.script = self.copy()
         self.start()
         self.quiet(1)
         self.assertEqual(self.profile(), "power-saver")
@@ -2633,16 +2868,16 @@ class Machine(Case):
             self.focus(None)
 
     def test_killed_around_the_change_of_the_profile(self):
-        """The record holds the former profile, and the program did not live to say whether the change was made."""
+        """The record holds the former profile, and nothing says whether the other one was held; it is not any more."""
         for made in (False, True):
-            change = " " * 20 + "self.set(self.FAST)\n"
-            self.script = self.copy({change: change * made + " " * 20 + "os.abort()\n"})
+            self.script = self.copy({self.HELD: self.HELD * made + " " * 16 + "os.abort()\n"})
             self.change(tree=tree(window(cls=GAME, focused=True)))
             self.choose()
+            held = self.power.held()
             subprocess.run([self.script, "run"], env=self.env, cwd=self.root, stderr=subprocess.DEVNULL, timeout=20)
-            self.assertEqual((self.profile(), self.kept("power profile")["former"]),
-                             ("performance" if made else "balanced", "balanced"))
-            self.script = SCRIPT
+            self.until(lambda: self.profile() == "balanced", 2)
+            self.assertEqual((self.power.held() - held, self.kept("power profile")["former"]), (made, "balanced"))
+            self.script = self.copy()
             p = self.start()
             self.until(lambda: self.profile() == "performance", 2)
             self.focus("firefox")
@@ -2652,14 +2887,14 @@ class Machine(Case):
             p.wait(10)
 
     def test_killed_once_the_former_profile_is_back(self):
-        self.script = self.copy({"        self.set(former)\n        return False\n": "        self.set(former)\n        os.abort()\n"})
+        self.script = self.copy({"            self.let_go()\n        else:": "            self.let_go()\n            os.abort()\n        else:"})
         p = self.start()
         self.focus(GAME)
-        self.until(lambda: (self.kept("power profile") or {}).get("set"), 2)
+        self.until(lambda: self.profile() == "performance", 2)
         p.terminate()
         p.wait(10)
         self.assertEqual((self.profile(), self.kept("power profile") is None), ("balanced", False))
-        self.script = SCRIPT
+        self.script = self.copy()
         self.assertEqual(self.tool("restore").returncode, 0)
         self.assertEqual((self.profile(), self.record()), ("balanced", None))
 
@@ -2683,7 +2918,7 @@ class Machine(Case):
         self.focus(GAME)
         self.until(lambda: self.shows()[1], 2)
         self.quiet()
-        self.assertEqual((self.profile(), self.log("busctl")), ("balanced", []))
+        self.assertEqual((self.profile(), self.log("busctl"), self.power.asked), ("balanced", [], []))
 
     def test_unplugged_in_the_game(self):
         self.script = self.copy({"MAINS_EVERY = 10 ": "MAINS_EVERY = 0.3 "})

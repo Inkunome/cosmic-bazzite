@@ -69,6 +69,7 @@ LINGER = 2              # seconds the settings of an open game stay after its la
 SILENCE_EVERY = 10      # seconds between two looks at the notification program in a game: it may have been started again
 REWRITE = 30            # seconds between two writings of the widgets' variable in a game
 MAINS_EVERY = 10        # seconds between two looks at the mains while the performance profile is held
+PROFILE_TIMEOUT = 5     # seconds given to the service of the power profiles, which answers once a profile is applied
 OUTPUT_TIMEOUT = 10     # seconds given to a change of a screen, which the window manager answers once it is done
 CHECK = 2               # seconds after which a screen that has not what was asked for does not take it
 LOOK_BACK = 0.4         # between two looks at a screen meanwhile
@@ -635,6 +636,7 @@ class Part:
     def __init__(self, record):
         self.record = record
         self.on = False
+        self.wake = None        # called when something ended by itself: asks for a look at the part (set by its Runner)
         self.again = False      # this end is followed by a new start: what was decided for the open game is kept
         self.windows = None     # the open game windows, once this program knows of them
 
@@ -890,26 +892,152 @@ class Containers(Part):
         self.forget()
 
 
+class ProfileHold:
+    """A profile held through the service of the power profiles, on a connection of its own to the system bus. The service
+    ends the hold when that connection closes, whatever ended this program: that takes no right, whereas a change of the
+    profile is refused to a program whose session is over (R-37). It also ends it when another profile is chosen, and says
+    so with a signal, which a thread waits for: `lost` is then true and `wake` is called.
+
+    What is read comes from the bus daemon. Any user may send a signal to this connection, so one counts only with the
+    number that the service gave for this hold and to nobody else; the bus lets no reply through that was not asked for."""
+    BUS = "/run/dbus/system_bus_socket"
+    DAEMON = ("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+    SERVICE = ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles")
+    RULE = "type='signal',sender='net.hadess.PowerProfiles',interface='net.hadess.PowerProfiles',member='ProfileReleased'"
+    CALL, REPLY, ERROR, SIGNAL = 1, 2, 3, 4
+
+    def __init__(self, profile, wake):
+        self.wake, self.lost, self.ended, self.serial = wake, False, False, 0
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.socket.settimeout(PROFILE_TIMEOUT)
+            self.socket.connect(self.BUS)
+            self.socket.sendall(b"\0AUTH EXTERNAL " + str(os.getuid()).encode().hex().encode() + b"\r\n")
+            answer = b""
+            while not answer.endswith(b"\r\n") and len(answer) < 256:
+                answer += self.take(1)
+            if not answer.startswith(b"OK "):
+                raise Failed("the system bus does not take the connection")
+            self.socket.sendall(b"BEGIN\r\n")
+            self.call(self.DAEMON, "Hello")
+            self.call(self.DAEMON, "AddMatch", self.RULE)
+            order, body = self.call(self.SERVICE, "HoldProfile", profile, "a game is open", "ink-game-mode")
+            self.number, = struct.unpack(order + "I", body)
+            self.socket.settimeout(None)
+        except (OSError, struct.error) as e:
+            self.socket.close()
+            raise Failed(f"the profile {profile} cannot be held ({e})") from e
+        except Failed:
+            self.socket.close()
+            raise
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+
+    def send(self, to, member, *values):
+        """Send a call whose arguments are texts and numbers. Its flags are 0: nothing may be asked of a person for it."""
+        def text(out, value, size="<I"):
+            out += bytes(-len(out) % struct.calcsize(size)) + struct.pack(size, len(value)) + value.encode() + b"\0"
+        fields, body = bytearray(), bytearray()
+        signature = "".join("u" if isinstance(value, int) else "s" for value in values)
+        for value in values:
+            if isinstance(value, int):
+                body += bytes(-len(body) % 4) + struct.pack("<I", value)
+            else:
+                text(body, value)
+        name, path, interface = to
+        for code, kind, value in ((1, "o", path), (2, "s", interface), (3, "s", member), (6, "s", name), (8, "g", signature)):
+            if value:
+                fields += bytes(-len(fields) % 8) + bytes([code])
+                text(fields, kind, "B")
+                text(fields, value, "B" if kind == "g" else "<I")
+        self.serial += 1
+        head = struct.pack("<4B3I", ord("l"), self.CALL, 0, 1, len(body), self.serial, len(fields))
+        self.socket.sendall(head + fields + bytes(-len(fields) % 8) + body)
+
+    def take(self, size):
+        data = b""
+        while len(data) < size:
+            more = self.socket.recv(size - len(data))
+            if not more:
+                raise ConnectionResetError("the connection ended")
+            data += more
+        return data
+
+    def receive(self):
+        """(kind, byte order, header fields, body) of the next message."""
+        head = self.take(16)
+        order = "<" if head[:1] == b"l" else ">"
+        _, kind, _, _, size, _, fields = struct.unpack(order + "4B3I", head)
+        if size + fields > SIZE_MAX:
+            raise ConnectionAbortedError("a message is too long")
+        rest = self.take(fields + -fields % 8 + size)
+        return kind, order, rest[:fields], rest[len(rest) - size:]
+
+    def call(self, to, member, *values):
+        """Send a call and return the byte order and the body of its reply: one call at a time waits for one."""
+        self.send(to, member, *values)
+        while True:
+            kind, order, _, body = self.receive()
+            if kind == self.REPLY:
+                return order, body
+            if kind == self.ERROR:
+                raise Failed(f"{member} was refused")
+
+    def watch(self):
+        """Wait for the end of the hold, or for the reply to the request that ends it."""
+        try:
+            while True:
+                kind, order, fields, body = self.receive()
+                if kind in (self.REPLY, self.ERROR):
+                    return
+                if kind == self.SIGNAL and not self.ended and b"\0ProfileReleased\0" in fields \
+                        and body == struct.pack(order + "I", self.number):
+                    break
+        except (OSError, struct.error):
+            pass
+        if not self.ended:
+            self.lost = True
+            self.wake()
+
+    def end(self):
+        """End the hold. The request is for its reply, which comes once the former profile is back; the service may refuse
+        it, or not answer, and the end of the connection ends the hold in every case."""
+        self.ended = True
+        try:
+            if not self.lost:
+                self.send(self.SERVICE, "ReleaseProfile", self.number)
+                self.thread.join(PROFILE_TIMEOUT)
+            self.socket.shutdown(socket.SHUT_RDWR)      # wakes a thread that still waits
+        except OSError:
+            pass
+        self.thread.join(1)
+        self.socket.close()
+
+
 class Profile(Part):
-    """The performance profile while a game is open, on mains power (R-33 to R-35). Nothing is asked of a person:
-    `busctl set-property` does not allow a question, so a change that would need a password is refused.
+    """The performance profile while a game is open, on mains power (R-33 to R-35). It is held, not set: the profile of the
+    person stays the service's own, which gives it back however this program ends.
 
     The profile is decided once for a game, that is for as long as one of its windows is open. The record holds `former`,
-    with `set` once the change was made, or `decided` when nothing is to be done until the last game window closes: another
-    profile was chosen, or the machine is on battery."""
+    the profile found, while it is held, or `decided` when nothing is to be done until the last game window closes: another
+    profile was chosen, or the machine is on battery. A program started again after a kill finds the former one back; any
+    other was chosen meanwhile."""
     name = "power profile"
     of_session = False
     linger = LINGER
-    SERVICE = ("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles")
     FAST = "performance"
     PROFILE = re.compile(r"[a-z][a-z-]{0,63}")
+
+    def __init__(self, record):
+        super().__init__(record)
+        self.held = None
 
     def wanted(self, state):
         return bool(state.games)
 
     def read(self):
         """(active profile, profiles offered)."""
-        status, out = call(["busctl", "--json=short", "get-property", *self.SERVICE, "ActiveProfile", "Profiles"])
+        status, out = call(["busctl", "--json=short", "get-property", *ProfileHold.SERVICE, "ActiveProfile", "Profiles"])
         try:
             active, offered = (json.loads(line)["data"] for line in out.decode("utf-8", "replace").strip().split("\n"))
             offered = [p["Profile"]["data"] for p in offered]
@@ -919,55 +1047,42 @@ class Profile(Part):
             raise Failed("the active profile cannot be read")
         return active, offered
 
-    def set(self, profile):
-        if call(["busctl", "set-property", *self.SERVICE, "ActiveProfile", "s", profile])[0] != 0:
-            raise Failed(f"the profile {profile} was refused")
-
     def hold(self, state):
         over, value = self.follow(state), self.value() or {}
-        if over:        # only what is still held of it counts: it is held on, for the new game
-            value = {"former": value["former"]} if "former" in value and self.read()[0] == self.FAST else {}
-            self.anew(state, **value)
+        if over:        # the program that held a profile for these games has ended, and its hold with it
+            value = {}
+            self.anew(state)
         if value.get("decided") is True:
             return None
-        mains, former = on_mains(), value.get("former")
-        if former is not None and not mains:
-            self.back(value)        # unplugged in the game: the battery is spared, until the next game (R-35)
-        elif former is not None and self.on:
-            return MAINS_EVERY      # a look at a few files of /sys, only while a game is open and the profile changed
+        mains = on_mains()
+        if self.held and not self.held.lost and mains:
+            return MAINS_EVERY      # a look at a few files of /sys, only while a game is open and the profile held
+        if self.held:       # another one was chosen; or unplugged in the game: the battery is spared, until the next (R-35)
+            self.let_go()
         elif mains:
             active, offered = self.read()
-            if former is None or value.get("set") is not True:
-                # a new game; or the program was killed, or refused, before it could say that the change was made
-                if active != self.FAST and self.FAST in offered and former in (None, active):
-                    self.keep(former=active, windows=self.windows)
-                    self.set(self.FAST)
-                    former = active
-                    active = self.FAST
-            if former is not None and active == self.FAST:
-                self.keep(former=former, set=True, windows=self.windows)
-                self.on = True
+            former = value.get("former")
+            # after a kill, the performance one may be the last hold's, not ended yet, or a choice: held on in both cases
+            if self.FAST in offered and (active != self.FAST if former is None else active in (former, self.FAST)):
+                self.keep(former=former or active, windows=self.windows)
+                self.held = ProfileHold(self.FAST, self.wake)
                 return MAINS_EVERY
         self.keep(decided=True, windows=self.windows)
         return None
 
+    def let_go(self):
+        held, self.held = self.held, None
+        held.end()
+
     def release(self, final=False):
         value = self.value() or {}
-        chosen = value.get("decided") is True or self.back(value)
+        if self.held:
+            chosen = self.held.lost
+            self.let_go()
+        else:       # held by a program that was killed, if at all: a profile that is neither of the two was chosen since
+            former = value.get("former")
+            chosen = value.get("decided") is True or former is not None and self.read()[0] not in (former, self.FAST)
         self.forget({"decided": True, "windows": value.get("windows")} if chosen else None)
-
-    def back(self, value):
-        """Set the former profile again; True when the person chose another one since the change (R-34), which stays."""
-        former = value.get("former")
-        if not isinstance(former, str) or not self.PROFILE.fullmatch(former):
-            return False
-        active = self.read()[0]
-        if active != self.FAST:     # the former one is a choice too, unless the change may not have been made
-            return active != former or value.get("set") is True
-        # from here on, the former one is this program's doing again
-        self.keep(former=former, windows=value.get("windows"))
-        self.set(former)
-        return False
 
 
 def on_mains():
@@ -1275,10 +1390,16 @@ class Runner(threading.Thread):
         self.due = self.leave_at = None
         self.failures = 0
         self.back = False       # everything was put back at the end
+        part.wake = self.look
 
     def tell(self, state):
         with self.lock:
             self.state, self.news = state, True
+            self.lock.notify()
+
+    def look(self):
+        with self.lock:
+            self.news = True
             self.lock.notify()
 
     def finish(self):

@@ -30,7 +30,7 @@ TimeoutStopSec=30
 # A stop signals the program alone, so that the requests it has in flight to put things back are not cut.
 KillMode=mixed
 
-# The program needs Unix sockets (window manager, notification and service managers) and no privilege. Only what a
+# The program needs Unix sockets (window manager, service manager, system bus) and no privilege. Only what a
 # user unit applies without a mount or user namespace is set: ProtectSystem, ProtectHome, PrivateTmp, PrivateNetwork
 # and the other Protect* would need one, and capability and device rules are not a user manager's to apply.
 # MemoryDenyWriteExecute is left out because the programs it calls may be written in Python with foreign bindings.
