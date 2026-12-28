@@ -89,6 +89,7 @@ if ! eww active-windows 2>/dev/null | grep -q "^$1:"; then
     # next one open for ever
     eww update "$2_pop=false" >/dev/null 2>&1
     eww --no-daemonize open "$1" --arg "mon=$3" >/dev/null 2>&1
+    "$(dirname "$(readlink -f "$0")")/screens" quiet   # in a game, the polls that this opening started stop at once
 fi
 [[ -n ${4:-} ]] && eval "$4"
 exit 0

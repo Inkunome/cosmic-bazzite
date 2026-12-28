@@ -4,6 +4,7 @@
 #   screens apply [--changed]   (re)open the right windows on every active output (--changed: only if the screens differ
 #                               from the last layout)
 #   screens watch   re-apply whenever outputs change (plug, unplug, rotate)
+#   screens quiet   in a game, stop the polls that opening a window has started again (run after each opening)
 # feature 0009 R-46: a value read from another program is used in shell arithmetic only once it is ASCII digits
 digits_only() { local v; for v; do case ${!v-} in ''|*[!0123456789]*) return 1 ;; esac; done; }
 here=$(readlink -f "$0")
@@ -77,6 +78,20 @@ rt_open() {
 # probes the monitors again, and two layouts or two probes are not kept from running at once
 SIG=ink-screens.sig MAP=ink-eww-monitors
 
+# feature 0017: the game mode's mark, a regular file of the runtime folder that another program writes and removes;
+# with no usable runtime folder there is none
+game_quiet() { in_runtime game_quiet_here; }
+# shellcheck disable=SC2329 # run through in_runtime
+game_quiet_here() { rt_usable ink-game-mode.quiet && [[ -f ink-game-mode.quiet ]]; }
+# quiet: the widget program starts the polls of a window that it opens, whatever their :run-while says, and stops them
+# when the variable `game` is written again (feature 0017, R-27). At the end of a game the mark is removed before the
+# variable is written false: a mark gone after this writing means that the writing may have come last, and it is undone
+quiet() {
+    game_quiet || return 0
+    timeout 3 eww update game=true >/dev/null 2>&1
+    game_quiet || timeout 3 eww update game=false >/dev/null 2>&1
+}
+
 # What the layout depends on: which screens there are, and the shape of each after rotation.
 sig() {
     swaymsg -t get_outputs -r | jq -r '[.[] | select(.active) | "\(.name) \(.model) \(.rect.width)x\(.rect.height)"] | join(";")'
@@ -149,6 +164,7 @@ apply() {
         if ((h > w)); then eww --no-daemonize open dock --id "dock-$idx" --arg "mon=$mon"; eww --no-daemonize open clock-big --id "clock-$idx" --arg "mon=$mon"; eww --no-daemonize open ws-dock --id "wsd-$idx" --arg "mon=$mon" --arg "out=$name"
         else eww --no-daemonize open bar --id "bar-$idx" --arg "mon=$mon" --arg "out=$name"; eww --no-daemonize open strip --id "strip-$idx" --arg "mon=$mon"; fi
     done
+    quiet
     # the pill on the focused window is closed with the daemon: put it back
     [[ -x "$(dirname "$here")/winpill" ]] && "$(dirname "$here")/winpill" show >/dev/null 2>&1 &
     rt_write "$SIG" "$(sig)"
@@ -168,6 +184,7 @@ case "${1:-apply}" in
         done ;;
     probe) probe ;;
     map) map ;;
-    *) echo "usage: screens apply|watch|probe|map" >&2; exit 1 ;;
+    quiet) quiet ;;
+    *) echo "usage: screens apply|watch|probe|map|quiet" >&2; exit 1 ;;
 esac
 exit 0

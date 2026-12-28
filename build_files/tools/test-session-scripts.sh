@@ -94,6 +94,9 @@
 #   poll-limits       (finding 0016) a poll of the bar (qs, notifs, audio) ends although a program that it asks never
 #                     answers, or ignores the signal that asks it to end: it prints Bluetooth as off, the rest as told,
 #                     and leaves no process behind (RT_SCRIPTS=<folder> runs the case with other copies of the scripts)
+#   quiet-openings    (feature 0017 R-27) in a game each opening of a panel or of the bars is followed by a writing of
+#                     `game`, which stops the polls that it started, after the release of dash's lock; none out of a
+#                     game; undone when the game ends meanwhile (RT_SCRIPTS=<folder> as above)
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -926,6 +929,63 @@ for m in mute deaf; do
     poll $m wpctl '{"vol":0,"muted":true}' audio source
     poll $m pactl '{"sinks":[],"sources":[]}' audio devices
 done
+
+case_ quiet-openings
+# the scripts that open a panel or the bars, copied together beside stand-ins; the widget program's records each opening
+# and each writing of `game`, with the lock of dash when it is held at that moment, and ends the game (removes the mark)
+# at the first writing when ENDS is set
+qo="$tmp/qo"
+mkdir -p "$qo"/{s,bin,home,run}
+chmod 0700 "$qo/run"
+cp "$RT_SCRIPTS"/{dash,popopen,screens} "$qo/s/"
+for f in apps expose winpill; do printf '%s\n' '#!/bin/sh' ':' >"$qo/s/$f"; done
+cat >"$qo/bin/swaymsg" <<'EOS'
+#!/bin/sh
+case "$*" in
+    *get_outputs*) echo '[{"name":"DP-9","model":"m","active":true,"focused":true,"rect":{"width":1920,"height":1080}}]' ;;
+esac
+EOS
+cat >"$qo/bin/eww" <<'EOS'
+#!/bin/bash
+[[ $1 == --no-daemonize ]] && shift
+held=''; [[ ! -d $QO/run/ink-dash.lock.d ]] || held=' lock held'
+case "$1 $2" in
+    'ping '*) echo pong ;;
+    'get '*) echo true ;;
+    'open '*) [[ $2 == clock-big ]] || echo "open $2" >>"$QO/log"; echo "$2: $2" >>"$QO/open"; [[ $3 != --id ]] || echo "$4: $2" >>"$QO/open" ;;
+    'close '*) : >"$QO/open" ;;
+    'active-windows '*) cat "$QO/open" ;;
+    'update game='*) echo "${2}$held" >>"$QO/log"; [[ -z $ENDS ]] || rm -f "$QO/run/ink-game-mode.quiet" ;;
+esac
+exit 0
+EOS
+chmod 0755 "$qo/bin/"* "$qo/s/"*
+# qo_case WANTED MARK ENDS SCRIPT ARGUMENT...: MARK is `mark`, `none` or `link`; what was opened and written, in order
+qo_case() {
+    local wanted=$1 mark=$2 ends=$3 got; shift 3
+    rm -rf "$qo/run/"* "$qo/target"; : >"$qo/open"; : >"$qo/log"
+    case $mark in
+        mark) : >"$qo/run/ink-game-mode.quiet" ;;
+        link) : >"$qo/target"; ln -s "$qo/target" "$qo/run/ink-game-mode.quiet" ;;
+    esac
+    QO=$qo ENDS=$ends INK_POPOPEN_DETACHED=1 HOVER_MS=0 HOME="$qo/home" XDG_RUNTIME_DIR="$qo/run" PATH="$qo/bin:/usr/bin:/bin" \
+        timeout 30 bash "$qo/s/$1" "${@:2}" </dev/null >/dev/null 2>&1 || true
+    got=$(paste -sd, "$qo/log")
+    if [[ $got == "$wanted" ]]; then ok "$* (mark: $mark${ends:+, the game ends meanwhile}): $got"
+    else no "$* (mark: $mark${ends:+, the game ends meanwhile}): [$got], not [$wanted]"; fi
+}
+while IFS='|' read -r opens command; do
+    # shellcheck disable=SC2086 # the words of the command
+    {
+        qo_case "$opens,game=true" mark '' $command
+        qo_case "$opens" none '' $command
+        qo_case "$opens" link '' $command
+        qo_case "$opens,game=true,game=false" mark yes $command
+    }
+done <<<"open quick|popopen quick qs 0
+open dashboard-wide|dash open dashboard
+open launcher-wide|dash toggle launcher
+open bar,open strip|screens apply"
 
 case_ launch-applications
 # launch beside a stand-in of each application, on a search path that holds nothing else but what launch itself needs:
