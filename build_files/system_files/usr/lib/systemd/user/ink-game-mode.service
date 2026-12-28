@@ -21,11 +21,10 @@ Restart=always
 RestartSec=2
 SuccessExitStatus=69
 RestartPreventExitStatus=69
-# The delay grows from 2 s to 60 s over 20 starts in a row, counted since the session started the unit: a window manager
-# that is there and does not answer is not asked for ever at the same pace. What a kill leaves is put back by
-# ExecStopPost, whatever the delay.
-RestartSteps=20
-RestartMaxDelaySec=60
+# The delay, RestartSec, is the same after every end, however many the session has seen: a program killed in a game holds
+# it again within 10 seconds (R-38), of which 6 are for the program itself. A window manager that is there and does not
+# answer needs no growing delay: the program waits for it about 20 s before it ends (fewer than three starts a minute),
+# and about 3 s when it refuses at once (eleven).
 TimeoutStopSec=30
 # A stop signals the program alone, so that the requests it has in flight to put things back are not cut.
 KillMode=mixed

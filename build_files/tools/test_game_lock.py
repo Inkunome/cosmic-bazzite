@@ -814,13 +814,10 @@ class Unit(game.Case):
         # test_end_without_a_window_manager), and that end is no failure of the unit
         self.assertIn("\nGONE = 69 ", self.read(self.script))
         self.assertEqual((service["SuccessExitStatus"], service["RestartPreventExitStatus"]), ("69", "69"))
-        # it may end at each start for as long as the window manager does not answer: the delay grows, in steps small
-        # enough for several kills in one session to be followed by a start within ten seconds
-        first, last, steps = (int(service[key]) for key in ("RestartSec", "RestartMaxDelaySec", "RestartSteps"))
-        delays = [first * (last / first) ** (n / steps) for n in range(steps + 1)]
-        self.assertGreaterEqual(last, 60)
-        self.assertLess(delays[7], 9)
-        self.assertLess(sum(delays), 900)
+        # the delay is the same, or bounded, however many starts the session has seen: what is left of the ten seconds is
+        # for the program that puts back (2 s) and the one that holds again (6 s, seen below)
+        longest = max(int(service[key]) for key in ("RestartSec", "RestartMaxDelaySec") if key in service)
+        self.assertLessEqual(longest + 2 + 6, 10)
         start, after = (service[key].split() for key in ("ExecStart", "ExecStopPost"))
         self.assertEqual((start, after), (["/usr/bin/ink-game-mode", "run"], ["/usr/bin/ink-game-mode", "restore"]))
         self.change(keyboards=[game.keyboard("1:1:one", index=2)])
@@ -838,6 +835,8 @@ class Unit(game.Case):
         self.assertEqual(self.tool(after[1]).returncode, 0)
         self.assertEqual(self.active(), {"1:1:one": ("fr", "bepo")})
         self.assertLess(time.monotonic() - killed, 10)
+        self.procs.append(subprocess.Popen([self.script, start[1]], env=self.env, cwd=self.root, stdin=subprocess.DEVNULL))
+        self.until(lambda: self.active() == {"1:1:one": ("us", "")}, 6, own=True)
 
 
 if __name__ == "__main__":
