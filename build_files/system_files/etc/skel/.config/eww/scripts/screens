@@ -91,7 +91,7 @@ probe() {
     digits_only n || n=0
     for ((i = 0; i < n; i++)); do
         before=$(count)
-        eww open clock-big --id probe --arg "mon=$i" >/dev/null 2>&1
+        eww --no-daemonize open clock-big --id probe --arg "mon=$i" >/dev/null 2>&1
         o=$(diff <(echo "$before") <(count) | sed -n 's/^> \(.*\) [0-9]*$/\1/p' | head -n1)
         eww close probe >/dev/null 2>&1
         [[ -n $o ]] && echo "$o $i"
@@ -130,6 +130,7 @@ apply() {
     # an output that is only woken up or rebuilt (caffeine, the idle timeout) must not make the bar blink
     if [[ ${1:-} == --changed ]] && [[ "$(sig)" == "$(rt_read "$SIG")" ]] &&
         eww active-windows 2>/dev/null | grep -qE '^(bar|dock)-' && placed; then return; fi
+    # the only place that starts the widget program: every opening is --no-daemonize (finding 0014)
     # (the daemon must not inherit the lock: it would hold it for as long as eww runs)
     eww ping >/dev/null 2>&1 || { eww daemon 9>&-; sleep 1; }
     "$(dirname "$here")/apps" dock-sync   # the dock list is a plain variable: fill it before a dock opens
@@ -145,8 +146,8 @@ apply() {
     while read -r idx w h name; do
         digits_only w h || { w=1; h=0; }   # a size that is not digits: the landscape layout
         mon=${at[$name]:-$idx}   # (the probe failed: fall back on the position)
-        if ((h > w)); then eww open dock --id "dock-$idx" --arg "mon=$mon"; eww open clock-big --id "clock-$idx" --arg "mon=$mon"; eww open ws-dock --id "wsd-$idx" --arg "mon=$mon" --arg "out=$name"
-        else eww open bar --id "bar-$idx" --arg "mon=$mon" --arg "out=$name"; eww open strip --id "strip-$idx" --arg "mon=$mon"; fi
+        if ((h > w)); then eww --no-daemonize open dock --id "dock-$idx" --arg "mon=$mon"; eww --no-daemonize open clock-big --id "clock-$idx" --arg "mon=$mon"; eww --no-daemonize open ws-dock --id "wsd-$idx" --arg "mon=$mon" --arg "out=$name"
+        else eww --no-daemonize open bar --id "bar-$idx" --arg "mon=$mon" --arg "out=$name"; eww --no-daemonize open strip --id "strip-$idx" --arg "mon=$mon"; fi
     done
     # the pill on the focused window is closed with the daemon: put it back
     [[ -x "$(dirname "$here")/winpill" ]] && "$(dirname "$here")/winpill" show >/dev/null 2>&1 &

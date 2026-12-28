@@ -151,6 +151,7 @@ Already in the Bazzite base and used by the desktop: NetworkManager, Bluetooth, 
 | `/usr/bin/ink-screenshot` | Screenshot tool (`area`, `window`, `screen`, `output` × `copy`, `save`, `edit`) |
 | `/usr/bin/ink-scratch` | Minimise to the scratchpad, cycle, list |
 | `/usr/bin/ink-lock` | Lock the screen with the wallpaper of each screen (what `Super+L`, the power menu and the idle timeout run) |
+| `/usr/bin/ink-game-mode` | The game mode (`on`, `off`, `status`, `windows`), run by the user unit `ink-game-mode.service` |
 | `/usr/bin/ink-sync` | Copy the default configuration into your home |
 | `/usr/share/backgrounds/ink/` | Wallpapers: `ink-pixel-dusk` (default), `lilac-dusk` (the previous default), `forest-night`, `ink-feathers`, `loam-moss` |
 
@@ -165,6 +166,21 @@ Already in the Bazzite base and used by the desktop: NetworkManager, Bluetooth, 
 - **Terminal**: the colours live in `/usr/share/ink/alacritty/colors.toml`, which the image owns and updates; `~/.config/alacritty/alacritty.toml` only imports it (`[general]` `import = ["/usr/share/ink/alacritty/colors.toml"]`), so everything else in that file is yours. New users get a file that does this. In an existing home, `ink-sync` never replaces your file: without one it installs the default; a symbolic link is left as it is (it prints the line to add); a file that already imports the colours is left alone; otherwise it keeps a copy as `alacritty.toml.bak-<time>` and adds the import (to your import list or `[general]` table if you have them, else as a new `[general]` table), and refuses to touch a file it cannot edit safely, printing the line to add by hand. To override a colour, write it in your own file: a `[colors.*]` table there takes precedence over the image's (for example `[colors.primary]` `background = "#000000"`). For zellij, copy `/etc/skel/.config/zellij/themes/ink.kdl` over `~/.config/zellij/themes/ink.kdl`.
 - **Keyboard layouts**: `input type:keyboard` in the Sway config; keep `NAMES` in `/usr/bin/ink-layout` in the same order.
 - **Monitors**: `wdisplays` for a quick layout. To keep positions and rotation across reloads and reboots, write a `~/.config/kanshi/config`; `kanshi` then starts by itself and re-applies it after every reload.
+
+## Game mode
+
+Off until you switch it on. While a game has the focus, every keyboard is in `English (US)`; each one gets its own layout back when you switch to another window, and before the screen locks, so your password is typed as usual.
+
+| Command | What it does |
+| --- | --- |
+| `ink-game-mode on` | switch it on, now and at every login |
+| `ink-game-mode off` | switch it off and put everything back |
+| `ink-game-mode status` | `off`, `on` or `on, in a game` |
+| `ink-game-mode windows` | the class of each open window, ` (game)` after the recognised ones |
+
+Steam, Proton and gamescope windows are recognised. For any other game, add its class, as `ink-game-mode windows` prints it, on a line of its own in `~/.config/ink/games` (lines starting with `#` are comments; the first 200 lines count).
+
+The game mode never keeps the screen open: if it does not answer in time, `ink-lock` locks all the same, and the keyboards may then still be in `English (US)`.
 
 ## Build and test
 

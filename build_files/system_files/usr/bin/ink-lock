@@ -6,14 +6,21 @@ Every screen is locked with the image its own `output ... bg <image>` line gives
 screen can be named by its connector (DP-1) or by "<make> <model> <serial>". Anything else (a plain colour) falls
 back to the colour of the swaylock config. Arguments are passed on to swaylock.
 
+In a game, the game mode holds the keyboards in English (US): before locking, it is asked for each keyboard's own
+layout, so that the password is typed with it (feature 0017 R-17; the protocol is described in ink-game-mode).
+
   ink-lock          lock now (what Super+L, the power menu and swayidle run)
   INK_LOCK_DRY=1 ink-lock    print the swaylock command instead of running it
 """
 import glob, json, os, re, shlex, subprocess, sys
+import fcntl, socket, stat, time
 
 HOME = os.path.expanduser("~")
 FILES = [f"{HOME}/.config/sway/config"] + sorted(glob.glob(f"{HOME}/.config/ink/sway.d/*.conf"))
 LINE = re.compile(r'^\s*output\s+("[^"]+"|\S+)\s+(?:bg|background)\s+("[^"]+"|\S+)\s+(\S+)', re.I)
+# seconds given to the game mode, all steps together: the lock program must start within one second of the request
+# whatever the game mode does, and the rest of that second is for this program itself
+GAME_MODE_WAIT = 0.6
 
 
 def wallpapers():
@@ -44,6 +51,79 @@ def outputs():
         return []
 
 
+def private(st):
+    return st.st_uid == os.getuid() and not st.st_mode & 0o022
+
+
+def runtime_folder():
+    """A descriptor of $XDG_RUNTIME_DIR when it is usable (feature 0009 R-53, R-54), else None."""
+    path = os.environ.get("XDG_RUNTIME_DIR", "").rstrip("/")
+    if not os.path.isabs(path) or os.path.basename(path) in (".", ".."):
+        return None
+    folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    if private(os.fstat(folder)):
+        return folder
+    os.close(folder)
+    return None
+
+
+def mark_locked(folder, end):
+    """Take a shared lock that the lock program inherits and keeps as long as it runs: the game mode holds nothing
+    until it is free, so the keyboards given back are not taken again behind the lock screen."""
+    fd = os.open("ink-game-mode.locked", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=folder)
+    st = os.fstat(fd)
+    if not (stat.S_ISREG(st.st_mode) and private(st)):
+        os.close(fd)
+        return
+    kept = fcntl.fcntl(fd, fcntl.F_DUPFD, 3)   # inherited by the lock program, never one of its standard streams
+    os.close(fd)
+    while True:
+        try:
+            fcntl.flock(kept, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:     # the game mode looks at it with an exclusive lock that it drops at once
+            if time.monotonic() >= end:
+                return
+            time.sleep(0.01)
+
+
+def ask_release(folder, end):
+    """Ask the game mode for the layouts and wait for its answer, until `end` at the latest."""
+    def left():
+        return max(end - time.monotonic(), 0.001)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(left())
+        s.connect(f"/proc/self/fd/{folder}/ink-game-mode.sock")
+        s.sendall(b"release\n")
+        answer = b""
+        while b"\n" not in answer and len(answer) < 64 and time.monotonic() < end:
+            s.settimeout(left())
+            chunk = s.recv(64)
+            if not chunk:
+                break
+            answer += chunk
+
+
+def layouts_back():
+    """The lock comes first: nothing that fails or does not answer here keeps the screen open, so every error is
+    dropped and the caller locks in every case."""
+    end = time.monotonic() + GAME_MODE_WAIT
+    try:
+        folder = runtime_folder()
+        if folder is None:
+            return          # the game mode changes nothing without this folder
+        try:
+            try:
+                mark_locked(folder, min(end, time.monotonic() + 0.1))   # the request keeps its share of the time
+            except OSError:
+                pass        # the layouts are still asked for
+            ask_release(folder, end)
+        finally:
+            os.close(folder)
+    except Exception:
+        pass                # most often: no game mode is running
+
+
 def main(argv):
     found = wallpapers()
     args = ["swaylock", "-f"]
@@ -58,6 +138,7 @@ def main(argv):
     if os.environ.get("INK_LOCK_DRY"):
         print(" ".join(shlex.quote(a) for a in args))
         return 0
+    layouts_back()
     os.execvp(args[0], args)
 
 

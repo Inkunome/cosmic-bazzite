@@ -1,0 +1,156 @@
+Widget commands: a late answer never starts a second widget program.
+
+Upstream eww v0.6.0 (commit d87c2fdbfdc012e76d229e4e9ea3325bc0f23e89) gives the running program 100 ms to answer. When
+`eww open` waits longer, it takes the program for absent, removes its socket and starts a second one, and both then draw
+windows. With this patch:
+
+- the command waits up to 5 seconds for the answer, and the program gives its main loop the same time (without that,
+  the program closes the connection after 100 ms and the command's longer wait never happens);
+- a connection that is accepted means a running program, for every command and for `eww daemon`: no ping decides it,
+  and a program is started only when the connection fails;
+- an answer that does not come ends the command with a non-zero status and an error text.
+
+Applied by build_files/build-eww.sh with `git apply`, which refuses a hunk that does not match exactly.
+
+diff --git a/crates/eww/src/client.rs b/crates/eww/src/client.rs
+index 616c387..0da4883 100644
+--- a/crates/eww/src/client.rs
++++ b/crates/eww/src/client.rs
+@@ -9,8 +9,12 @@ use anyhow::{Context, Result};
+ use std::{
+     io::{Read, Write},
+     os::unix::net::UnixStream,
++    time::Duration,
+ };
+ 
++/// How long a running daemon has to take a command and to answer it. A loaded machine takes more than upstream's 100 ms.
++pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
++
+ pub fn handle_client_only_action(paths: &EwwPaths, action: ActionClientOnly) -> Result<()> {
+     match action {
+         ActionClientOnly::Logs => {
+@@ -31,15 +35,26 @@ pub fn do_server_call(stream: &mut UnixStream, action: &opts::ActionWithServer)
+     stream.set_nonblocking(false).context("Failed to set stream to non-blocking")?;
+ 
+     let message_bytes = bincode::serialize(&action)?;
++    stream.set_write_timeout(Some(ANSWER_TIMEOUT)).context("Failed to set write timeout")?;
+ 
+     stream.write(&(message_bytes.len() as u32).to_be_bytes()).context("Failed to send command size header to IPC stream")?;
+ 
+     stream.write_all(&message_bytes).context("Failed to write command to IPC stream")?;
+ 
+     let mut buf = Vec::new();
+-    stream.set_read_timeout(Some(std::time::Duration::from_millis(100))).context("Failed to set read timeout")?;
++    stream.set_read_timeout(Some(ANSWER_TIMEOUT)).context("Failed to set read timeout")?;
+     stream.read_to_end(&mut buf).context("Error reading response from server")?;
+ 
++    // these commands are not answered; an empty answer to any other means the daemon gave up or went away
++    let unanswered = matches!(
++        action,
++        opts::ActionWithServer::Update { .. }
++            | opts::ActionWithServer::OpenInspector
++            | opts::ActionWithServer::KillServer
++            | opts::ActionWithServer::CloseAll
++    );
++    anyhow::ensure!(unanswered || !buf.is_empty(), "The eww server closed the connection without an answer");
++
+     Ok(if buf.is_empty() {
+         None
+     } else {
+diff --git a/crates/eww/src/ipc_server.rs b/crates/eww/src/ipc_server.rs
+index 7630f00..ec2697a 100644
+--- a/crates/eww/src/ipc_server.rs
++++ b/crates/eww/src/ipc_server.rs
+@@ -1,6 +1,5 @@
+ use crate::{app, opts};
+ use anyhow::{Context, Result};
+-use std::time::Duration;
+ use tokio::{
+     io::{AsyncReadExt, AsyncWriteExt},
+     sync::mpsc::*,
+@@ -39,7 +38,7 @@ async fn handle_connection(mut stream: tokio::net::UnixStream, evt_send: Unbound
+ 
+     if let Some(mut response_recv) = maybe_response_recv {
+         log::debug!("Waiting for response for IPC client");
+-        if let Ok(Some(response)) = tokio::time::timeout(Duration::from_millis(100), response_recv.recv()).await {
++        if let Ok(Some(response)) = tokio::time::timeout(crate::client::ANSWER_TIMEOUT, response_recv.recv()).await {
+             let response = bincode::serialize(&response)?;
+             let result = &stream_write.write_all(&response).await;
+             crate::print_result_err!("sending text response to ipc client", &result);
+diff --git a/crates/eww/src/main.rs b/crates/eww/src/main.rs
+index 0db2b97..a28d4df 100644
+--- a/crates/eww/src/main.rs
++++ b/crates/eww/src/main.rs
+@@ -142,16 +142,18 @@ fn run<B: DisplayBackend>(opts: opts::Opt, eww_binary_name: String, display_back
+         // a running daemon is necessary for this command
+         opts::Action::WithServer(action) => {
+             // attempt to just send the command to a running daemon
+-            match handle_server_command(&paths, &action, 5) {
+-                Ok(Some(response)) => {
+-                    handle_daemon_response(response);
++            match attempt_connect(paths.get_ipc_socket_file(), 5) {
++                // connected: a daemon is running, so a late or missing answer is an error and never starts another one
++                Some(mut stream) => {
++                    if let Some(response) = send_command(&mut stream, &action)? {
++                        handle_daemon_response(response);
++                    }
+                     true
+                 }
+-                Ok(None) => true,
+ 
+-                Err(err) if action.can_start_daemon() && !opts.no_daemonize => {
++                None if action.can_start_daemon() && !opts.no_daemonize => {
+                     // connecting to the daemon failed. Thus, start the daemon here!
+-                    log::warn!("Failed to connect to daemon: {}", err);
++                    log::warn!("Failed to connect to daemon");
+                     log::info!("Initializing eww server. ({})", paths.get_ipc_socket_file().display());
+                     let _ = std::fs::remove_file(paths.get_ipc_socket_file());
+                     if !opts.show_logs {
+@@ -167,7 +169,7 @@ fn run<B: DisplayBackend>(opts: opts::Opt, eww_binary_name: String, display_back
+                     }
+                     is_parent
+                 }
+-                Err(err) => Err(err)?,
++                None => anyhow::bail!("Failed to connect to daemon"),
+             }
+         }
+     };
+@@ -196,7 +198,11 @@ fn handle_server_command(paths: &EwwPaths, action: &ActionWithServer, connect_at
+     log::debug!("Trying to find server process at socket {}", paths.get_ipc_socket_file().display());
+     let mut stream = attempt_connect(paths.get_ipc_socket_file(), connect_attempts).context("Failed to connect to daemon")?;
+     log::debug!("Connected to Eww server ({}).", &paths.get_ipc_socket_file().display());
+-    client::do_server_call(&mut stream, action).context("Error while forwarding command to server")
++    send_command(&mut stream, action)
++}
++
++fn send_command(stream: &mut net::UnixStream, action: &ActionWithServer) -> Result<Option<DaemonResponse>> {
++    client::do_server_call(stream, action).context("Error while forwarding command to server")
+ }
+ 
+ fn handle_daemon_response(res: DaemonResponse) {
+@@ -211,20 +217,16 @@ fn handle_daemon_response(res: DaemonResponse) {
+ 
+ fn attempt_connect(socket_path: impl AsRef<Path>, attempts: usize) -> Option<net::UnixStream> {
+     for _ in 0..attempts {
+-        if let Ok(mut con) = net::UnixStream::connect(&socket_path) {
+-            if client::do_server_call(&mut con, &opts::ActionWithServer::Ping).is_ok() {
+-                return net::UnixStream::connect(&socket_path).ok();
+-            }
++        // no ping first: a daemon that accepts the connection is running, however long it takes to answer
++        if let Ok(con) = net::UnixStream::connect(&socket_path) {
++            return Some(con);
+         }
+         std::thread::sleep(Duration::from_millis(200));
+     }
+     None
+ }
+ 
+-/// Check if a eww server is currently running by trying to send a ping message to it.
++/// Check if a eww server is currently running: one that accepts a connection is, even when it answers late.
+ fn check_server_running(socket_path: impl AsRef<Path>) -> bool {
+-    let response = net::UnixStream::connect(socket_path)
+-        .ok()
+-        .and_then(|mut stream| client::do_server_call(&mut stream, &opts::ActionWithServer::Ping).ok());
+-    response.is_some()
++    net::UnixStream::connect(socket_path).is_ok()
+ }
