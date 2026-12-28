@@ -80,6 +80,10 @@
 #                     is run with each kind of value, as the number of the event loop and as that of the poll loop; and
 #                     the watcher itself, ended before and after its event loop
 #                     started (an empty value once became `pkill -P 0`, every process whose parent is 0)
+#   game-quiet        (feature 0017 R-27, R-28) while the game mode's mark (the regular file ink-game-mode.quiet of
+#                     the runtime folder) is there, the title buttons are taken away once and no position is looked
+#                     up, and the watcher of the thumbnails takes none; both work again within 3 s of its removal,
+#                     with no event of the window manager
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -90,6 +94,7 @@ GUARD=${GUARD:-$root/build_files/system_files/etc/skel/.config/eww/scripts/ewwgu
 PANIC=${PANIC:-$root/build_files/system_files/etc/skel/.config/eww/scripts/panic}
 DASH=${DASH:-$root/build_files/system_files/etc/skel/.config/eww/scripts/dash}
 SCREENS="$root/build_files/system_files/etc/skel/.config/eww/scripts/screens"
+EXPOSE="$root/build_files/system_files/etc/skel/.config/eww/scripts/expose"
 LAUNCH=${LAUNCH:-$root/build_files/system_files/etc/skel/.config/eww/scripts/launch}
 APPS=${APPS:-$root/build_files/system_files/etc/skel/.config/eww/scripts/apps}
 RT_SCRIPTS=${RT_SCRIPTS:-$root/build_files/system_files/etc/skel/.config/eww/scripts}
@@ -345,6 +350,130 @@ done
 # a size is never negative: a tab whose width is not digits gets no buttons
 got=$(pill -1920 0 -800)
 if [[ -z $got ]]; then ok "a tab width of -800: no buttons"; else no "a tab width of -800: the buttons asked are [$got]"; fi
+
+case_ game-quiet
+# the window pill and the expose script copied beside a stand-in of the screens script, with stand-ins of the window
+# manager (it records every question; its subscription follows a file of events), of the widget program and of grim
+gq="$tmp/gq"
+mkdir -p "$gq"/{s,bin,home,run}
+chmod 0700 "$gq/run"
+cp "$WINPILL" "$gq/s/winpill"
+cp "$EXPOSE" "$gq/s/expose"
+printf '%s\n' '#!/bin/sh' 'echo "DP-9 0"' >"$gq/s/screens"
+cat >"$gq/bin/swaymsg" <<'EOS'
+#!/bin/sh
+case "$*" in
+    "-t subscribe "*) [ -e "$GQ/sub-ends" ] && exit 0; exec tail -n +1 -f "$GQ/events" ;;
+esac
+printf '%s\n' "$*" >>"$GQ/swaymsg.log"
+case "$*" in
+    "-t get_tree"*) echo '{"nodes":[{"type":"output","name":"DP-9","rect":{"x":0,"y":0},"nodes":[{"type":"workspace","layout":"splith","nodes":[{"layout":"tabbed","rect":{"x":12,"y":40},"nodes":[{"id":7,"pid":4242,"focused":true,"visible":true,"name":"Title","fullscreen_mode":0,"rect":{"x":12,"y":68,"width":800,"height":600},"deco_rect":{"x":0,"y":0,"width":800,"height":28}}]}]}]}]}' ;;
+    "-t get_workspaces -r") echo '[{"output":"DP-9","visible":true,"rect":{"x":12,"y":12}}]' ;;
+esac
+EOS
+cat >"$gq/bin/eww" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$*" >>"$GQ/eww.log"
+[ "$1" = active-windows ] && echo 'winpill-r: winpill-r'
+exit 0
+EOS
+cat >"$gq/bin/grim" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$*" >>"$GQ/grim.log"
+for out; do :; done
+echo png >"$out"
+EOS
+chmod 0755 "$gq"/bin/* "$gq"/s/*
+MARK="$gq/run/ink-game-mode.quiet"
+gq_env=(GQ="$gq" HOME="$gq/home" XDG_CACHE_HOME="$gq/home/cache" XDG_RUNTIME_DIR="$gq/run" PATH="$gq/bin:/usr/bin:/bin")
+gq_run() { env "${gq_env[@]}" "$@"; }
+gq_clear() { rm -f "$gq"/{swaymsg,eww,grim}.log; }
+# started by env and setsid themselves, so that $! leads the watcher's process group
+gq_start() {
+    : >"$gq/events"; gq_clear
+    env "${gq_env[@]}" setsid bash "$gq/s/$1" watch </dev/null >/dev/null 2>&1 &
+    gq_pid=$!
+}
+gq_stop() { kill -TERM -- "-$gq_pid" 2>/dev/null || true; wait "$gq_pid" 2>/dev/null || true; }
+# within MS CMD...: CMD succeeds within MS milliseconds
+within() { local end=$(($(date +%s%3N) + $1)); shift; until "$@"; do (($(date +%s%3N) < end)) || return 1; sleep 0.05; done; }
+logged() { grep -q -- "$2" "$gq/$1.log" 2>/dev/null; }
+looked() { logged swaymsg 'get_tree\|get_workspaces'; }
+count() { local n; n=$(grep -c -- "$2" "$gq/$1.log" 2>/dev/null) || :; echo "${n:-0}"; }
+
+gq_start winpill
+if within 3000 logged eww '^open winpill-r '; then ok "buttons: placed before the game"; else no "buttons: not placed before the game"; fi
+sleep 0.5; gq_clear
+touch "$MARK"
+if within 2500 logged eww '^close winpill-l winpill-r'; then ok "buttons: taken away when the mark appears"; else no "buttons: not taken away when the mark appears"; fi
+sleep 0.5; gq_clear
+echo event >>"$gq/events"
+sleep 2.5
+if looked; then no "buttons: a position looked up with the mark there: $(tr '\n' ';' <"$gq/swaymsg.log")"
+else ok "buttons: with the mark there, no position looked up, at a look of each second nor at an event"; fi
+if [[ -s $gq/eww.log ]]; then no "buttons: the widget program asked again with the mark there: $(tr '\n' ';' <"$gq/eww.log")"
+else ok "buttons: taken away once, the widget program not asked again"; fi
+rm -f "$MARK"
+if within 3000 logged eww '^open winpill-r '; then ok "buttons: placed again within 3 s of the mark's removal, with no event"
+else no "buttons: not placed again within 3 s of the mark's removal"; fi
+gq_stop
+touch "$MARK"; rm -f "$gq/run/ink-winpill.last"; gq_clear
+gq_run bash "$gq/s/winpill" show </dev/null >/dev/null 2>&1 || true
+gq_run bash "$gq/s/winpill" show </dev/null >/dev/null 2>&1 || true
+if ! looked && [[ $(count eww '^close winpill-l winpill-r') == 1 && $(count eww '^open ') == 0 ]]; then
+    ok "buttons: two placings with the mark there close them once and look up nothing"
+else no "buttons: two placings with the mark there: eww [$(tr '\n' ';' <"$gq/eww.log" 2>/dev/null || true)]"; fi
+
+# the mark counts only as a regular file of a usable runtime folder
+rm -f "$MARK"
+for kind in folder link shared-folder; do
+    case $kind in
+        folder) mkdir "$MARK" ;;
+        link) : >"$gq/target"; ln -s "$gq/target" "$MARK" ;;
+        shared-folder) : >"$MARK"; chmod 0777 "$gq/run" ;;
+    esac
+    rm -f "$gq/run/ink-winpill.last"; gq_clear
+    gq_run bash "$gq/s/winpill" show </dev/null >/dev/null 2>&1 || true
+    if looked; then ok "buttons: a mark in the form '$kind' does not pause them"; else no "buttons: paused by a mark: $kind"; fi
+    chmod 0700 "$gq/run"; rm -rf "$MARK" "$gq/target"
+done
+
+# the thumbnails: a game that is there at the start of the watcher, then comes and goes
+touch "$MARK"
+gq_start expose
+sleep 1.5; echo event >>"$gq/events"; sleep 1.5
+if ! looked && [[ ! -e $gq/grim.log ]]; then ok "thumbnails: none taken with the mark there, at the start nor at an event"
+else no "thumbnails: taken with the mark there"; fi
+rm -f "$MARK"
+if within 3000 logged grim '7\.png'; then ok "thumbnails: taken within 3 s of the mark's removal, with no event"
+else no "thumbnails: none within 3 s of the mark's removal"; fi
+sleep 0.5; gq_clear
+sleep 2
+if [[ ! -e $gq/grim.log ]]; then ok "thumbnails: with no event and no mark, none taken again"
+else no "thumbnails: taken again with no event"; fi
+echo event >>"$gq/events"
+if within 3000 logged grim '7\.png'; then ok "thumbnails: an event still takes them"; else no "thumbnails: an event takes none"; fi
+touch "$MARK"; sleep 1.5; gq_clear
+for _ in 1 2 3; do echo event >>"$gq/events"; sleep 0.7; done
+if [[ ! -e $gq/grim.log ]] && ! looked; then ok "thumbnails: none taken at events once the mark appears"
+else no "thumbnails: taken after the mark appeared"; fi
+# events that never leave half a second between them must not hold back the first thumbnail after the game
+(for _ in $(seq 1 80); do echo event >>"$gq/events"; sleep 0.1; done) &
+feeder=$!
+sleep 1
+rm -f "$MARK"
+if within 3000 logged grim '7\.png'; then ok "thumbnails: taken within 3 s of the removal while events keep coming"
+else no "thumbnails: none within 3 s of the removal while events keep coming"; fi
+kill "$feeder" 2>/dev/null || true; wait "$feeder" 2>/dev/null || true
+gq_stop
+touch "$MARK"; gq_clear
+gq_run bash "$gq/s/expose" capture </dev/null >/dev/null 2>&1 || true
+if logged grim '7\.png'; then ok "thumbnails: opening the view (not the watcher) still takes them"
+else no "thumbnails: 'expose capture' takes none with the mark there"; fi
+rm -f "$MARK"
+touch "$gq/sub-ends"; rc=0
+gq_run timeout 10 bash "$gq/s/expose" watch </dev/null >/dev/null 2>&1 || rc=$?
+if [[ $rc == 0 ]]; then ok "thumbnails: the watcher ends with its subscription"; else no "thumbnails: the watcher did not end (status $rc)"; fi
 
 case_ guard-mark
 # the guard copied beside a stand-in of the recovery, which records when it starts and ends; ss is a stand-in that
@@ -857,7 +986,7 @@ rt_ref=$(rt_block "$DASH")
 if [[ -z $rt_ref ]]; then
     no "dash holds no copy of the runtime folder's helpers"
 else
-    for f in "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,popopen,caffeine,wslayout,launch} "$RT_GAMEGUARD"; do
+    for f in "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,expose,popopen,caffeine,wslayout,launch} "$RT_GAMEGUARD"; do
         if [[ $(rt_block "$f") == "$rt_ref" ]]; then ok "${f##*/}: the same helpers as dash"
         else no "${f##*/}: its runtime folder's helpers differ from dash's, or are missing"; fi
     done
@@ -868,7 +997,7 @@ else
             grep -vE '^[[:space:]]*#' |
             grep -nE "(^|[^A-Za-z0-9_])${rt_names}[[:space:]]*\([[:space:]]*\)|(^|[^A-Za-z0-9_])(function|unset|alias|declare|typeset|local)[[:space:]].*${rt_names}([^A-Za-z0-9_]|\$)"
     }
-    for f in "$DASH" "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,popopen,caffeine,wslayout,launch} "$RT_GAMEGUARD"; do
+    for f in "$DASH" "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,expose,popopen,caffeine,wslayout,launch} "$RT_GAMEGUARD"; do
         if out=$(rt_changed "$f"); then no "${f##*/}: a helper changed outside their text: $out"
         else ok "${f##*/}: no helper changed outside their text"; fi
     done

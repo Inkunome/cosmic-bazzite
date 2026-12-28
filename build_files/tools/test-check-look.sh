@@ -22,6 +22,7 @@
 # scripts-read-as-they-run (R-56) and dock-starts-detached (R-57); OLD_CHECK_T24=<check-look.py of 40299af> also runs
 # with that copy the forms marked `old`, which it must accept. Added by plan 0009 T-26: first-line-and-locale (R-58, R-59, and the smaller points of the
 # re-check T-25) and files-read; OLD_CHECK_T26=<check-look.py of 247fcb7> does the same there.
+# Feature 0017: game-pause (R-27, R-29: which polls of eww.yuck stop while the variable `game` is true).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -1050,6 +1051,34 @@ edit "$tmp/a/$SF/etc/skel/.config/eww/scripts/winpill" '    digits_only tw tl ||
 arith
 accepted "a size checked by the signed guard (the check cannot tell a size from a coordinate: a stated limit)"
 rm -rf "$tmp/a"
+
+case_ game-pause
+# feature 0017 R-27, R-29: the polls of the notification list and of the quick settings stop while `game` is true, and
+# no other one does, the privacy indicator's least of all
+pause_check() { python3 -I "$tmp/tools/real.py" --root "$tmp/r" game-pause >"$tmp/out" 2>&1; }
+refused() {   # refused WHAT REASON: the check fails on the edited copy and says REASON
+    if pause_check; then no "$1: accepted"
+    elif grep -qF -- "$2" "$tmp/out"; then ok "$1: refused"
+    else no "$1: refused for another reason: $(tr '\n' ' ' <"$tmp/out")"; fi
+}
+fresh
+if pause_check; then ok "eww.yuck as it is: accepted"; else no "eww.yuck as it is: $(tr '\n' ' ' <"$tmp/out")"; fi
+for name in priv clock bat sink src; do
+    fresh; edit "$(Y)" "(defpoll $name " "(defpoll $name :run-while {!game} "
+    if [[ $name == priv ]]; then refused "the privacy indicator given the pause" "priv must have no :run-while"
+    else refused "the poll '$name' given the pause" "the poll '$name' must not stop in a game"; fi
+done
+fresh; edit "$(Y)" "(defpoll priv " "(defpoll priv :run-while {vol_pop} "
+refused "the privacy indicator given any condition" "priv must have no :run-while"
+for name in nt qs; do
+    fresh; edit "$(Y)" "(defpoll $name :interval \"$([[ $name == nt ]] && echo 2s || echo 3s)\" :run-while {!game}" \
+        "(defpoll $name :interval \"2s\""
+    refused "the poll '$name' without the pause" "the poll '$name' must have :run-while {!game}"
+done
+fresh; edit "$(Y)" '(defpoll nt :interval "2s" :run-while {!game}' '(defpoll nt :interval "2s" :run-while {game}'
+refused "the pause inverted" "the poll 'nt' must have :run-while {!game}"
+fresh; edit "$(Y)" '(defvar game false)' '(defvar game true)'
+refused "a session that starts in a game" "(defvar game false)"
 
 case_ arithmetic-on-window-manager-output
 # R-46: the two scripts that split the window manager's output into fields, run with an output whose name holds a space
