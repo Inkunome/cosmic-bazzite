@@ -48,8 +48,9 @@
 #                     file put in the place of the one opened is kept, and the other user's file is one that others may
 #                     write to
 #   late-answer       (finding 0014) every opening of dash, screens, winpill, popopen and wslayout carries --no-daemonize,
-#                     and after an opening whose answer was late `dash` looks for the window for up to 3 s (DASH=<file>
-#                     runs the case with another copy of dash)
+#                     and after an opening whose answer was late `dash` looks for the window for up to 3 s; a close
+#                     answered after 4 s runs no recovery, a close that does not end runs it (DASH=<file> runs the case
+#                     with another copy of dash)
 #   launch-applications (feature 0009 R-57, plan 0009 T-24) `launch` ends at once and leaves each application running in a
 #                     session of its own, outside its caller's process group; the browser falls back to its Flatpak; the
 #                     settings are given the desktop's name they need (LAUNCH=<file> runs the case with another copy)
@@ -624,6 +625,7 @@ case \$1 in
         [[ -n \$LISTED_AT && -s '$la/opened' ]] || exit 0
         age=\$((\$(date +%s%3N) - \$(date -r '$la/opened' +%s%3N)))
         ((age >= LISTED_AT * 1000)) && echo 'launcher: launcher-wide' ;;
+    close) exec sleep "\${CLOSE_SECONDS:-0}" ;;
 esac
 exit 0
 EOF
@@ -654,6 +656,18 @@ else no "an opening answered in time, not listed: mode [$mode], $queries queries
 late_open 0 0
 if [[ $mode == launcher-pinned && $queries == 1 ]]; then ok "an opening answered in time: one query"
 else no "an opening answered in time: mode [$mode], $queries queries"; fi
+# `dash close`: a close that the command itself gives up on (5 s) takes no recovery; only a command that does not end
+printf '%s\n' '#!/bin/sh' "echo ran >>'$la/panic.log'" >"$la/s/panic"
+chmod 0755 "$la/s/panic"
+for seconds in 4 20; do
+    : >"$la/panic.log"
+    CLOSE_SECONDS=$seconds PATH="$la/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$la/run" \
+        timeout 30 bash "$la/s/dash" close </dev/null >/dev/null 2>&1 || true
+    ran=$(grep -c '^ran$' "$la/panic.log" || true)
+    if ((seconds == 4 && ran == 0)); then ok "a close answered after 4 s: no recovery"
+    elif ((seconds == 20 && ran == 1)); then ok "a close whose command does not end: the recovery runs"
+    else no "a close taking $seconds s: the recovery ran $ran times"; fi
+done
 
 case_ launch-applications
 # launch beside a stand-in of each application, on a search path that holds nothing else but what launch itself needs:

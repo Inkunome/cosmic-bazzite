@@ -272,9 +272,7 @@ case "${1:-toggle}" in'
 check converted
 refused "scripts/dash runs eval" 'scripts/dash: \[R-31\] line [0-9]+: eval runs a command string built at run time'
 fresh_converted
-edit "$(S dash)" 'swaymsg -q mode default
-           timeout 3' 'swaymsg -q "mode $2"
-           timeout 3'
+edit "$(S dash)" 'close) swaymsg -q mode default' 'close) swaymsg -q "mode $2"'
 check converted
 refused "scripts/dash hands the window manager a value" 'scripts/dash: \[R-31\] line [0-9]+: hands the window manager a value built at run time'
 fresh_converted
@@ -1097,6 +1095,18 @@ if [[ -n ${OLD_SCRIPTS:-} ]]; then   # the same on the scripts before plan 0009 
     done
 fi
 rm -rf "$tmp/w"
+
+case_ eww-build-applies-each-patch
+# the build's script must apply the late-answer patch (finding 0014): `eww-build` on a copy of the files it reads
+mkdir -p "$tmp/e/build_files"
+cp "$root/Containerfile" "$tmp/e/"
+cp -r "$root/build_files/build.sh" "$root/build_files/build-eww.sh" "$root/build_files/patches" "$tmp/e/build_files/"
+eww_build() { rc=0; python3 -I "$here/check-look.py" --root "$tmp/e" eww-build >"$tmp/out" 2>&1 || rc=$?; }
+eww_build
+accepted "the repository's build of the widget program"
+edit "$tmp/e/build_files/build-eww.sh" ' "$EWW_ANSWER_PATCH"' ''
+eww_build
+refused "the late-answer patch not applied" 'no line that applies [$]EWW_ANSWER_PATCH'
 
 echo
 if ((failures)); then

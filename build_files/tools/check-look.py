@@ -25,7 +25,7 @@ reasons on failure.
                                               starts an application that its time limit stops (feature 0009; a
                                               self-test runs first; --strict: nothing pending)
   check-look.py --root DIR eww-build          the widget program comes from no package repository: built in its own
-                                              stage from a pinned commit, a checked digest, the patch, --locked
+                                              stage from a pinned commit, a checked digest, both patches, --locked
                                               (a self-test runs first)
   check-look.py png-size FILE W H             the PNG's size
 """
@@ -5034,6 +5034,9 @@ def eww_script_errors(text, patch_exists):
     patch = assigned("EWW_PATCH", r"/ctx/patches/[\w.-]+\.patch")
     if patch and not patch_exists(patch[len("/ctx/"):]):
         errs.append(f"build-eww.sh: the patch {patch} is not in build_files/patches/")
+    late = assigned("EWW_ANSWER_PATCH", r"/ctx/patches/eww-late-answer\.patch")
+    if late and not patch_exists(late[len("/ctx/"):]):
+        errs.append(f"build-eww.sh: the patch {late} is not in build_files/patches/")
 
     def first(pattern):
         return next((i for i, line in enumerate(lines) if re.search(pattern, line)), None)
@@ -5042,13 +5045,16 @@ def eww_script_errors(text, patch_exists):
     check = first(r"\$\{?EWW_ARCHIVE_SHA256\}?.*\|\s*sha256sum\s+--check")
     extract = first(r"(?<![\w-])tar\s+-\w*x")
     apply = first(r"(?<![\w-])git\s.*\sapply\s.*\$\{?EWW_PATCH\}?")
+    apply_late = first(r"(?<![\w-])git\s.*\sapply\s.*\$\{?EWW_ANSWER_PATCH\}?")
     build = first(r"(?<![\w-])cargo\s+build\s.*--(?:frozen|locked)(?![\w-])")
     for what, at in (("downloads the archive of $EWW_COMMIT", fetch), ("checks its SHA-256", check),
                      ("extracts it", extract), ("applies $EWW_PATCH with git apply", apply),
+                     ("applies $EWW_ANSWER_PATCH with git apply", apply_late),
                      ("builds with cargo build --frozen or --locked", build)):
         if at is None:
             errs.append(f"build-eww.sh: no line that {what}")
-    if None not in (fetch, check, extract, apply, build) and not fetch < check < extract < apply < build:
+    if None not in (fetch, check, extract, apply, apply_late, build) and not (
+            fetch < check < extract < min(apply, apply_late) and max(apply, apply_late) < build):
         errs.append("build-eww.sh: download, digest check, extraction, patch and build are not in that order")
     if re.search(r"\|\s*(?:sudo\s+)?(?:ba|z|da)?sh(?![\w-])", code):
         errs.append("build-eww.sh: pipes something into a shell")
@@ -5060,10 +5066,11 @@ def eww_script_errors(text, patch_exists):
 EWW_GOOD_SCRIPT = """EWW_COMMIT=0123456789abcdef0123456789abcdef01234567
 EWW_ARCHIVE_SHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 EWW_PATCH=/ctx/patches/p.patch
+EWW_ANSWER_PATCH=/ctx/patches/eww-late-answer.patch
 curl -fsSL -o "$w/e.tar.gz" "https://example.org/eww/archive/$EWW_COMMIT.tar.gz"
 echo "$EWW_ARCHIVE_SHA256  $w/e.tar.gz" | sha256sum --check --strict
 tar -xzf "$w/e.tar.gz" -C "$w"
-git -C "$src" apply "$EWW_PATCH"
+git -C "$src" apply "$EWW_PATCH" "$EWW_ANSWER_PATCH"
 cargo fetch --locked
 cargo build --frozen --release
 """
@@ -5089,7 +5096,8 @@ EWW_SELF_TESTS = [
     ("the check after the extraction", "script", EWW_GOOD_SCRIPT.replace(
         'echo "$EWW_ARCHIVE_SHA256  $w/e.tar.gz" | sha256sum --check --strict\ntar -xzf "$w/e.tar.gz" -C "$w"\n',
         'tar -xzf "$w/e.tar.gz" -C "$w"\necho "$EWW_ARCHIVE_SHA256  $w/e.tar.gz" | sha256sum --check --strict\n'), True),
-    ("no patch", "script", EWW_GOOD_SCRIPT.replace('git -C "$src" apply "$EWW_PATCH"\n', ""), True),
+    ("no patch", "script", EWW_GOOD_SCRIPT.replace('git -C "$src" apply "$EWW_PATCH" "$EWW_ANSWER_PATCH"\n', ""), True),
+    ("the late-answer patch not applied", "script", EWW_GOOD_SCRIPT.replace(' "$EWW_ANSWER_PATCH"', ""), True),
     ("an unlocked build", "script", EWW_GOOD_SCRIPT.replace("cargo build --frozen", "cargo build"), True),
     ("a script piped into a shell", "script", EWW_GOOD_SCRIPT + "curl -fsSL https://example.org/x | sh\n", True),
     ("the good Containerfile", "Containerfile", EWW_GOOD_CONTAINERFILE, False),
@@ -5111,7 +5119,7 @@ def eww_rule(which, text, patch_exists):
 
 def cmd_eww_build(root):
     for case, which, text, must_fail in EWW_SELF_TESTS:
-        got = eww_rule(which, text, lambda rel: rel == "patches/p.patch")
+        got = eww_rule(which, text, lambda rel: rel in ("patches/p.patch", "patches/eww-late-answer.patch"))
         if bool(got) != must_fail:
             err(f"self-test '{case}': the check {'missed it' if must_fail else 'refused it'} ({'; '.join(got)})")
     if errors:
@@ -5128,7 +5136,7 @@ def cmd_eww_build(root):
             err(e)
     finish(f"{len(EWW_SELF_TESTS)} self-test cases judged right; the widget program comes from no package repository, "
            "and is built in its own stage on the image's base from a commit pinned by its full hash, a checked digest, "
-           "the repository's patch and the source's lock file")
+           "the repository's patches and the source's lock file")
 
 
 def main():

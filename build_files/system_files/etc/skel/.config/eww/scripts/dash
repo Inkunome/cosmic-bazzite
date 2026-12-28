@@ -166,7 +166,9 @@ current() { eww active-windows 2>/dev/null | sed -n 's/^\(dashboard\|launcher\|e
 case "${1:-toggle}" in
     open) open_kind "${2:-launcher}" ;;
     close) swaymsg -q mode default
-           timeout 3 eww close dashboard launcher expose >/dev/null 2>&1; [[ $? == 124 ]] && { in_runtime release_lock; exec "$here/panic"; } ;;
+           # 6 s, longer than the 5 s the command itself waits for an answer (build_files/patches/eww-late-answer.patch):
+           # a late answer ends as the command's own error, and only a command that does not end starts the recovery
+           timeout 6 eww close dashboard launcher expose >/dev/null 2>&1; [[ $? == 124 ]] && { in_runtime release_lock; exec "$here/panic"; } ;;
     toggle)
         kind=${2:-launcher}
         if [[ $(current) == "$kind" ]]; then "$here/dash" close; else open_kind "$kind"; fi ;;
