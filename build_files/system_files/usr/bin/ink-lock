@@ -15,12 +15,20 @@ are not back in time the journal says so, and the lock screen shows the layout i
 
 The screen is locked in every case, within one second:
   - whatever fails here ends in the lock program with the plain colour (main());
+  - a signal that would end this process is held back until the lock program takes its place (signals_back());
   - nothing here waits without a limit. A file of a disk or of a server that stopped answering holds its reader for ever,
     and the kernel starts no program in place of this one while one of its threads is held so. Therefore this process has
     no thread and opens no file but those of /proc and of the runtime folder: another process looks up the screens and
     reads the images, and is left behind when it is late (look_up(), leave_behind()).
-What that cannot cover: the lock program reads each image again, and its own configuration in your home.
+What that cannot cover:
+  - a signal that comes before the first statement below, while the interpreter starts; SIGKILL and SIGSTOP;
+  - a dead disk under a folder of PATH, where the lock program is looked for, or under the runtime folder;
+  - what the lock program does once started: it reads each image again, and its own configuration in your home, and it
+    decodes the images before it locks, which takes seconds for a very large one (16000 by 16000 pixels).
 """
+import signal
+SIGNALS = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())      # first; what was blocked before it
+
 import errno
 import fcntl
 import glob
@@ -29,7 +37,6 @@ import os
 import re
 import select
 import shlex
-import signal
 import socket
 import stat
 import subprocess
@@ -48,6 +55,14 @@ IMAGE_MAX = 64 << 20        # bytes of an image: a larger one could not be read 
 SCREENS_MAX = 32
 SCREEN = re.compile(rb"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 IMAGE = re.compile(rb"/[^\x00-\x1f\x7f]{0,4095}")
+
+
+def readable_in_time(fd, end):
+    """Whether something can be read, waited for until `end`. Not by select(), which refuses a descriptor above 1023: this
+    process may have been given many."""
+    wait = select.poll()
+    wait.register(fd, select.POLLIN)
+    return bool(wait.poll(max(end - time.monotonic(), 0) * 1000))
 
 
 # ── the images, looked up by another process ──
@@ -119,6 +134,7 @@ def look_up():
     if pid == 0:
         try:
             os.setpgid(0, 0)
+            signal.pthread_sigmask(signal.SIG_SETMASK, SIGNALS)
             null = os.open("/dev/null", os.O_RDWR)
             for n in (0, 1, 2):     # what the caller waits on must not stay open with a process that cannot be ended
                 os.dup2(null, n)
@@ -135,8 +151,7 @@ def pictures_in_time(mine, end):
     """[(name, path)] of what the other process sent until `end`."""
     found = {}
     for _ in range(SCREENS_MAX):
-        left = end - time.monotonic()
-        if left <= 0 or not select.select([mine], [], [], left)[0]:
+        if time.monotonic() >= end or not readable_in_time(mine, end):
             break
         text = mine.recv(8192)
         if not text:
@@ -178,7 +193,10 @@ def runtime_folder():
     path = os.environ.get("XDG_RUNTIME_DIR", "").rstrip("/")
     if not os.path.isabs(path) or os.path.basename(path) in (".", ".."):
         return None
-    folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return None
     if private(os.fstat(folder)):
         return folder
     os.close(folder)
@@ -222,6 +240,8 @@ def ask_release(folder, marked, end):
             s.connect(f"/proc/self/fd/{folder}/ink-game-mode.sock")
         except OSError as e:
             # no file, or one that nobody listens to; a queue that is full is a program that does not answer
+            if e.errno == errno.ENOENT and there(folder, "ink-game-mode.sock"):
+                raise       # it is /proc that is missing: nothing is known of the game mode
             return None if e.errno in (errno.ENOENT, errno.ECONNREFUSED) else b""
         try:
             if marked:
@@ -230,7 +250,7 @@ def ask_release(folder, marked, end):
                 inherited(s.fileno())       # the lock is then over when the lock program has ended, and this with it
                 s.sendall(b"release-until-closed\n")
             while b"\n" not in answer and len(answer) < 64:
-                if not select.select([s], [], [], max(end - time.monotonic(), 0))[0]:
+                if not readable_in_time(s, end):
                     break
                 chunk = s.recv(64)
                 if not chunk:
@@ -239,6 +259,14 @@ def ask_release(folder, marked, end):
         except OSError:
             pass
     return answer
+
+
+def there(folder, name):
+    try:
+        os.stat(name, dir_fd=folder, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
 
 
 def keyboards_held(folder):
@@ -263,6 +291,9 @@ def journal(text):
         pass
 
 
+STILL = "a keyboard may still be in English (US) on the lock screen, which shows it"
+
+
 def layouts_back(end):
     folder = runtime_folder()
     if folder is None:
@@ -270,13 +301,12 @@ def layouts_back(end):
     try:
         marked = mark_locked(folder, min(end, time.monotonic() + 0.1))      # the request keeps its share of the time
         answer = ask_release(folder, marked, end)
-        still = "a keyboard may still be in English (US) on the lock screen, which shows it"
         if answer is None:
             if keyboards_held(folder):
-                journal(f"the game mode has ended without giving the keyboards their own layouts back: {still}")
+                journal(f"the game mode has ended without giving the keyboards their own layouts back: {STILL}")
         elif answer != b"released\n":
             why = "could not give the keyboards their own layouts back" if answer == b"failed\n" else "did not answer in time"
-            journal(f"the game mode {why}: {still}")
+            journal(f"the game mode {why}: {STILL}")
         if answer is not None and not marked:
             journal("the mark of the lock could not be taken: a game mode that is started again before the end of the lock "
                     "would not know of it")
@@ -297,28 +327,47 @@ def started():
 
 
 def attempt(what, otherwise):
-    """What `what()` returns, or `otherwise`: no failure stands between the request and the lock, not even a signal."""
+    """What `what()` returns, or `otherwise`: no failure stands between the request and the lock."""
     try:
         return what()
     except BaseException:
         return otherwise
 
 
+def signals_back():
+    """Let the signals through again as they were before this program, for the lock program to receive its own. One that
+    came meanwhile, or comes before the exec, meets a function that does nothing instead of the end of this process: the
+    exec gives every signal that has a function its usual effect again."""
+    faults = (signal.SIGSEGV, signal.SIGBUS, signal.SIGFPE, signal.SIGILL, signal.SIGTRAP, signal.SIGSYS)
+    for number in signal.valid_signals() - {signal.SIGKILL, signal.SIGSTOP, *faults}:
+        if signal.getsignal(number) in (signal.SIG_DFL, signal.default_int_handler):    # an ignored one stays so
+            signal.signal(number, lambda *_: None)
+    signal.pthread_sigmask(signal.SIG_SETMASK, SIGNALS)
+
+
+def start(args):
+    """Become the lock program; returns, or raises, only when that failed."""
+    attempt(signals_back, None)
+    os.execvp(args[0], args)
+
+
 def main(argv):
     if os.environ.get("INK_LOCK_DRY"):
+        signal.pthread_sigmask(signal.SIG_SETMASK, SIGNALS)
         os.write(1, os.fsencode(shlex.join([*PLAIN, *options(pictures()), *argv[1:]]) + "\n"))
         return 0
     begin = attempt(started, None) or time.monotonic()
     attempt(lambda: signal.signal(signal.SIGCHLD, signal.SIG_DFL), None)    # so that an ended process keeps its number
     found = []
     pid, mine = attempt(look_up, (None, None)) if time.monotonic() < begin + WAIT else (None, None)
-    attempt(lambda: layouts_back(begin + GAME_MODE_WAIT), None)
+    if not attempt(lambda: layouts_back(begin + GAME_MODE_WAIT) or True, False):
+        attempt(lambda: journal(f"the game mode could not be asked for the keyboards' own layouts: {STILL}"), None)
     if pid:
         found = attempt(lambda: pictures_in_time(mine, begin + WAIT), [])
         attempt(lambda: leave_behind(pid), None)
     chosen = attempt(lambda: options(found), [])
     for args in ([*PLAIN, *chosen, *argv[1:]], [*PLAIN, *argv[1:]], PLAIN):
-        attempt(lambda: os.execvp(args[0], args), None)     # returns only when it failed
+        attempt(lambda: start(args), None)
     attempt(lambda: journal("the lock program cannot be started: the screen is not locked"), None)
     return 1
 

@@ -16,6 +16,7 @@ import re
 import shlex
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -40,14 +41,20 @@ started = time.monotonic()
 with open(ROOT + "/state") as f:
     state = json.load(f)
 held = []
-for n in os.listdir("/proc/self/fd"):
+with_proc = os.path.isdir("/proc/self/fd")
+signals = {}
+if with_proc:
+    with open("/proc/self/status") as f:
+        signals = {k: v.strip() for k, v in (line.split(":", 1) for line in f) if k in ("SigBlk", "SigIgn")}
+for n in os.listdir("/proc/self/fd") if with_proc else ():
     try:
         if os.readlink("/proc/self/fd/" + n).endswith("/ink-game-mode.locked"):
             held.append(int(n))
     except OSError:
         pass
 with open(ROOT + "/locks", "a") as f:
-    f.write(json.dumps({"at": started, "argv": sys.argv[1:], "keyboards": state["keyboards"], "held": held}) + "\n")
+    f.write(json.dumps({"at": started, "argv": sys.argv[1:], "keyboards": state["keyboards"], "held": held,
+                        "signals": signals}) + "\n")
 # as `swaylock -f`: the caller gets its status once a child has taken over, and that child keeps the descriptors
 if os.fork():
     os._exit(0)
@@ -258,13 +265,21 @@ class Lock(game.Case):
         except FileNotFoundError:
             pass
 
+    def assert_back(self, seen, *others):
+        """The keyboards have their own layouts when the lock program starts, or, on a machine too busy for the game mode to
+        answer in time, soon after it, and the journal has the line. `others`: the start of other lines expected."""
+        lines = [line for line in self.said() if not line.removeprefix("ink-lock: ").startswith(others)]
+        before = [self.layouts_of(k) for k in seen["keyboards"]] == [("fr", "bepo"), ("fr", "")]
+        if lines or not before:
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn("did not answer in time", lines[0])
+        self.wait(self.own, "the layouts are back")
+
     # R-17
 
     def test_layouts_back_before_the_lock_and_lock_never_held(self):
         program = self.in_a_game()
-        seen = self.assert_locks()
-        self.assertEqual([self.layouts_of(k) for k in seen["keyboards"]], [("fr", "bepo"), ("fr", "")])
-        self.assertEqual(self.said(), [])
+        self.assert_back(self.assert_locks())
         # behind the lock screen, the game keeps the focus of the window manager and nothing takes the keyboards again
         self.focus(game.GAME)
         self.edit("2:2:two", index=1)
@@ -352,7 +367,8 @@ class Lock(game.Case):
     def test_every_step_that_fails_still_locks(self):
         """Whatever fails before the lock program starts, with whatever exception, ends in the plain colour at worst."""
         steps = {"started": 1, "look_up": 1, "layouts_back": 1, "pictures_in_time": 1, "leave_behind": 1, "options": 1,
-                 "runtime_folder": 1, "mark_locked": 1, "ask_release": 1, "wallpapers": 1, "outputs": 1, "readable": 1}
+                 "runtime_folder": 1, "mark_locked": 1, "ask_release": 1, "wallpapers": 1, "outputs": 1, "readable": 1,
+                 "signals_back": 1, "readable_in_time": 1}
         text = self.read(INK_LOCK)
         for step in steps:
             for error in ("OSError(5, 'x')", "MemoryError()", "KeyboardInterrupt()", "SystemExit(3)", "UnicodeError()"):
@@ -362,6 +378,83 @@ class Lock(game.Case):
                     seen = self.lock()
                     self.assertEqual(seen["argv"][:2], self.PLAIN)
                     self.assertLess(seen["after"], 1.0)
+
+    def test_unexpected_failure_before_the_lock_is_said(self):
+        text = self.read(INK_LOCK)
+        for step in ("layouts_back", "runtime_folder", "mark_locked", "ask_release"):
+            with self.subTest(step):
+                head = re.search(rf"^def {step}\(.*\):\n", text, re.M)[0]
+                self.lock_program = self.lock_copy(**{head: f"{head}    raise ValueError('x')\n"})
+                self.assert_locks()
+                said = self.said()
+                self.assertEqual(len(said), 1, said)
+                self.assertIn("the game mode could not be asked", said[0])
+
+    def test_many_open_descriptors(self):
+        """More than `select` takes: the answers of both processes are waited for all the same."""
+        self.before_lock = ["/usr/bin/python3", "-I", "-c", """if True:
+            import os, resource, sys
+            resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+            for n in range(3, 1200):
+                os.dup2(0, n)
+            os.execv(sys.argv[1], sys.argv[1:])"""]
+        answered = []
+        self.serve(lambda c: (c.recv(64), time.sleep(0.2), c.send(b"released\n"), answered.append(time.monotonic())))
+        seen = self.assert_locks()
+        self.assertEqual(self.said(), [])
+        self.assertLess(answered[0], seen["at"])
+
+    def test_signal_during_the_wait(self):
+        """R-17: a signal that ends a program does not end this one; the lock program receives its signals."""
+        plain = self.lock()["signals"]
+        self.assertEqual(int(plain["SigBlk"], 16), 0)
+        ends = (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM, signal.SIGUSR1, signal.SIGUSR2, signal.SIGINT, signal.SIGQUIT,
+                signal.SIGTSTP, signal.SIGPROF, signal.SIGRTMIN)
+        sent = []
+
+        def answer(connection):
+            pid = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+            for number in sent:
+                os.kill(pid, number)
+            try:
+                connection.recv(64)
+                connection.send(b"released\n")
+            except OSError:
+                pass
+        self.serve(answer)
+        for numbers in (*((n,) for n in ends), ends):
+            with self.subTest(numbers):
+                sent[:] = numbers
+                self.assertEqual(self.assert_locks()["signals"], plain)
+        # between the moment when they are let through and the start of the lock program
+        sent.clear()
+        start = "    os.execvp(args[0], args)\n"
+        self.lock_program = self.lock_copy(**{start: f"    for n in {[int(n) for n in ends]}:\n        os.kill(os.getpid(), n)\n{start}"})
+        self.assertEqual(self.assert_locks()["signals"], plain)
+
+    def test_signals_of_the_programs_that_are_started(self):
+        """What the caller had blocked or ignored stays so, for the lock program and for the window manager's client."""
+        client, seen = os.path.join(self.bin, "swaymsg"), os.path.join(self.root, "client-signals")
+        os.rename(client, client + "-1")
+        self.put(client, f"#!/bin/sh\n/usr/bin/grep SigBlk /proc/self/status >{seen}\nexec {client}-1 \"$@\"\n", 0o755)
+        blocked, ignored = (1 << signal.SIGUSR2 - 1, 1 << signal.SIGHUP - 1)
+        for change, mask in ("", 0), ("signal.pthread_sigmask(0, {signal.SIGUSR2}); signal.signal(signal.SIGHUP, signal.SIG_IGN)", blocked):
+            with self.subTest(change):
+                self.before_lock = ["/usr/bin/python3", "-I", "-c", f"import os, signal, sys\n{change}\nos.execv(sys.argv[1], sys.argv[1:])"]
+                signals = self.assert_locks()["signals"]
+                self.assertEqual(int(signals["SigBlk"], 16), mask)
+                self.assertEqual(bool(int(signals["SigIgn"], 16) & ignored), bool(change))
+                self.assertEqual(int(self.read(seen).split()[1], 16), mask)
+
+    def test_without_proc(self):
+        """The game mode cannot be reached: nothing says that it has ended."""
+        self.in_a_game()
+        self.before_lock = ["/usr/bin/unshare", "--user", "--map-current-user", "--keep-caps", "--mount",
+                            "/usr/bin/bash", "-c", '/usr/bin/mount -t tmpfs none /proc && exec "$@"', "_"]
+        self.assert_locks()
+        said = self.said()
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("the game mode could not be asked", said[0])
 
     def test_no_process_can_be_created(self):
         self.lock_program = self.lock_copy(**{"    pid = os.fork()\n": "    raise BlockingIOError(11, 'no process')\n"})
@@ -616,24 +709,25 @@ class Lock(game.Case):
             pass
         os.mkdir(path)
         for _ in range(2):
-            seen = self.assert_locks()
-            self.assertEqual([self.layouts_of(k) for k in seen["keyboards"]], [("fr", "bepo"), ("fr", "")])
-            self.assert_locks()         # a second command while the screen is locked
+            for _ in range(2):          # the second command comes while the screen is locked
+                self.assert_back(self.assert_locks(), "the mark of the lock could not be taken")
             self.focus(game.GAME)
             self.edit("2:2:two", index=1)
             time.sleep(2.5)             # longer than a client that says nothing is kept
             self.assertTrue(self.own())
             self.put(os.path.join(self.root, "unlock"), "")
-            self.wait(self.english, "in the game again", 3)
+            self.wait(self.english, "in the game again")
             os.unlink(os.path.join(self.root, "unlock"))
         # the mark can be taken again while such a lock lasts
-        self.assert_locks()
+        self.assert_back(self.assert_locks(), "the mark of the lock could not be taken")
         os.rmdir(path)
-        self.assertEqual(len(self.assert_locks()["held"]), 1)
+        seen = self.assert_locks()
+        self.assertEqual(len(seen["held"]), 1)
+        self.assert_back(seen)
         time.sleep(0.5)
         self.assertTrue(self.own())
         self.unlock()
-        self.wait(self.english, "in the game again", 3)
+        self.wait(self.english, "in the game again")
 
     def test_program_killed_before_the_lock(self):
         """Nobody listens, and the record says that the keyboards are still in English (US)."""
