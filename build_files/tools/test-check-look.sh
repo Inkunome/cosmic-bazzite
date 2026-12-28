@@ -818,7 +818,7 @@ byte_form old "a null at the end of the first line" $E/audio '#!/bin/bash\n' '#!
 byte_form old "a byte that is not UTF-8" $E/power '#!/bin/bash\n' '#!/bin/bash\n# \xff\n' 'line 2: a byte that is not valid UTF-8 \(0xff\)'
 byte_form old "a coding line" $E/privacy 'python3\n' 'python3\n#coding=utf-7\n' 'line 2: a coding line'
 byte_form old "a carriage return" usr/bin/ink-sync '#!/bin/bash\n' '#!/bin/bash\n: \r\n' 'line 2: a carriage return'
-byte_form old "a coding line" usr/bin/ink-lock 'python3\n' 'python3\n# coding: utf-7\n' 'line 2: a coding line'
+byte_form old "a coding line" usr/bin/ink-lock '-I\n' '-I\n# coding: utf-7\n' 'line 2: a coding line'
 byte_form old "a carriage return in a file that only its name says a script" etc/profile.d/ink-ssh.sh '\n' '\r\n' 'line 1: a carriage return'
 fresh_converted
 ln -s nowhere "$(S extra)"
@@ -902,12 +902,16 @@ script_form old "a locale in a script that only this rule reads" $E/power "$B" "
 script_form old "the locale of one command" $E/audio 'LC_ALL=C awk' 'LC_ALL=fr_FR awk' '\[R-59\] line [0-9]+: LC_ in a form'
 script_form old "a locale in a sourced file" etc/profile.d/ink-ssh.sh '# the user' 'export LC_ALL=zh_CN.gb18030
 # the user' '\[R-59\] line 1: '
-script_form old "a locale given to what a python script starts" usr/bin/ink-lock 'import glob, json, os, re, shlex, subprocess, sys
-' 'import glob, json, os, re, shlex, subprocess, sys
+script_form old "a locale given to what a python script starts" usr/bin/ink-lock 'import sys
+import time
+' 'import sys
+import time
 os.environ["LC_ALL"] = "zh_CN.gb18030"
 ' '\[R-59\] line [0-9]+: LC_ in a form'
-script_form old "the same, its name by an escape" usr/bin/ink-lock 'import glob, json, os, re, shlex, subprocess, sys
-' 'import glob, json, os, re, shlex, subprocess, sys
+script_form old "the same, its name by an escape" usr/bin/ink-lock 'import sys
+import time
+' 'import sys
+import time
 os.environ["LC\x5fALL"] = "zh_CN.gb18030"
 ' '\[R-59\] line [0-9]+: the name of a locale variable written in pieces'
 # the reproduction M-1 runs its hidden line where that locale is installed; M-2 runs the other file. With no
