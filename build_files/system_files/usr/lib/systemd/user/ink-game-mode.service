@@ -1,0 +1,45 @@
+# The game mode (ink-game-mode, feature 0017). It runs only in a home where `ink-game-mode on` was run.
+# Wanted by sway-session.target through the link in sway-session.target.wants.
+[Unit]
+Description=Ink game mode: adapt the session to the focused game
+ConditionPathExists=%h/.config/ink/game-mode
+Requisite=sway-session.target
+PartOf=sway-session.target
+After=sway-session.target
+# No limit on starts: a program given up would leave the session changed, or the choice without effect.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/ink-game-mode run
+# After every stop, a kill included: puts back what the record still holds.
+ExecStopPost=/usr/bin/ink-game-mode restore
+# Started again after every end but one that was asked for, and the status 69: no window manager is left to follow, and
+# this target can outlive it (a user whose service manager lingers). The next session starts this unit again. The session
+# starts it and imports SWAYSOCK into the user's service manager at the same time, so a first run can see the socket of
+# an ended session: the program then waits for the new one, and ends with 1. Each start reads the variable anew.
+Restart=always
+RestartSec=2
+SuccessExitStatus=69
+RestartPreventExitStatus=69
+# The delay, RestartSec, is the same after every end, however many the session has seen: a program killed in a game holds
+# it again within 10 seconds (R-38), of which 6 are for the program itself. A window manager that is there and does not
+# answer needs no growing delay: the program waits for it about 20 s before it ends (fewer than three starts a minute),
+# and about 3 s when it refuses at once (eleven).
+TimeoutStopSec=30
+# A stop signals the program alone, so that the requests it has in flight to put things back are not cut.
+KillMode=mixed
+
+# The program needs Unix sockets (window manager, service manager, system bus) and no privilege. Only what a
+# user unit applies without a mount or user namespace is set: ProtectSystem, ProtectHome, PrivateTmp, PrivateNetwork
+# and the other Protect* would need one, and capability and device rules are not a user manager's to apply.
+# MemoryDenyWriteExecute is left out because the programs it calls may be written in Python with foreign bindings.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077

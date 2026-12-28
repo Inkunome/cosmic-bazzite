@@ -12,6 +12,75 @@
 # A window that can't be captured (hidden workspace, background tab) keeps its last thumbnail; a window
 # that was never seen shows its app initial. Thumbnails live in ~/.cache/ink/thumbs, one PNG per window.
 here=$(dirname "$(readlink -f "$0")")
+# ── the session's runtime folder (feature 0009 R-53, R-54): the same text, from this line to the line that ends it, in
+# every script of the session that keeps a file there (test-session-scripts.sh, case runtime-helper-copies) ──
+# The files the session's commands share to coordinate among themselves (locks, signatures, records of the last runs)
+# are created only in the session's runtime folder, entered without following a link, owned by this user and writable
+# by nobody else, and are never used through a link; a command that finds no such folder runs without them and creates
+# or removes none elsewhere (never in /tmp, where another user could create one first: hold a lock, plant a link,
+# forge a record). Threat model: another local user who can write a folder named by XDG_RUNTIME_DIR, or /tmp.
+# rt_enter enters that folder in this shell, or returns 1: the path's trailing slashes are dropped and a last part `.`
+# or `..` is refused (either would make the path follow a link), the folder is entered with `cd -P`, and only then is
+# it checked that the path is not a link and names the folder entered (`-ef`), and that the folder entered is this
+# user's (`-O`) with no write bit for its group or for others; a name is then taken relative to the folder checked,
+# even if the path is changed after the check. Nobody else can create anything in that folder, so a name checked not
+# to be a link stays so until it is used.
+rt_enter() {
+    local d=${XDG_RUNTIME_DIR:-}
+    while [[ $d == */ ]]; do d=${d%/}; done
+    [[ $d == /* && ${d##*/} != . && ${d##*/} != .. ]] || return 1
+    cd -P -- "$d" 2>/dev/null || return 1
+    [[ ! -L $d && ./ -ef $d && -O ./ ]] || return 1
+    rt_private ./
+}
+# rt_private PATH: PATH has no write bit for its group or for others
+rt_private() { case $(stat -c %a -- "$1" 2>/dev/null) in '' | *[2367][0-7] | *[2367]) return 1 ;; esac; }
+# rt_usable NAME, in the folder entered: a plain name, not a link, either absent or this user's and private
+# shellcheck disable=SC2329 # some scripts call it only through in_runtime
+rt_usable() {
+    [[ -n $1 && $1 != */* && $1 != . && $1 != .. && ! -L $1 ]] || return 1
+    [[ ! -e $1 ]] || { [[ -O $1 ]] && rt_private "$1"; }
+}
+# in_runtime CMD...: runs CMD in a subshell whose working folder is the runtime folder and whose umask is 077, or
+# returns 1 without running it
+in_runtime() ( rt_enter || exit 1; umask 077; "$@" )
+# rt_read NAME prints the regular file NAME; rt_write NAME TEXT replaces NAME whole by TEXT and a line feed (written to
+# NAME.tmp, then renamed: a reader never sees half of it); rt_remove NAME removes NAME (a file, or a lock's folder)
+# shellcheck disable=SC2329 # not every script reads, writes or removes
+rt_read() { in_runtime rt_read_here "$1"; }
+# shellcheck disable=SC2329 # run through in_runtime
+rt_read_here() { rt_usable "$1" && [[ -f $1 ]] && cat -- "$1" 2>/dev/null; }
+# shellcheck disable=SC2329 # not every script reads, writes or removes
+rt_write() { in_runtime rt_write_here "$1" "$2"; }
+# shellcheck disable=SC2329 # run through in_runtime
+rt_write_here() {
+    rt_usable "$1" && [[ ! -d $1 ]] && rt_usable "$1.tmp" && printf '%s\n' "$2" >"$1.tmp" && mv -fT -- "$1.tmp" "$1"
+}
+# shellcheck disable=SC2329 # not every script reads, writes or removes
+rt_remove() { in_runtime rt_remove_here "$1"; }
+# shellcheck disable=SC2329 # run through in_runtime
+rt_remove_here() { rt_usable "$1" && rm -rf -- "$1"; }
+# rt_open 8|9 NAME opens NAME for appending on descriptor 8 or 9 of this shell (a lock to hold with flock), created
+# private, then goes back to the folder it was in; it returns 1, with nothing opened, when there is no usable runtime
+# folder or NAME there cannot be used
+# shellcheck disable=SC2329 # not every script holds a lock
+rt_open() {
+    local back=$PWD mask r=1
+    mask=$(umask)
+    if rt_enter && rt_usable "$2" && [[ ! -d $2 ]]; then
+        umask 077
+        case $1 in 8) exec 8>>"$2" && r=0 ;; 9) exec 9>>"$2" && r=0 ;; esac
+        umask "$mask"
+    fi
+    cd -- "$back" 2>/dev/null || cd / || :
+    return "$r"
+}
+# ── end of the session's runtime folder ──
+# feature 0017: the game mode's mark, a regular file of the runtime folder that another program writes and removes;
+# with no usable runtime folder there is none
+game_quiet() { in_runtime game_quiet_here; }
+# shellcheck disable=SC2329 # run through in_runtime
+game_quiet_here() { rt_usable ink-game-mode.quiet && [[ -f ink-game-mode.quiet ]]; }
 DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ink/thumbs"
 mkdir -p "$DIR"
 
@@ -38,6 +107,7 @@ capture() {
 
 json() {
     local have
+    # shellcheck disable=SC2012 # the names are the window numbers this script gives its own thumbnails
     have=$(ls "$DIR" 2>/dev/null | sed -n 's/\.png$//p' | jq -R . | jq -sc .)
     swaymsg -t get_tree | jq -c --argjson have "${have:-[]}" --arg dir "$DIR" '
         def win: {id, title: (.name // ""), app: (.app_id // .window_properties.class // "?"),
@@ -61,11 +131,22 @@ case "${1:-refresh}" in
     json) json ;;
     refresh) capture; eww update expose="$(json)" ;;
     watch)
-        capture
-        swaymsg -t subscribe -m '["window","workspace"]' | while read -r _; do
-            while read -r -t 0.5 _; do :; done   # let a burst of events settle
-            capture
-        done ;;
+        # feature 0017 R-27, R-28: no thumbnail while the game mode's mark is there, and one as soon as it is gone, with
+        # or without an event: the loop looks at the mark each second while it holds a capture back, and only then (R-41);
+        # otherwise it sleeps until the next event
+        swaymsg -t subscribe -m '["window","workspace"]' | {
+            due=1 held=0 rest=()   # due: a capture is owed; held: it was held back for a game
+            while :; do
+                if ((due)); then
+                    if game_quiet; then held=1 rest=(-t 1); else capture </dev/null; due=0 held=0 rest=(); fi
+                fi
+                if read -r "${rest[@]}" _; then
+                    # let a burst of events settle (not when held: a long burst would delay the first capture)
+                    ((held)) || while read -r -t 0.5 _; do :; done
+                    due=1
+                else [[ $? != 1 ]] || break; fi   # 1: the subscription ended; above 128: the second passed
+            done
+        } ;;
     goto)           "$here/dash" close; swaymsg -q "[con_id=${2:?id}] focus" ;;
     goto-scratch)   "$here/dash" close; exec "$(command -v ink-scratch)" show "${2:?id}" ;;
     pick)           if [[ $(eww get picked) == "${2:?id}" ]]; then eww update picked=""; else eww update picked="$2"; fi ;;

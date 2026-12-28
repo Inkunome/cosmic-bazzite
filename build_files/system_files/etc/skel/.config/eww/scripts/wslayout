@@ -92,7 +92,7 @@ case "${1:-pop}" in
     pointer)
         # where the pointer is, in the coordinates of the free area of screen $2 (eww monitor $3): "x y", or nothing
         rt_remove "$PTR"
-        eww open ptrprobe --arg "mon=${3:-0}" >/dev/null 2>&1
+        eww --no-daemonize open ptrprobe --arg "mon=${3:-0}" >/dev/null 2>&1
         # a surface that appears under a motionless pointer is not told about it: move the pointer one pixel and back
         sleep 0.15
         if [[ -z $(rt_read "$PTR") ]]; then swaymsg -q -- seat - cursor move 1 0; swaymsg -q -- seat - cursor move -1 0; fi
@@ -114,7 +114,7 @@ case "${1:-pop}" in
         digits_only px py || { px=$((aw / 2)); py=$((ah / 2 - PH / 2)); }
         x=$((px - PW / 2)); ((x < 8)) && x=8; ((x > aw - PW - 8)) && x=$((aw - PW - 8))
         y=$((py + 14)); ((y + PH > ah - 8)) && y=$((py - PH - 14)); ((y < 8)) && y=8
-        eww open layoutpop-ptr --arg "mon=$mon" --pos "${x}x${y}" >/dev/null 2>&1
+        eww --no-daemonize open layoutpop-ptr --arg "mon=$mon" --pos "${x}x${y}" >/dev/null 2>&1
         # the keys only if the picker really is there (it can take a moment to show)
         for _ in 1 2 3 4 5 6 7 8; do
             eww active-windows 2>/dev/null | grep -q "^layoutpop-ptr:" && { swaymsg -q mode winlayout; break; }

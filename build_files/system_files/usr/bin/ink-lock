@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """Lock the screen with your wallpaper.
 
 Every screen is locked with the image its own `output ... bg <image>` line gives it, in the Sway config and in
@@ -6,21 +6,74 @@ Every screen is locked with the image its own `output ... bg <image>` line gives
 screen can be named by its connector (DP-1) or by "<make> <model> <serial>". Anything else (a plain colour) falls
 back to the colour of the swaylock config. Arguments are passed on to swaylock.
 
+In a game, the game mode holds the keyboards in English (US): before locking, it is asked for each keyboard's own
+layout, so that the password is typed with it (feature 0017 R-17; the protocol is described in ink-game-mode). When they
+are not back in time the journal says so, and the lock screen shows the layout in use while you type.
+
   ink-lock          lock now (what Super+L, the power menu and swayidle run)
   INK_LOCK_DRY=1 ink-lock    print the swaylock command instead of running it
+
+The screen is locked in every case, within one second:
+  - whatever fails here ends in the lock program with the plain colour (main());
+  - a signal that would end this process is held back until the lock program takes its place (signals_back());
+  - nothing here waits without a limit. A file of a disk or of a server that stopped answering holds its reader for ever,
+    and the kernel starts no program in place of this one while one of its threads is held so. Therefore this process has
+    no thread and opens no file but those of /proc and of the runtime folder: another process looks up the screens and
+    reads the images, and is left behind when it is late (look_up(), leave_behind()).
+What that cannot cover:
+  - a signal that comes before the first statement below, while the interpreter starts; SIGKILL and SIGSTOP;
+  - a dead disk under a folder of PATH, where the lock program is looked for, or under the runtime folder;
+  - what the lock program does once started: it reads each image again, and its own configuration in your home, and it
+    decodes the images before it locks, which takes seconds for a very large one (16000 by 16000 pixels).
 """
-import glob, json, os, re, shlex, subprocess, sys
+import signal
+SIGNALS = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())      # first; what was blocked before it
 
-HOME = os.path.expanduser("~")
-FILES = [f"{HOME}/.config/sway/config"] + sorted(glob.glob(f"{HOME}/.config/ink/sway.d/*.conf"))
+import errno
+import fcntl
+import glob
+import json
+import os
+import re
+import select
+import shlex
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+PLAIN = ["swaylock", "-f", "--show-keyboard-layout"]    # the layout in use is shown: after a game it may not be yours yet
 LINE = re.compile(r'^\s*output\s+("[^"]+"|\S+)\s+(?:bg|background)\s+("[^"]+"|\S+)\s+(\S+)', re.I)
+# seconds, from the request, which is the start of this process (started()): the lock program must start within one
+# second of it, whatever the window manager and the game mode do; the rest of that second is for the start of that program
+WAIT = 0.75
+GAME_MODE_WAIT = 0.65       # the part of it in which the game mode may answer
+JOURNAL = "/run/systemd/journal/socket"
+CONFIG_MAX = 1 << 20        # bytes read of a configuration file, of the record
+IMAGE_MAX = 64 << 20        # bytes of an image: a larger one could not be read twice in time, here and by the lock program
+SCREENS_MAX = 32
+SCREEN = re.compile(rb"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+IMAGE = re.compile(rb"/[^\x00-\x1f\x7f]{0,4095}")
 
+
+def readable_in_time(fd, end):
+    """Whether something can be read, waited for until `end`. Not by select(), which refuses a descriptor above 1023: this
+    process may have been given many."""
+    wait = select.poll()
+    wait.register(fd, select.POLLIN)
+    return bool(wait.poll(max(end - time.monotonic(), 0) * 1000))
+
+
+# ── the images, looked up by another process ──
 
 def wallpapers():
-    found = {}
-    for path in FILES:
+    """{screen, as the configuration names it: path of its image}"""
+    found, home = {}, os.path.expanduser("~")
+    for path in [f"{home}/.config/sway/config", *sorted(glob.glob(f"{glob.escape(home)}/.config/ink/sway.d/*.conf"))]:
         try:
-            lines = open(path).read().splitlines()
+            with open(path, encoding="utf-8", errors="surrogateescape") as f:
+                lines = f.read(CONFIG_MAX).splitlines()
         except OSError:
             continue
         for line in lines:
@@ -37,28 +90,286 @@ def wallpapers():
 
 
 def outputs():
+    """[(name, "<make> <model> <serial>")] of the active screens."""
+    out = subprocess.run(["swaymsg", "-t", "get_outputs", "-r"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, check=True).stdout
+    return [(o["name"], f'{o.get("make", "")} {o.get("model", "")} {o.get("serial", "")}')
+            for o in json.loads(out) if o.get("active")]
+
+
+def readable(path):
+    """Whether the file was read whole: the lock program reads it too, and is not to be the first to find that its disk
+    does not answer."""
     try:
-        out = subprocess.run(["swaymsg", "-t", "get_outputs", "-r"], capture_output=True, text=True, check=True).stdout
-        return [o for o in json.loads(out) if o.get("active")]
-    except (OSError, subprocess.CalledProcessError, ValueError):
-        return []
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            left = os.fstat(fd).st_size if stat.S_ISREG(os.fstat(fd).st_mode) else IMAGE_MAX + 1
+            if left > IMAGE_MAX:
+                return False
+            while left > 0:
+                n = len(os.read(fd, min(left, 1 << 20)))
+                if n == 0:
+                    return False
+                left -= n
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def pictures():
+    """Yield (name of a screen, path of its image), both in bytes, each image once it was read."""
+    images = wallpapers()
+    for name, ident in outputs()[:SCREENS_MAX]:
+        path = images.get(name) or images.get(ident) or images.get("*")
+        if path and readable(path):
+            yield os.fsencode(name), os.fsencode(path)
+
+
+def look_up():
+    """Start the process that sends what pictures() yields; returns (its number, the socket to read)."""
+    mine, its = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setpgid(0, 0)
+            signal.pthread_sigmask(signal.SIG_SETMASK, SIGNALS)
+            null = os.open("/dev/null", os.O_RDWR)
+            for n in (0, 1, 2):     # what the caller waits on must not stay open with a process that cannot be ended
+                os.dup2(null, n)
+            mine.close()
+            for name, path in pictures():
+                its.sendall(name + b"\0" + path)
+        finally:
+            os._exit(0)
+    its.close()
+    return pid, mine
+
+
+def pictures_in_time(mine, end):
+    """[(name, path)] of what the other process sent until `end`."""
+    found = {}
+    for _ in range(SCREENS_MAX):
+        if time.monotonic() >= end or not readable_in_time(mine, end):
+            break
+        text = mine.recv(8192)
+        if not text:
+            break
+        name, _, path = text.partition(b"\0")
+        if SCREEN.fullmatch(name) and IMAGE.fullmatch(path):
+            found.setdefault(name, path)
+    return list(found.items())
+
+
+def leave_behind(pid):
+    """End the process that looks up, and the window manager's client it may have started, which is in its group. It is
+    not waited for: held by a file, it would not end."""
+    for stop in (os.killpg, os.kill):
+        try:
+            stop(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def options(found):
+    """The lock program's options for these images. It reads a path as a shell would read a word: every character that
+    could then stand for something else is quoted, so that it opens the file that was read here."""
+    out = []
+    for name, path in found:
+        word = re.sub(r"[^\w/.,:+@%=-]", r"\\\g<0>", os.fsdecode(path))
+        out += ["-i", f"{os.fsdecode(name)}:{word}"]
+    return out + ["-s", "fill"] if out else []
+
+
+# ── the layouts, given back by the game mode ──
+
+def private(st):
+    return st.st_uid == os.getuid() and not st.st_mode & 0o022
+
+
+def runtime_folder():
+    """A descriptor of $XDG_RUNTIME_DIR when it is usable (feature 0009 R-53, R-54), else None."""
+    path = os.environ.get("XDG_RUNTIME_DIR", "").rstrip("/")
+    if not os.path.isabs(path) or os.path.basename(path) in (".", ".."):
+        return None
+    try:
+        folder = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return None
+    if private(os.fstat(folder)):
+        return folder
+    os.close(folder)
+    return None
+
+
+def inherited(fd):
+    """A copy of `fd` that the lock program inherits, never one of its standard streams."""
+    return fcntl.fcntl(fd, fcntl.F_DUPFD, 3)
+
+
+def mark_locked(folder, end):
+    """Take a shared lock that the lock program inherits and keeps as long as it runs: the game mode holds nothing
+    until it is free, so the keyboards given back are not taken again behind the lock screen. Whether it was taken."""
+    try:
+        fd = os.open("ink-game-mode.locked", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=folder)
+        try:
+            st = os.fstat(fd)
+            while stat.S_ISREG(st.st_mode) and private(st):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    inherited(fd)
+                    return True
+                except BlockingIOError:     # the game mode looks at it with an exclusive lock that it drops at once
+                    if time.monotonic() >= end:
+                        break
+                    time.sleep(0.01)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return False
+
+
+def ask_release(folder, marked, end):
+    """Ask the game mode for the layouts and wait for its answer, until `end` at the latest: past it already, the request
+    is still sent. Returns the answer, b"" when a program is there and gives none, None when no game mode runs."""
+    answer = b""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK) as s:
+        try:
+            s.connect(f"/proc/self/fd/{folder}/ink-game-mode.sock")
+        except OSError as e:
+            # no file, or one that nobody listens to; a queue that is full is a program that does not answer
+            if e.errno == errno.ENOENT and there(folder, "ink-game-mode.sock"):
+                raise       # it is /proc that is missing: nothing is known of the game mode
+            return None if e.errno in (errno.ENOENT, errno.ECONNREFUSED) else b""
+        try:
+            if marked:
+                s.sendall(b"release\n")
+            else:
+                inherited(s.fileno())       # the lock is then over when the lock program has ended, and this with it
+                s.sendall(b"release-until-closed\n")
+            while b"\n" not in answer and len(answer) < 64:
+                if not readable_in_time(s, end):
+                    break
+                chunk = s.recv(64)
+                if not chunk:
+                    break
+                answer += chunk
+        except OSError:
+            pass
+    return answer
+
+
+def there(folder, name):
+    try:
+        os.stat(name, dir_fd=folder, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def keyboards_held(folder):
+    """Whether the record of the game mode has keyboards to give back."""
+    try:
+        fd = os.open("ink-game-mode.record", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(fd)
+            data = f.read(CONFIG_MAX) if stat.S_ISREG(st.st_mode) and private(st) else b"{}"
+        return bool(json.loads(data)["parts"]["keyboards"]["devices"])
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return False
+
+
+def journal(text):
+    """One line in the journal, whoever started this program (a widget's command has its output elsewhere). It is sent
+    without waiting: a journal that does not read must not keep the screen open."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as s:
+            s.sendto(f"MESSAGE=ink-lock: {text}\nPRIORITY=4\nSYSLOG_IDENTIFIER=ink-lock\n".encode(), JOURNAL)
+    except OSError:
+        pass
+
+
+STILL = "a keyboard may still be in English (US) on the lock screen, which shows it"
+
+
+def layouts_back(end):
+    folder = runtime_folder()
+    if folder is None:
+        return          # the game mode changes nothing without this folder
+    try:
+        marked = mark_locked(folder, min(end, time.monotonic() + 0.1))      # the request keeps its share of the time
+        answer = ask_release(folder, marked, end)
+        if answer is None:
+            if keyboards_held(folder):
+                journal(f"the game mode has ended without giving the keyboards their own layouts back: {STILL}")
+        elif answer != b"released\n":
+            why = "could not give the keyboards their own layouts back" if answer == b"failed\n" else "did not answer in time"
+            journal(f"the game mode {why}: {STILL}")
+        if answer is not None and not marked:
+            journal("the mark of the lock could not be taken: a game mode that is started again before the end of the lock "
+                    "would not know of it")
+    finally:
+        os.close(folder)
+
+
+# ── the lock ──
+
+def started():
+    """When this process was started, on the clock of time.monotonic(): on a busy machine the first line of a program comes
+    late. A process of 5 s or more was something else before (`exec` in a shell): the time is then counted from now."""
+    now = time.monotonic()
+    with open("/proc/self/stat", encoding="ascii", errors="replace") as f:
+        ticks = int(f.read().rpartition(")")[2].split()[19])
+    age = time.clock_gettime(time.CLOCK_BOOTTIME) - ticks / os.sysconf("SC_CLK_TCK")
+    return now - age if 0 < age < 5 else now
+
+
+def attempt(what, otherwise):
+    """What `what()` returns, or `otherwise`: no failure stands between the request and the lock."""
+    try:
+        return what()
+    except BaseException:
+        return otherwise
+
+
+def signals_back():
+    """Let the signals through again as they were before this program, for the lock program to receive its own. One that
+    came meanwhile, or comes before the exec, meets a function that does nothing instead of the end of this process: the
+    exec gives every signal that has a function its usual effect again."""
+    faults = (signal.SIGSEGV, signal.SIGBUS, signal.SIGFPE, signal.SIGILL, signal.SIGTRAP, signal.SIGSYS)
+    for number in signal.valid_signals() - {signal.SIGKILL, signal.SIGSTOP, *faults}:
+        if signal.getsignal(number) in (signal.SIG_DFL, signal.default_int_handler):    # an ignored one stays so
+            signal.signal(number, lambda *_: None)
+    signal.pthread_sigmask(signal.SIG_SETMASK, SIGNALS)
+
+
+def start(args):
+    """Become the lock program; returns, or raises, only when that failed."""
+    attempt(signals_back, None)
+    os.execvp(args[0], args)
 
 
 def main(argv):
-    found = wallpapers()
-    args = ["swaylock", "-f"]
-    for o in outputs():
-        ident = f'{o.get("make", "")} {o.get("model", "")} {o.get("serial", "")}'
-        img = found.get(o["name"]) or found.get(ident) or found.get("*")
-        if img:
-            args += ["-i", f'{o["name"]}:{img}']
-    if "-i" in args:
-        args += ["-s", "fill"]
-    args += argv[1:]
     if os.environ.get("INK_LOCK_DRY"):
-        print(" ".join(shlex.quote(a) for a in args))
+        signal.pthread_sigmask(signal.SIG_SETMASK, SIGNALS)
+        os.write(1, os.fsencode(shlex.join([*PLAIN, *options(pictures()), *argv[1:]]) + "\n"))
         return 0
-    os.execvp(args[0], args)
+    begin = attempt(started, None) or time.monotonic()
+    attempt(lambda: signal.signal(signal.SIGCHLD, signal.SIG_DFL), None)    # so that an ended process keeps its number
+    found = []
+    pid, mine = attempt(look_up, (None, None)) if time.monotonic() < begin + WAIT else (None, None)
+    if not attempt(lambda: layouts_back(begin + GAME_MODE_WAIT) or True, False):
+        attempt(lambda: journal(f"the game mode could not be asked for the keyboards' own layouts: {STILL}"), None)
+    if pid:
+        found = attempt(lambda: pictures_in_time(mine, begin + WAIT), [])
+        attempt(lambda: leave_behind(pid), None)
+    chosen = attempt(lambda: options(found), [])
+    for args in ([*PLAIN, *chosen, *argv[1:]], [*PLAIN, *argv[1:]], PLAIN):
+        attempt(lambda: start(args), None)
+    attempt(lambda: journal("the lock program cannot be started: the screen is not locked"), None)
+    return 1
 
 
 if __name__ == "__main__":

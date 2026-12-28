@@ -37,7 +37,7 @@
 #                     case with another copy of the recovery, to see it fail on the old one); since plan 0009 T-22 also
 #                     with the watcher the child of an orphaned script of eww, which is stopped without it
 #   dash-lock-removal (finding L-3 of the re-check T-12) `dash close` removes a lock of the session's commands left over
-#                     for more than 10 s only while holding the flock of ink-dash.lock.reap in the runtime folder, as
+#                     for more than 45 s only while holding the flock of ink-dash.lock.reap in the runtime folder, as
 #                     the launcher's script does: while the test holds it the left-over lock stays; once free, it is
 #                     removed (DASH=<file> runs the case with another copy of dash)
 #   dash-writable-reap (plan 0009 T-22, finding L-3 of the re-check T-20) `dash open launcher` with a left-over lock and
@@ -47,6 +47,10 @@
 #                     since plan 0009 T-24 (the mutation survivors of the re-check T-23): a private removal file is kept, a
 #                     file put in the place of the one opened is kept, and the other user's file is one that others may
 #                     write to
+#   late-answer       (finding 0014) every opening of dash, screens, winpill, popopen and wslayout carries --no-daemonize,
+#                     and after an opening whose answer was late `dash` looks for the window for up to 3 s; a close
+#                     answered after 4 s runs no recovery, a close that does not end runs it (DASH=<file> runs the case
+#                     with another copy of dash)
 #   launch-applications (feature 0009 R-57, plan 0009 T-24) `launch` ends at once and leaves each application running in a
 #                     session of its own, outside its caller's process group; the browser falls back to its Flatpak; the
 #                     settings are given the desktop's name they need (LAUNCH=<file> runs the case with another copy)
@@ -80,6 +84,20 @@
 #                     is run with each kind of value, as the number of the event loop and as that of the poll loop; and
 #                     the watcher itself, ended before and after its event loop
 #                     started (an empty value once became `pkill -P 0`, every process whose parent is 0)
+#   game-quiet        (feature 0017 R-27, R-28) while the game mode's mark (the regular file ink-game-mode.quiet of
+#                     the runtime folder) is there, the title buttons are taken away once and no position is looked
+#                     up, and the watcher of the thumbnails takes none; both work again within 3 s of its removal,
+#                     with no event of the window manager
+#   blocked-answer    (finding 0014, R-3) what item 11 of try-launcher.sh takes for a widget program that does not
+#                     answer: the command's own error after its 5 s; not an answer, an empty success or a command that
+#                     does not end (TRY=<file> runs the case with another copy of try-launcher.sh)
+#   poll-limits       (finding 0016) a poll of the bar (qs, notifs, audio) ends although a program that it asks never
+#                     answers, or ignores the signal that asks it to end: it prints Bluetooth as off, the rest as told,
+#                     and leaves no process behind (RT_SCRIPTS=<folder> runs the case with other copies of the scripts)
+#   quiet-openings    (feature 0017 R-27) in a game each opening of a panel or of the bars is followed by a writing of
+#                     `game`, which stops the polls that it started, after the release of dash's lock; none out of a
+#                     game; undone when the game ends meanwhile, also by a script that is stopped at that moment
+#                     (RT_SCRIPTS=<folder> as above)
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -90,6 +108,7 @@ GUARD=${GUARD:-$root/build_files/system_files/etc/skel/.config/eww/scripts/ewwgu
 PANIC=${PANIC:-$root/build_files/system_files/etc/skel/.config/eww/scripts/panic}
 DASH=${DASH:-$root/build_files/system_files/etc/skel/.config/eww/scripts/dash}
 SCREENS="$root/build_files/system_files/etc/skel/.config/eww/scripts/screens"
+EXPOSE="$root/build_files/system_files/etc/skel/.config/eww/scripts/expose"
 LAUNCH=${LAUNCH:-$root/build_files/system_files/etc/skel/.config/eww/scripts/launch}
 APPS=${APPS:-$root/build_files/system_files/etc/skel/.config/eww/scripts/apps}
 RT_SCRIPTS=${RT_SCRIPTS:-$root/build_files/system_files/etc/skel/.config/eww/scripts}
@@ -333,7 +352,7 @@ pill() {
     rm -f "$tmp/pill.log" "$run/ink-winpill.last"
     PILL_TREE="$tmp/pill-tree.json" PILL_WS="$tmp/pill-ws.json" PILL_LOG="$tmp/pill.log" PATH="$bin:/usr/bin:/bin" \
         XDG_RUNTIME_DIR="$run" bash "$wp/winpill" show </dev/null >/dev/null 2>&1 || true
-    { grep -E '^open winpill-(l|r) ' "$tmp/pill.log" 2>/dev/null || true; } | cut -d' ' -f1-2,5-6 | tr '\n' ';'
+    { grep -E '^--no-daemonize open winpill-(l|r) ' "$tmp/pill.log" 2>/dev/null || true; } | cut -d' ' -f2-3,6-7 | tr '\n' ';'
 }
 want='open winpill-l --pos 356x41;open winpill-r --pos 440x41;'
 for at in '0 0' '2560 1440' '-1920 0' '0 -1080' '-1920 -1080'; do
@@ -345,6 +364,153 @@ done
 # a size is never negative: a tab whose width is not digits gets no buttons
 got=$(pill -1920 0 -800)
 if [[ -z $got ]]; then ok "a tab width of -800: no buttons"; else no "a tab width of -800: the buttons asked are [$got]"; fi
+
+case_ game-quiet
+# the window pill and the expose script copied beside a stand-in of the screens script, with stand-ins of the window
+# manager (it records every question; its subscription follows a file of events), of the widget program and of grim
+gq="$tmp/gq"
+mkdir -p "$gq"/{s,bin,home,run}
+chmod 0700 "$gq/run"
+cp "$WINPILL" "$gq/s/winpill"
+cp "$EXPOSE" "$gq/s/expose"
+printf '%s\n' '#!/bin/sh' 'echo "DP-9 0"' >"$gq/s/screens"
+cat >"$gq/bin/swaymsg" <<'EOS'
+#!/bin/sh
+case "$*" in
+    "-t subscribe "*) [ -e "$GQ/sub-ends" ] && exit 0; exec tail -n +1 -f "$GQ/events" ;;
+esac
+printf '%s\n' "$*" >>"$GQ/swaymsg.log"
+case "$*" in
+    "-t get_tree"*) echo '{"nodes":[{"type":"output","name":"DP-9","rect":{"x":0,"y":0},"nodes":[{"type":"workspace","layout":"splith","nodes":[{"layout":"tabbed","rect":{"x":12,"y":40},"nodes":[{"id":7,"pid":4242,"focused":true,"visible":true,"name":"Title","fullscreen_mode":0,"rect":{"x":12,"y":68,"width":800,"height":600},"deco_rect":{"x":0,"y":0,"width":800,"height":28}}]}]}]}]}' ;;
+    "-t get_workspaces -r") echo '[{"output":"DP-9","visible":true,"rect":{"x":12,"y":12}}]' ;;
+esac
+EOS
+cat >"$gq/bin/eww" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$*" >>"$GQ/eww.log"
+case "$*" in
+    "close winpill-l winpill-r"*) [ -e "$GQ/close-fails" ] && exit 1; rm -f "$GQ/open" ;;
+    *" open winpill-r "*) : >"$GQ/open" ;;
+    active-windows) [ ! -e "$GQ/no-answer" ] || exit 1; [ ! -e "$GQ/open" ] || echo 'winpill-r: winpill-r' ;;
+esac
+exit 0
+EOS
+cat >"$gq/bin/grim" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$*" >>"$GQ/grim.log"
+for out; do :; done
+echo png >"$out"
+EOS
+chmod 0755 "$gq"/bin/* "$gq"/s/*
+MARK="$gq/run/ink-game-mode.quiet"
+gq_env=(GQ="$gq" HOME="$gq/home" XDG_CACHE_HOME="$gq/home/cache" XDG_RUNTIME_DIR="$gq/run" PATH="$gq/bin:/usr/bin:/bin")
+gq_run() { env "${gq_env[@]}" "$@"; }
+gq_clear() { rm -f "$gq"/{swaymsg,eww,grim}.log; }
+# started by env and setsid themselves, so that $! leads the watcher's process group
+gq_start() {
+    : >"$gq/events"; gq_clear
+    env "${gq_env[@]}" setsid bash "$gq/s/$1" watch </dev/null >/dev/null 2>&1 &
+    gq_pid=$!
+}
+gq_stop() { kill -TERM -- "-$gq_pid" 2>/dev/null || true; wait "$gq_pid" 2>/dev/null || true; }
+# within MS CMD...: CMD succeeds within MS milliseconds
+within() { local end=$(($(date +%s%3N) + $1)); shift; until "$@"; do (($(date +%s%3N) < end)) || return 1; sleep 0.05; done; }
+logged() { grep -q -- "$2" "$gq/$1.log" 2>/dev/null; }
+looked() { logged swaymsg 'get_tree\|get_workspaces'; }
+count() { local n; n=$(grep -c -- "$2" "$gq/$1.log" 2>/dev/null) || :; echo "${n:-0}"; }
+
+gq_start winpill
+if within 3000 logged eww '^--no-daemonize open winpill-r '; then ok "buttons: placed before the game"; else no "buttons: not placed before the game"; fi
+sleep 0.5; gq_clear
+touch "$MARK"
+if within 2500 logged eww '^close winpill-l winpill-r'; then ok "buttons: taken away when the mark appears"; else no "buttons: not taken away when the mark appears"; fi
+sleep 0.5; gq_clear
+echo event >>"$gq/events"
+sleep 2.5
+if looked; then no "buttons: a position looked up with the mark there: $(tr '\n' ';' <"$gq/swaymsg.log")"
+else ok "buttons: with the mark there, no position looked up, at a look of each second nor at an event"; fi
+if [[ -s $gq/eww.log ]]; then no "buttons: the widget program asked again with the mark there: $(tr '\n' ';' <"$gq/eww.log")"
+else ok "buttons: taken away once, the widget program not asked again"; fi
+rm -f "$MARK"
+if within 3000 logged eww '^--no-daemonize open winpill-r '; then ok "buttons: placed again within 3 s of the mark's removal, with no event"
+else no "buttons: not placed again within 3 s of the mark's removal"; fi
+# a close that the widget program refused, then one after which it does not say what is open: asked again at the next look
+for kind in close-fails no-answer; do
+    if ! within 3000 test -e "$gq/open"; then no "buttons: not there before '$kind'"; fi
+    sleep 0.5; gq_clear
+    touch "$gq/$kind" "$MARK"
+    sleep 3.5
+    n=$(count eww '^close winpill-l winpill-r')
+    rm -f "$gq/$kind"
+    sleep 1.8; gq_clear; sleep 2.5
+    if ((n >= 2)) && [[ ! -e $gq/open ]] && ! logged eww '^close '; then ok "buttons: '$kind': the close asked again ($n times), and no more once they are gone"
+    else no "buttons: '$kind': the close asked $n times, then [$(cat "$gq/eww.log" 2>/dev/null | tr '\n' ';')], still open: $([[ -e $gq/open ]] && echo yes || echo no)"; fi
+    rm -f "$MARK"
+done
+gq_stop
+touch "$MARK"; rm -f "$gq/run/ink-winpill.last"; gq_clear
+gq_run bash "$gq/s/winpill" show </dev/null >/dev/null 2>&1 || true
+gq_run bash "$gq/s/winpill" show </dev/null >/dev/null 2>&1 || true
+if ! looked && [[ $(count eww '^close winpill-l winpill-r') == 1 && $(count eww '\(^\| \)open ') == 0 ]]; then
+    ok "buttons: two placings with the mark there close them once and look up nothing"
+else no "buttons: two placings with the mark there: eww [$(tr '\n' ';' <"$gq/eww.log" 2>/dev/null || true)]"; fi
+
+# the mark counts only as a regular file of a usable runtime folder
+rm -f "$MARK"
+for kind in folder link shared-folder; do
+    case $kind in
+        folder) mkdir "$MARK" ;;
+        link) : >"$gq/target"; ln -s "$gq/target" "$MARK" ;;
+        shared-folder) : >"$MARK"; chmod 0777 "$gq/run" ;;
+    esac
+    rm -f "$gq/run/ink-winpill.last"; gq_clear
+    gq_run bash "$gq/s/winpill" show </dev/null >/dev/null 2>&1 || true
+    if looked; then ok "buttons: a mark in the form '$kind' does not pause them"; else no "buttons: paused by a mark: $kind"; fi
+    chmod 0700 "$gq/run"; rm -rf "$MARK" "$gq/target"
+done
+
+# the thumbnails: a game that is there at the start of the watcher, then comes and goes
+touch "$MARK"
+gq_start expose
+sleep 1.5; echo event >>"$gq/events"; sleep 1.5
+if ! looked && [[ ! -e $gq/grim.log ]]; then ok "thumbnails: none taken with the mark there, at the start nor at an event"
+else no "thumbnails: taken with the mark there"; fi
+rm -f "$MARK"
+if within 3000 logged grim '7\.png'; then ok "thumbnails: taken within 3 s of the mark's removal, with no event"
+else no "thumbnails: none within 3 s of the mark's removal"; fi
+sleep 0.5; gq_clear
+# feature 0017 R-41: how often the watcher's shells were woken, whatever they then did
+woken() { local p n=0 c; for p in $(pgrep -g "$gq_pid" -x bash); do c=$(awk '/^voluntary/ { print $2 }' "/proc/$p/status" 2>/dev/null) || c=0; n=$((n + c)); done; echo "$n"; }
+before=$(woken)
+sleep 3.5
+after=$(woken)
+if [[ ! -e $gq/grim.log ]]; then ok "thumbnails: with no event and no mark, none taken again"
+else no "thumbnails: taken again with no event"; fi
+if ((before > 0 && after == before)); then ok "thumbnails: with no event and no mark, the watcher is not woken"
+else no "thumbnails: with no event and no mark, the watcher was woken $((after - before)) times in 3.5 s"; fi
+echo event >>"$gq/events"
+if within 3000 logged grim '7\.png'; then ok "thumbnails: an event still takes them"; else no "thumbnails: an event takes none"; fi
+touch "$MARK"; sleep 1.5; gq_clear
+for _ in 1 2 3; do echo event >>"$gq/events"; sleep 0.7; done
+if [[ ! -e $gq/grim.log ]] && ! looked; then ok "thumbnails: none taken at events once the mark appears"
+else no "thumbnails: taken after the mark appeared"; fi
+# events that never leave half a second between them must not hold back the first thumbnail after the game
+(for _ in $(seq 1 80); do echo event >>"$gq/events"; sleep 0.1; done) &
+feeder=$!
+sleep 1
+rm -f "$MARK"
+if within 3000 logged grim '7\.png'; then ok "thumbnails: taken within 3 s of the removal while events keep coming"
+else no "thumbnails: none within 3 s of the removal while events keep coming"; fi
+kill "$feeder" 2>/dev/null || true; wait "$feeder" 2>/dev/null || true
+gq_stop
+touch "$MARK"; gq_clear
+gq_run bash "$gq/s/expose" capture </dev/null >/dev/null 2>&1 || true
+if logged grim '7\.png'; then ok "thumbnails: opening the view (not the watcher) still takes them"
+else no "thumbnails: 'expose capture' takes none with the mark there"; fi
+rm -f "$MARK"
+touch "$gq/sub-ends"; rc=0
+gq_run timeout 10 bash "$gq/s/expose" watch </dev/null >/dev/null 2>&1 || rc=$?
+if [[ $rc == 0 ]]; then ok "thumbnails: the watcher ends with its subscription"; else no "thumbnails: the watcher did not end (status $rc)"; fi
 
 case_ guard-mark
 # the guard copied beside a stand-in of the recovery, which records when it starts and ends; ss is a stand-in that
@@ -472,7 +638,7 @@ rm -f "$tmp/ss.out"
 
 case_ dash-lock-removal
 # dash copied with stand-ins of the widget program and the window manager (they record, nothing else), in a runtime
-# folder of its own; a lock 20 s old stands for one left over by a command that was killed
+# folder of its own; a lock 60 s old stands for one left over by a command that was killed
 dl="$tmp/dl"
 mkdir -p "$dl/s" "$dl/bin" "$dl/run"
 chmod 0700 "$dl/run"
@@ -482,14 +648,14 @@ printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>'$dl/swaymsg.log'" >"$dl/bin/swaymsg"
 chmod 0755 "$dl/s/dash" "$dl/bin/eww" "$dl/bin/swaymsg"
 DLOCK="$dl/run/ink-dash.lock.d"
 mkdir "$DLOCK"
-touch -d '20 seconds ago' "$DLOCK"
+touch -d '60 seconds ago' "$DLOCK"
 # run with the locale of the session that runs the test; with LANG=fr_FR.UTF-8 the case also shows that the age of the
-# lock is read whatever the locale's decimal sign (find -mmin +0.17 is refused under such a locale)
+# lock is read whatever the locale's decimal sign (find -mmin +0.75 is refused under such a locale)
 dash_close() { PATH="$dl/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$dl/run" timeout 20 bash "$dl/s/dash" close </dev/null >/dev/null 2>&1 || true; }
 exec 7>>"$dl/run/ink-dash.lock.reap"
 flock 7
 dash_close
-if [[ -d $DLOCK && -n $(LC_ALL=C find "$DLOCK" -maxdepth 0 -mmin +0.25) ]]; then
+if [[ -d $DLOCK && -n $(LC_ALL=C find "$DLOCK" -maxdepth 0 -mmin +0.9) ]]; then
     ok "while another holds the removal's flock: the left-over lock stays as it was"
 else no "while another holds the removal's flock: the left-over lock was removed or replaced"; fi
 if grep -q '^close dashboard launcher expose$' "$dl/eww.log" 2>/dev/null; then ok "the close was still asked"
@@ -498,6 +664,11 @@ exec 7>&-
 dash_close
 if [[ ! -e $DLOCK ]]; then ok "once the flock is free: the left-over lock removed (and the lock dash took, released)"
 else no "once the flock is free: the left-over lock is still there"; fi
+# a slow close then a slow opening of a widget program that is late hold it for up to 36 s (the limits added up)
+mkdir "$DLOCK"
+touch -d '36 seconds ago' "$DLOCK"
+dash_close
+if [[ -d $DLOCK ]]; then ok "a lock held for 36 s by a slow command: left to it"; else no "a lock held for 36 s by a slow command: removed"; fi
 
 case_ dash-writable-reap
 # `dash open launcher` beside stand-ins of the scripts it starts and of the widget program (which lists the launcher as
@@ -526,9 +697,9 @@ dw_open() {
 dw_reset() {
     rm -rf "$dw/run/"* "$dw/target" "$dw/eww.log" "$dw/rm.log"
     mkdir "$WLOCK"
-    touch -d '20 seconds ago' "$WLOCK"
+    touch -d '60 seconds ago' "$WLOCK"
 }
-opened() { grep -q '^open launcher-wide --id launcher ' "$dw/eww.log" 2>/dev/null; }
+opened() { grep -q '^--no-daemonize open launcher-wide --id launcher ' "$dw/eww.log" 2>/dev/null; }
 for mode in 664 620 602 666; do
     dw_reset
     echo old >"$REAP"; chmod "$mode" "$REAP"
@@ -586,6 +757,243 @@ for kind in link folder pipe "in use" "another user's"; do
         ok "a removal file that is $kind: left as it is, its removal not even tried, its target untouched; the left-over lock stays"
     else no "a removal file that is $kind: opened=$(opened && echo yes || echo no), ended with $dw_rc, removals tried [$(cat "$dw/rm.log" 2>/dev/null)], it is now [$(stat -c '%i %a %s %F' "$REAP" 2>&1)], was [$before]"; fi
 done
+
+case_ late-answer
+# R-4: every opening of the five scripts, on every branch, is one that never starts a widget program
+folder="$root/build_files/system_files/etc/skel/.config/eww/scripts"
+for f in dash screens winpill popopen wslayout; do
+    opens=$(grep -v '^[[:space:]]*#' "$folder/$f" | grep -oE '\beww( +--[a-z-]+)* +open(-many)?\b' || true)
+    if [[ -n $opens ]] && ! grep -qv -- '--no-daemonize' <<<"$opens"; then
+        ok "$f: each of its $(wc -l <<<"$opens") openings carries --no-daemonize"
+    else
+        no "$f: openings without --no-daemonize, or none found: [$(tr '\n' ';' <<<"$opens")]"
+    fi
+done
+others=$(grep -rnE '^[^#]*\beww +open(-many)?\b' "$folder" || true)
+if [[ -z $others ]]; then ok "no other script of the session opens a window without it"
+else no "openings that may start a widget program: $others"; fi
+# R-5: `dash open launcher` beside stand-ins; the answer to the opening is late (the command's status 1) and the window
+# is listed only from LISTED_AT seconds after the opening (never when empty)
+la="$tmp/la"
+mkdir -p "$la/s" "$la/bin" "$la/run"
+chmod 0700 "$la/run"
+cp "$DASH" "$la/s/dash"
+for f in apps expose; do printf '%s\n' '#!/bin/sh' ':' >"$la/s/$f"; done
+cp "$dw/s/screens" "$la/s/screens"
+cp "$dw/bin/swaymsg" "$la/bin/swaymsg"
+sed -i "2i echo \"\$*\" >>'$la/swaymsg.log'" "$la/bin/swaymsg"
+cat >"$la/bin/eww" <<EOF
+#!/bin/bash
+echo "\$*" >>'$la/eww.log'
+[[ \$1 == --no-daemonize ]] && shift
+case \$1 in
+    open) echo opened >'$la/opened'; exit "\$OPEN_STATUS" ;;
+    active-windows)
+        [[ -n \$LISTED_AT && -s '$la/opened' ]] || exit 0
+        age=\$((\$(date +%s%3N) - \$(date -r '$la/opened' +%s%3N)))
+        ((age >= LISTED_AT * 1000)) && echo 'launcher: launcher-wide' ;;
+    close) exec sleep "\${CLOSE_SECONDS:-0}" ;;
+esac
+exit 0
+EOF
+chmod 0755 "$la/s/"* "$la/bin/"*
+# late_open STATUS LISTED_AT: `dash open launcher` with that status of the opening; then how long it took (ms), the last binding mode it asked (mode) and how many times it asked for the windows (queries)
+late_open() {
+    local start
+    : >"$la/eww.log"; : >"$la/swaymsg.log"; : >"$la/opened"
+    start=$(date +%s%3N)
+    OPEN_STATUS=$1 LISTED_AT=$2 PATH="$la/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$la/run" \
+        timeout 20 bash "$la/s/dash" open launcher </dev/null >/dev/null 2>&1 || true
+    ms=$(($(date +%s%3N) - start))
+    mode=$(sed -n 's/^-q mode //p' "$la/swaymsg.log" | tail -n1)
+    queries=$(grep -c '^active-windows$' "$la/eww.log" || true)
+}
+late_open 1 1
+if [[ $mode == launcher-pinned ]]; then
+    ok "a late answer, the window listed after 1 s: the launcher's mode entered (after $ms ms)"
+else no "a late answer, the window listed after 1 s: mode [$mode] after $ms ms, $queries queries"; fi
+late_open 1 ''
+if [[ $mode == default ]] && ((ms >= 2000 && ms < 4500)); then
+    ok "a late answer, the window never listed: looked for up to 3 s, then taken for failed (after $ms ms)"
+else no "a late answer, the window never listed: mode [$mode] after $ms ms"; fi
+late_open 0 ''
+if [[ $mode == default && $queries == 1 ]]; then
+    ok "an opening answered in time whose window is not listed: taken for failed at once"
+else no "an opening answered in time, not listed: mode [$mode], $queries queries after $ms ms"; fi
+late_open 0 0
+if [[ $mode == launcher-pinned && $queries == 1 ]]; then ok "an opening answered in time: one query"
+else no "an opening answered in time: mode [$mode], $queries queries"; fi
+# `dash close`: a close that the command itself gives up on (5 s) takes no recovery; only a command that does not end
+printf '%s\n' '#!/bin/sh' "echo ran >>'$la/panic.log'" >"$la/s/panic"
+chmod 0755 "$la/s/panic"
+for seconds in 4 20; do
+    : >"$la/panic.log"
+    CLOSE_SECONDS=$seconds PATH="$la/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="$la/run" \
+        timeout 30 bash "$la/s/dash" close </dev/null >/dev/null 2>&1 || true
+    ran=$(grep -c '^ran$' "$la/panic.log" || true)
+    if ((seconds == 4 && ran == 0)); then ok "a close answered after 4 s: no recovery"
+    elif ((seconds == 20 && ran == 1)); then ok "a close whose command does not end: the recovery runs"
+    else no "a close taking $seconds s: the recovery ran $ran times"; fi
+done
+
+case_ blocked-answer
+# the function as written in try-launcher.sh, beside a stand-in of the command: AFTER seconds, then TEXT, ERROR, STATUS
+ba="$tmp/blocked"
+mkdir -p "$ba/bin"
+sed -n '/^unanswered() {$/,/^}$/p' "${TRY:-$here/try-launcher.sh}" >"$ba/fn.bash"
+cat >"$ba/bin/eww" <<'EOF'
+#!/bin/bash
+[[ $* == active-windows ]] || exit 9
+sleep "$AFTER"
+[[ -z $TEXT ]] || echo "$TEXT"
+[[ -z $ERROR ]] || echo "$ERROR" >&2
+exit "$STATUS"
+EOF
+chmod 0755 "$ba/bin/eww"
+# ba_case WANTED AFTER TEXT ERROR STATUS WHAT
+ba_case() {
+    local got=0
+    AFTER=$2 TEXT=$3 ERROR=$4 STATUS=$5 PATH="$ba/bin:/usr/bin:/bin" \
+        bash -c 'source "$1" && dir=$2 && unanswered' _ "$ba/fn.bash" "$ba" 2>/dev/null || got=$?
+    if [[ $got == "$1" ]]; then ok "$6: $([[ $1 == 0 ]] && echo "taken for a blocked main loop" || echo refused)"
+    else no "$6: status $got, not $1"; fi
+}
+ba_case 0 5.2 '' 'closed the connection without an answer' 1 "an error after 5 s"
+ba_case 1 0 'bar-0: bar' '' 0 "a list of windows"
+ba_case 1 0 '' '' 0 "a success with nothing"
+ba_case 1 0 '' '' 1 "a failure with no text"
+ba_case 1 30 '' 'late' 1 "a command that does not end"
+
+case_ poll-limits
+# one stand-in under the name of each program that the polls ask. Those named in HANGS never answer: MODE=mute ends when
+# it is asked to, MODE=deaf ignores that, and both have a process of their own that holds the same output
+pl="$tmp/polls"
+mkdir -p "$pl/bin" "$pl/home/.config/eww/scripts" "$pl/run"
+chmod 0700 "$pl/run"
+cp "$RT_SCRIPTS"/{caffeine,qs,notifs,audio} "$pl/home/.config/eww/scripts/"
+chmod 0755 "$pl/home/.config/eww/scripts/"*
+cat >"$pl/bin/standin" <<'EOF'
+#!/bin/bash
+name=${0##*/}
+if [[ " $HANGS " == *" $name "* ]]; then
+    [[ $MODE == mute ]] || trap '' TERM
+    sleep 120 &
+    echo "$$ $!" >>"$PIDS"
+    wait
+    exit 0
+fi
+case "$name $*" in
+    'nmcli -t -f WIFI g') echo enabled ;;
+    'nmcli -t -f active,ssid dev wifi list --rescan no') printf '%s\n' 'no:other' 'yes:home' ;;
+    'bluetoothctl show') printf '%s\n' 'Controller 00:00:00:00:00:00' '	Powered: yes' ;;
+    'makoctl mode') printf '%s\n' default do-not-disturb ;;
+    'makoctl list -j') echo '[{"id":2,"app_name":"a","summary":"s","body":"b"}]' ;;
+    'makoctl history -j') echo '[{"id":1,"app_name":"a","summary":"s","body":"b"}]' ;;
+    'busctl get-property '*) echo 's "balanced"' ;;
+    'brightnessctl -m -c backlight') echo 'x,backlight,1,42%,2' ;;
+    'wpctl get-volume '*) echo 'Volume: 0.40' ;;
+    'pactl get-default-'*) echo name ;;
+    'pactl -f json list '*) echo '[{"index":7,"name":"name","description":"d"}]' ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod 0755 "$pl/bin/standin"
+for p in nmcli bluetoothctl makoctl busctl brightnessctl wpctl pactl pgrep; do ln -s standin "$pl/bin/$p"; done
+# poll MODE HANGS WANTED SCRIPT ARGUMENT...: the poll with the programs HANGS that never answer; 60 s is no limit of
+# the scripts, only what tells a poll that ends from one that does not
+poll() {
+    local mode=$1 hangs=$2 wanted=$3 got rc=0 pid left='' said; shift 3
+    said="$* with ${hangs:-no program} ${hangs:+$mode}"
+    : >"$pl/pids"
+    got=$(HANGS=$hangs MODE=$mode PIDS="$pl/pids" HOME="$pl/home" XDG_RUNTIME_DIR="$pl/run" PATH="$pl/bin:/usr/bin:/bin" \
+        timeout -k 1 60 bash "$pl/home/.config/eww/scripts/$1" "${@:2}" </dev/null 2>/dev/null) || rc=$?
+    for pid in $(<"$pl/pids"); do
+        if ps -o stat= -p "$pid" 2>/dev/null | grep -qv Z; then left+=" $pid"; kill -KILL "$pid" 2>/dev/null || true; fi
+    done
+    if [[ $rc != 0 ]]; then no "$said: status $rc (124: it did not end)"
+    elif [[ $got != "$wanted" ]]; then no "$said: printed [$got]"
+    elif [[ -n $left ]]; then no "$said: processes left:$left"
+    elif [[ -n $hangs && ! -s $pl/pids ]]; then no "$said: none was asked"
+    else ok "$said: ${wanted:0:100}"; fi
+}
+qs_all='{"wifi":true,"ssid":"home","bt":true,"dnd":true,"night":false,"caffeine":false,"profile":"balanced","bright":42}'
+qs_none='{"wifi":false,"ssid":"","bt":false,"dnd":false,"night":false,"caffeine":false,"profile":"unknown","bright":-1}'
+devices='{"sinks":[{"id":7,"desc":"d","default":true}],"sources":[{"id":7,"desc":"d","default":true}]}'
+poll '' '' "$qs_all" qs
+poll '' '' '{"dnd":true,"count":1,"items":[{"id":1,"app":"a","summary":"s","body":"b"}]}' notifs
+poll '' '' '{"vol":40,"muted":false}' audio sink
+poll '' '' "$devices" audio devices
+for m in mute deaf; do
+    poll $m bluetoothctl "${qs_all/'"bt":true'/'"bt":false'}" qs
+    poll $m 'nmcli bluetoothctl makoctl busctl brightnessctl' "$qs_none" qs
+    poll $m makoctl '{"dnd":false,"count":0,"items":[]}' notifs
+    poll $m wpctl '{"vol":0,"muted":true}' audio source
+    poll $m pactl '{"sinks":[],"sources":[]}' audio devices
+done
+
+case_ quiet-openings
+# the scripts that open a panel or the bars, copied together beside stand-ins; the widget program's records each opening
+# and each writing of `game`, with the lock of dash when it is held at that moment, and ends the game (removes the mark)
+# at the first writing when ENDS is set
+qo="$tmp/qo"
+mkdir -p "$qo"/{s,bin,home,run}
+chmod 0700 "$qo/run"
+cp "$RT_SCRIPTS"/{dash,popopen,screens} "$qo/s/"
+for f in apps expose winpill; do printf '%s\n' '#!/bin/sh' ':' >"$qo/s/$f"; done
+cat >"$qo/bin/swaymsg" <<'EOS'
+#!/bin/sh
+case "$*" in
+    *get_outputs*) echo '[{"name":"DP-9","model":"m","active":true,"focused":true,"rect":{"width":1920,"height":1080}}]' ;;
+esac
+EOS
+cat >"$qo/bin/eww" <<'EOS'
+#!/bin/bash
+[[ $1 == --no-daemonize ]] && shift
+held=''; [[ ! -d $QO/run/ink-dash.lock.d ]] || held=' lock held'
+case "$1 $2" in
+    'ping '*) echo pong ;;
+    'get '*) echo true ;;
+    'open '*) [[ $2 == clock-big ]] || echo "open $2" >>"$QO/log"; echo "$2: $2" >>"$QO/open"; [[ $3 != --id ]] || echo "$4: $2" >>"$QO/open" ;;
+    'close '*) : >"$QO/open" ;;
+    'active-windows '*) cat "$QO/open" ;;
+    'update game='*)
+        echo "${2}$held" >>"$QO/log"; [[ -z $ENDS ]] || rm -f "$QO/run/ink-game-mode.quiet"
+        # a stop of the script and of all that it runs: its group, which the caller of this caller (`timeout`) is in
+        if [[ $ENDS == stopped && $2 == game=true ]]; then
+            kill -TERM -- "-$(($(ps -o pgid= -p "$(($(ps -o ppid= -p "$PPID")))")))"
+        fi ;;
+esac
+exit 0
+EOS
+chmod 0755 "$qo/bin/"* "$qo/s/"*
+# qo_case WANTED MARK ENDS SCRIPT ARGUMENT...: MARK is `mark`, `none` or `link`; what was opened and written, in order
+qo_case() {
+    local wanted=$1 mark=$2 ends=$3 got; shift 3
+    rm -rf "$qo/run/"* "$qo/target"; : >"$qo/open"; : >"$qo/log"
+    case $mark in
+        mark) : >"$qo/run/ink-game-mode.quiet" ;;
+        link) : >"$qo/target"; ln -s "$qo/target" "$qo/run/ink-game-mode.quiet" ;;
+    esac
+    QO=$qo ENDS=$ends INK_POPOPEN_DETACHED=1 HOVER_MS=0 HOME="$qo/home" XDG_RUNTIME_DIR="$qo/run" PATH="$qo/bin:/usr/bin:/bin" \
+        timeout 30 bash "$qo/s/$1" "${@:2}" </dev/null >/dev/null 2>&1 || true
+    [[ $ends != stopped ]] || sleep 2      # what outlives the stop
+    got=$(paste -sd, "$qo/log")
+    if [[ $got == "$wanted" ]]; then ok "$* (mark: $mark${ends:+, the game ends meanwhile}): $got"
+    else no "$* (mark: $mark${ends:+, the game ends meanwhile}): [$got], not [$wanted]"; fi
+}
+while IFS='|' read -r opens command; do
+    # shellcheck disable=SC2086 # the words of the command
+    {
+        qo_case "$opens,game=true" mark '' $command
+        qo_case "$opens" none '' $command
+        qo_case "$opens" link '' $command
+        qo_case "$opens,game=true,game=false" mark yes $command
+    }
+done <<<"open quick|popopen quick qs 0
+open dashboard-wide|dash open dashboard
+open launcher-wide|dash toggle launcher
+open bar,open strip|screens apply"
+qo_case "game=true,game=false" mark stopped screens quiet
 
 case_ launch-applications
 # launch beside a stand-in of each application, on a search path that holds nothing else but what launch itself needs:
@@ -742,6 +1150,7 @@ for f in apps screens expose; do printf '%s\n' '#!/bin/sh' "echo \"$f \$*\" >>'$
 cat >"$dr/bin/eww" <<EOF
 #!/bin/bash
 echo "\$*" >>'$dr/eww.log'
+[[ \$1 == --no-daemonize ]] && shift
 case \$1 in
     ping) echo pong ;;
     active-windows) echo 'launcher: launcher-wide' ;;
@@ -814,7 +1223,7 @@ dash_in() {
 did_work() {   # did_work SUBCOMMAND: the eww command that subcommand exists for was asked
     case $1 in
         close) grep -qx 'close dashboard launcher expose' "$dr/eww.log" 2>/dev/null ;;
-        open) grep -qx 'open launcher-wide --id launcher --arg mon=0' "$dr/eww.log" 2>/dev/null ;;
+        open) grep -qx -- '--no-daemonize open launcher-wide --id launcher --arg mon=0' "$dr/eww.log" 2>/dev/null ;;
     esac
 }
 if [[ -e /tmp/ink-dash.lock.d || -L /tmp/ink-dash.lock.d ]]; then
@@ -857,7 +1266,7 @@ rt_ref=$(rt_block "$DASH")
 if [[ -z $rt_ref ]]; then
     no "dash holds no copy of the runtime folder's helpers"
 else
-    for f in "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,popopen,caffeine,wslayout,launch} "$RT_GAMEGUARD"; do
+    for f in "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,expose,popopen,caffeine,wslayout,launch} "$RT_GAMEGUARD"; do
         if [[ $(rt_block "$f") == "$rt_ref" ]]; then ok "${f##*/}: the same helpers as dash"
         else no "${f##*/}: its runtime folder's helpers differ from dash's, or are missing"; fi
     done
@@ -868,7 +1277,7 @@ else
             grep -vE '^[[:space:]]*#' |
             grep -nE "(^|[^A-Za-z0-9_])${rt_names}[[:space:]]*\([[:space:]]*\)|(^|[^A-Za-z0-9_])(function|unset|alias|declare|typeset|local)[[:space:]].*${rt_names}([^A-Za-z0-9_]|\$)"
     }
-    for f in "$DASH" "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,popopen,caffeine,wslayout,launch} "$RT_GAMEGUARD"; do
+    for f in "$DASH" "$RT_SCRIPTS"/{panic,ewwguard,screens,winpill,expose,popopen,caffeine,wslayout,launch} "$RT_GAMEGUARD"; do
         if out=$(rt_changed "$f"); then no "${f##*/}: a helper changed outside their text: $out"
         else ok "${f##*/}: no helper changed outside their text"; fi
     done
@@ -1046,22 +1455,22 @@ entry() {
     for p in "${places[@]}"; do rm -rf "$p"/ink-*; done
     if ((${#why[@]} == 0)); then echo "$name: ok"; else echo "$name: $(IFS=';'; echo "${why[*]}")"; fi
 }
-w_screens() { grep -q '^open bar --id bar-0 ' "$LOGS/eww" 2>/dev/null; }
-w_pill() { grep -q '^open winpill-r ' "$LOGS/eww" 2>/dev/null; }
+w_screens() { grep -q '^--no-daemonize open bar --id bar-0 ' "$LOGS/eww" 2>/dev/null; }
+w_pill() { grep -q '^--no-daemonize open winpill-r ' "$LOGS/eww" 2>/dev/null; }
 w_hide() { grep -qx 'close winpill-l winpill-r' "$LOGS/eww" 2>/dev/null; }
 w_guard() {   # it watched until it was stopped, and recovered from the mark only when the mark was in the runtime folder
     [[ $rc == 124 ]] || return 1
     if [[ $kind == good ]]; then [[ -e $LOGS/panic ]]; else [[ ! -e $LOGS/panic ]]; fi
 }
 w_game() { [[ $rc == 124 ]] && grep -q -- '-t subscribe' "$LOGS/swaymsg" 2>/dev/null; }
-w_pop() { grep -qx 'open win --arg mon=0' "$LOGS/eww" 2>/dev/null; }
+w_pop() { grep -qx -- '--no-daemonize open win --arg mon=0' "$LOGS/eww" 2>/dev/null; }
 w_caffeine_on() {   # swayidle restarted; the mode is on only where it can be kept
     grep -qx -- '-x swayidle' "$LOGS/pkill" 2>/dev/null || return 1
     if [[ $kind == good ]]; then [[ $(cat "$LOGS/out") == true ]]; else [[ $(cat "$LOGS/out") == false ]]; fi
 }
 w_caffeine_off() { grep -qx -- '-x swayidle' "$LOGS/pkill" 2>/dev/null && [[ $(cat "$LOGS/out") == false ]]; }
 w_ptr_at() { [[ $rc == 0 ]] && { [[ $kind != good ]] || [[ $(cat "$rf/run/ink-ptr" 2>/dev/null) == "3 4" ]]; }; }
-w_pointer() { grep -q '^open ptrprobe --arg mon=0' "$LOGS/eww" 2>/dev/null && ! grep -q forged "$LOGS/out"; }
+w_pointer() { grep -q '^--no-daemonize open ptrprobe --arg mon=0' "$LOGS/eww" 2>/dev/null && ! grep -q forged "$LOGS/out"; }
 w_panic() { grep -qx -- '-q mode default' "$LOGS/swaymsg" 2>/dev/null && grep -qx apply "$LOGS/screens" 2>/dev/null; }
 entry "screens apply" 10 'ink-screens.lock ink-screens.sig ink-eww-monitors ink-eww-monitors.lock' \
     'ink-screens.lock ink-screens.sig ink-eww-monitors ink-eww-monitors.lock' '' w_screens bash "$rf/s/screens" apply
@@ -1118,6 +1527,7 @@ if unshare --user --map-current-user --pid --fork --mount-proc true 2>/dev/null;
 #!/bin/bash
 echo "$*" >>"$EWW_LOG"
 touch "$STATE"
+[[ $1 == --no-daemonize ]] && shift
 case $1 in
     ping) echo pong ;;
     kill) : >"$STATE" ;;

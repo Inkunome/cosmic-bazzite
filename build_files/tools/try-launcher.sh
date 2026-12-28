@@ -35,17 +35,17 @@
 #            manager's mode is the default one, the stopped daemon is gone and the layout the screens ask is shown again
 #            by a new daemon, without a key. The close is asked about 2 s after Return (this item holds the lock of the
 #            session's open and close commands so that the daemon is stopped before the close is asked) and is given
-#            3 s; R-50 allows 10 s after that, so the item passes when all this holds within 15 s of Return, and prints
+#            6 s; R-50 allows 10 s after that, so the item passes when all this holds within 18 s of Return, and prints
 #            the time it took
 #   item 11  (R-50 as replaced on 2026-12-12) the widget program's main loop is blocked while the daemon runs (finding
 #            H-1 of the re-check T-12): with the session's layout open and the session's guard running, an entry whose
 #            program hands eww, through `eww update`, a result whose icon is a named pipe is started with Return; eww's
 #            main loop then waits on the pipe (the launcher's script no longer lists such an icon, R-51, so the program
-#            pushes it itself, as any program of the user can), its client gives up with nothing, reporting success
-#            or, at times, failure (plan 0009 T-21: both accepted), and ping is still answered (both checked); the
+#            pushes it itself, as any program of the user can), its client gives up after 5 s with an error and a
+#            non-zero status (finding 0014, R-3), and ping is still answered (both checked); the
 #            launcher's close is not carried out, and the window manager's mode is
 #            the default one, the blocked daemon is gone and the layout is shown again by one new daemon (never two),
-#            without a key, within 15 s of Return (the lock held 2 s, as in item 10, then 3 s, then 10 s)
+#            without a key, within 18 s of Return (the lock held 2 s, as in item 10, then 6 s, then 10 s)
 #
 # The session's layout (R-50 as replaced on 2026-12-12): the script opens it at the start with the session's own
 # `screens apply`, as the session does: the bar (and the strip) on a landscape output, the dock (with its clock and its
@@ -616,8 +616,8 @@ if ((${#why[@]} == 0)); then
             mark_at=""
             [[ -n $seen ]] && mark_at=", the mark seen $(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$t0" "$seen") s after Return"
             echo "note item 10: recovered $took s after Return$mark_at (mode default, daemon $old gone, the layout shown by $(daemons))"
-            python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= 15 else 1)' "$took" \
-                || why+=("the session recovered $took s after Return, more than 15 s (2 s of held lock, 3 s of close, 10 s)")
+            python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= 18 else 1)' "$took" \
+                || why+=("the session recovered $took s after Return, more than 18 s (2 s of held lock, 6 s of close, 10 s)")
             stuck_pid=""
         else
             why+=("no recovery within 30 s of Return: mode default $(mode_is default && echo yes || echo no), daemon $old $(kill -0 "$old" 2>/dev/null && echo still there || echo gone), layout $(layout_shown && echo shown || echo not shown), daemons [$(daemons)]")
@@ -639,6 +639,16 @@ DAEMON=$(daemons)
 result "10 (the widget program does not answer the launcher's close: the session recovers by itself, the layout shown again)" "${why[@]}"
 
 # ── item 11: the widget program's main loop is blocked ──
+# unanswered: whether a request to the widget program ends as one that a running program does not answer (finding 0014,
+# R-3): by itself after the 5 s that the command waits, with a non-zero status, an error text and nothing printed. The
+# limit is above these 5 s: a command that it ends (status 124) did not give up by itself. What was seen is left in aw
+# and in aw.err (test-session-scripts.sh, case blocked-answer, runs this function alone)
+unanswered() {
+    local out rc=0
+    out=$(timeout 8 eww active-windows 2>"$dir/aw.err") || rc=$?
+    aw="${out:+$out$'\n'}rc=$rc"
+    [[ -z $out && $rc != 0 && $rc != 124 && -s $dir/aw.err ]]
+}
 why=()
 [[ -e $MARKFILE || -L $MARKFILE ]] && why+=("a mark was already in the runtime folder")
 old=$(daemons); old=${old//pid=/}; old=${old// /}
@@ -664,14 +674,12 @@ if ((${#why[@]} == 0)); then
         keys -k Return
         until_ "$W" test -e "$dir/rec/qxz" || why+=("the entry that blocks the main loop was not started")
         sleep 0.5
-        # what this item blocks: the daemon runs (its IPC answers ping) while its main loop waits on the pipe (the
-        # client of every other request gives up with nothing: status 0 as a rule, status 1 at times, plan 0009 T-21;
-        # the launcher's script reads both as a close not carried out)
-        aw=$(timeout 5 eww active-windows 2>"$dir/aw.err"; echo "rc=$?")
+        # what this item blocks: the daemon runs (its IPC answers ping) while its main loop waits on the pipe
+        blocked=0; unanswered || blocked=$?
         pg=$(timeout 5 eww ping 2>/dev/null; echo "rc=$?")
         wchan=$(cat "/proc/$old/wchan" 2>/dev/null || true)
         echo "note item 11: with the main loop blocked: active-windows [${aw//$'\n'/|}] (said [$(head -c 300 "$dir/aw.err" | tr '\n' '|')]), ping [${pg//$'\n'/|}], the daemon's main thread waits in [$wchan]"
-        [[ $aw == "rc=0" || $aw == "rc=1" ]] || why+=("the main loop was not blocked: active-windows answered [${aw//$'\n'/|}]")
+        ((blocked == 0)) || why+=("active-windows did not end by itself with an error and no answer, as with a blocked main loop: [${aw//$'\n'/|}]")
         [[ $pg == "pong"$'\n'"rc=0" ]] || why+=("the daemon did not answer ping while its main loop was blocked: [${pg//$'\n'/|}]")
         seen="" two=""
         recovered() {
@@ -686,8 +694,8 @@ if ((${#why[@]} == 0)); then
             mark_at=""
             [[ -n $seen ]] && mark_at=", the mark seen $(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$t0" "$seen") s after Return"
             echo "note item 11: recovered $took s after Return$mark_at (mode default, daemon $old gone, the layout shown by $(daemons))"
-            python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= 15 else 1)' "$took" \
-                || why+=("the session recovered $took s after Return, more than 15 s (2 s of held lock, 3 s of close, 10 s)")
+            python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= 18 else 1)' "$took" \
+                || why+=("the session recovered $took s after Return, more than 18 s (2 s of held lock, 6 s of close, 10 s)")
             [[ -n $seen ]] || why+=("the mark was never seen (the recovery came from elsewhere)")
             stuck_pid=""
         else

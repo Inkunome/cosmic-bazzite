@@ -554,10 +554,8 @@ def open_windows(timeout=5):
     None when there is no answer: the client could not be started, failed, did not end within `timeout`, gave nothing,
     or gave something that is not UTF-8.
 
-    Nothing is an answer only from eww's main loop: eww 0.6's daemon gives its main loop 100 ms to answer a request and
-    then writes nothing, and its client exits with status 0 and no output (seen on the image's build with the main loop
-    blocked: `active-windows`, `list-windows`, `get`, `state` and `close` all give status 0 and nothing after about
-    125 ms, while `ping` is answered "pong" without the main loop). The session always has a window open (the bar, or
+    A main loop that does not answer within 5 s makes the client fail (build_files/patches/eww-late-answer.patch);
+    ping is answered without the main loop. The session always has a window open (the bar, or
     on a portrait screen the dock), so an empty list is never a real answer."""
     r = run_quiet(["eww-wayland", "active-windows"], timeout=timeout, capture_output=True)
     if r is None or r.returncode != 0:
@@ -657,9 +655,9 @@ def say(text):
     """Show a short confirmation in the open launcher (variable lmsg, drawn by a label), then wait MESSAGE_SECONDS and
     clear it, unless a newer message replaced it. This process does the waiting: the script starts neither itself nor
     a shell for it (feature 0009 R-55, R-31). It is the last thing a command does (nothing of a command comes after it,
-    and no lock is held). eww runs each command in a thread of its own and stops it after the widget's :timeout (10 s
-    for every button that calls this script; Enter runs detached): a command stopped before the clearing, because
-    building the index took most of those 10 s, leaves its message until the next one."""
+    and no lock is held). eww runs each command in a thread of its own and stops it after the widget's :timeout (15 s
+    for every button that starts an application; Enter runs detached): a command stopped before the
+    clearing, because building the index took most of that time, leaves its message until the next one."""
     text = label_text(plain(text, 4 * TEXT_MAX))
     run_quiet(["eww-wayland", "update", f"lmsg={text}"])
     time.sleep(MESSAGE_SECONDS)
@@ -716,7 +714,9 @@ DASH_LOCK = "ink-dash.lock.d"
 # the file whose flock is held to remove a lock left over (finding L-3 of plan 0009's re-check T-12): a literal here
 # and in scripts/dash
 DASH_REAP = "ink-dash.lock.reap"
-DASH_LOCK_STALE = 10.2   # seconds after which a lock is taken for one left over by a command that was killed
+# seconds after which a lock is taken for one left over by a command that was killed: above the limits of a slow close and
+# a slow opening added up; the same age in scripts/dash, which says what it costs
+DASH_LOCK_STALE = 45.0
 # the mark of a close eww did not answer (feature 0009 R-50, plan 0009 T-13): a literal here and in scripts/ewwguard
 STUCK_MARK = "ink-eww-stuck"
 # the lock of one start at a time, which also holds the generation the last start was made for (cmd_run)
@@ -815,7 +815,7 @@ def leave_stuck_mark(dfd):
         pass
 
 
-CLOSE_WAIT = 3     # seconds eww has to carry out the launcher's close (feature 0009 R-50)
+CLOSE_WAIT = 6     # seconds eww has to carry out the launcher's close (feature 0009 R-50)
 CLOSE_RETRY = 0.1  # seconds between two questions about the open windows
 
 
@@ -887,10 +887,10 @@ def take_dash_lock(dfd):
 def close_dash():
     """Close the launcher as `dash close` does, without starting that script: starting a script that a shell interprets
     starts a shell (feature 0009 R-31, Q-19). Wait up to 2 s for the lock that orders the session's open and close
-    commands (take_dash_lock: removing one left over for more than 10 s, closing without it when it stays held or when
+    commands (take_dash_lock: removing one left over for more than 45 s, closing without it when it stays held or when
     there is no usable runtime folder), leave the window manager's launcher mode, then close the three windows within
-    3 s. The mode and the window names are literals of this script. A step that fails is passed over and `dash close`'s last resort (the `panic` script, a shell script) is
-    not started from here: when eww does not carry out the close within 3 s (close_carried_out), the mark of
+    6 s. The mode and the window names are literals of this script. A step that fails is passed over and `dash close`'s
+    last resort (the `panic` script, a shell script) is not started from here: when eww does not carry out the close within 6 s (close_carried_out), the mark of
     leave_stuck_mark is left and the session's guard runs it (R-50). The next Enter starts nothing from a launcher left
     open, since the list it shows was used, nor from one whose state cannot be read."""
     dfd = runtime_folder()

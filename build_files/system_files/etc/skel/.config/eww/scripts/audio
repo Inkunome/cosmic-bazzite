@@ -12,6 +12,9 @@
 # string of the widgets. The widgets pass the device's id (the audio server's index, a number), and `default` accepts
 # only digits that are the id of a device of that kind in the server's current list.
 kind_target() { [[ $1 == sink ]] && echo @DEFAULT_AUDIO_SINK@ || echo @DEFAULT_AUDIO_SOURCE@; }
+# told COMMAND...: what COMMAND prints of the audio server, for at most 2 seconds, then it is killed (finding 0016): a poll
+# that does not end holds every other poll of the bar
+told() { timeout -s KILL 2 "$@" </dev/null 2>/dev/null; }
 # listed <sink|source>: the devices the panel lists for that kind, as a JSON array: the sinks, or the sources without the
 # monitors of the sinks. A device is kept only when its index is spelled as plain decimal digits (no sign, fraction,
 # exponent or leading zero) and is at most 4294967294 (indexes are 32-bit and 4294967295 is PA_INVALID_INDEX), so a
@@ -19,7 +22,7 @@ kind_target() { [[ $1 == sink ]] && echo @DEFAULT_AUDIO_SINK@ || echo @DEFAULT_A
 # `tostring` shows: the check needs that (jq 1.6 would read 47.0 as 47).
 listed() {
     local json
-    json=$(pactl -f json list "${1}s" 2>/dev/null) || return 1
+    json=$(told pactl -f json list "${1}s") || return 1
     jq -c --arg kind "$1" '[.[]
         | select((.index | type) == "number" and .index <= 4294967294
                  and (.index | tostring | test("^(0|[1-9][0-9]*)$")))
@@ -27,14 +30,14 @@ listed() {
 }
 state() {
     local t="@DEFAULT_AUDIO_${1^^}@" out vol muted
-    out=$(wpctl get-volume "$t" 2>/dev/null) || { echo '{"vol":0,"muted":true}'; return; }
+    out=$(told wpctl get-volume "$t") || { echo '{"vol":0,"muted":true}'; return; }
     vol=$(awk '{printf "%d", $2*100}' <<<"$out")
     [[ $out == *MUTED* ]] && muted=true || muted=false
     echo "{\"vol\":$vol,\"muted\":$muted}"
 }
 devices() {
     local ds dsrc sinks sources
-    ds=$(pactl get-default-sink 2>/dev/null); dsrc=$(pactl get-default-source 2>/dev/null)
+    ds=$(told pactl get-default-sink); dsrc=$(told pactl get-default-source)
     sinks=$(listed sink) || sinks='[]'
     sources=$(listed source) || sources='[]'
     jq -nc --argjson sinks "$sinks" --argjson sources "$sources" --arg ds "$ds" --arg dsrc "$dsrc" '

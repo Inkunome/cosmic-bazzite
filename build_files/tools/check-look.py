@@ -24,8 +24,9 @@ reasons on failure.
                                               line that is not listed, or sets a locale other than C or UTF-8; no widget
                                               starts an application that its time limit stops (feature 0009; a
                                               self-test runs first; --strict: nothing pending)
+  check-look.py --root DIR game-pause         in a game the polls of nt and qs stop, priv and the others go on
   check-look.py --root DIR eww-build          the widget program comes from no package repository: built in its own
-                                              stage from a pinned commit, a checked digest, the patch, --locked
+                                              stage from a pinned commit, a checked digest, both patches, --locked
                                               (a self-test runs first)
   check-look.py png-size FILE W H             the PNG's size
 """
@@ -871,6 +872,7 @@ KNOWN_KEYS = {
                "border-radius", "padding", "margin", "default-timeout", "layer", "max-history", "anchor"},
         "urgency=high": {"border-color", "default-timeout"},
         "mode=do-not-disturb": {"invisible"},
+        "mode=ink-game": {"invisible"},
     },
     "fuzzel/fuzzel.ini": {
         "main": {"font", "prompt", "terminal", "width", "layer", "namespace"},
@@ -1204,6 +1206,36 @@ def cmd_variables(root):
         exprs += sum(1 for w in walk(f) for t in w[1] if not is_form(t) and t[0] == "expr")
     finish(f"every name read by the {exprs} {{...}} expressions and the ${{...}} interpolations of eww.yuck is defined "
            "(globals, parameters, for variables, EWW_*); every expression has a plausible shape")
+
+
+# ── 19. the polls that stop in a game (feature 0017 R-27, R-29) ──
+GAME_PAUSED = ("nt", "qs")   # the notification list and the quick settings
+GAME_SAFETY = "priv"         # microphone, camera and screen sharing: never stopped by any condition
+
+
+def cmd_game_pause(root):
+    try:
+        forms = [f for f in parse(read(root, EWW + "/eww.yuck")) if is_form(f)]
+    except YuckError as e:
+        err(f"eww.yuck: {e}")
+        finish("")
+    game = [f for f in forms if head(f) == "defvar" and f[1][1][1] == "game"]
+    if len(game) != 1 or len(game[0][1]) != 3 or is_form(game[0][1][2]) or game[0][1][2][:2] != ("sym", "false"):
+        err("eww.yuck: the game mode needs one (defvar game false)")
+    polls = {f[1][1][1]: (head(f), kwargs(f).get("run-while")) for f in forms if head(f) in ("defpoll", "deflisten")}
+    for name in (*GAME_PAUSED, GAME_SAFETY):
+        if polls.get(name, ("",))[0] != "defpoll":
+            err(f"eww.yuck: no defpoll '{name}'")
+    for name, (_, cond) in polls.items():
+        if name == GAME_SAFETY:
+            if cond is not None:
+                err(f"eww.yuck: the privacy indicator {name} must have no :run-while (feature 0017 R-29)")
+        elif name in GAME_PAUSED:
+            if cond is None or is_form(cond) or cond[0] != "expr" or cond[1].strip() != "!game":
+                err(f"eww.yuck: the poll '{name}' must have :run-while {{!game}} (feature 0017 R-27)")
+        elif cond is not None and re.search(r"\bgame\b", cond[1]):
+            err(f"eww.yuck: the poll '{name}' must not stop in a game")
+    finish(f"in a game the polls {', '.join(GAME_PAUSED)} stop, {GAME_SAFETY} and every other one go on")
 
 
 # ── 1. no widget command and no launcher script hands a value to a shell (feature 0009: R-28 to R-31, R-36, R-38) ──
@@ -5034,6 +5066,9 @@ def eww_script_errors(text, patch_exists):
     patch = assigned("EWW_PATCH", r"/ctx/patches/[\w.-]+\.patch")
     if patch and not patch_exists(patch[len("/ctx/"):]):
         errs.append(f"build-eww.sh: the patch {patch} is not in build_files/patches/")
+    late = assigned("EWW_ANSWER_PATCH", r"/ctx/patches/eww-late-answer\.patch")
+    if late and not patch_exists(late[len("/ctx/"):]):
+        errs.append(f"build-eww.sh: the patch {late} is not in build_files/patches/")
 
     def first(pattern):
         return next((i for i, line in enumerate(lines) if re.search(pattern, line)), None)
@@ -5042,13 +5077,16 @@ def eww_script_errors(text, patch_exists):
     check = first(r"\$\{?EWW_ARCHIVE_SHA256\}?.*\|\s*sha256sum\s+--check")
     extract = first(r"(?<![\w-])tar\s+-\w*x")
     apply = first(r"(?<![\w-])git\s.*\sapply\s.*\$\{?EWW_PATCH\}?")
+    apply_late = first(r"(?<![\w-])git\s.*\sapply\s.*\$\{?EWW_ANSWER_PATCH\}?")
     build = first(r"(?<![\w-])cargo\s+build\s.*--(?:frozen|locked)(?![\w-])")
     for what, at in (("downloads the archive of $EWW_COMMIT", fetch), ("checks its SHA-256", check),
                      ("extracts it", extract), ("applies $EWW_PATCH with git apply", apply),
+                     ("applies $EWW_ANSWER_PATCH with git apply", apply_late),
                      ("builds with cargo build --frozen or --locked", build)):
         if at is None:
             errs.append(f"build-eww.sh: no line that {what}")
-    if None not in (fetch, check, extract, apply, build) and not fetch < check < extract < apply < build:
+    if None not in (fetch, check, extract, apply, apply_late, build) and not (
+            fetch < check < extract < min(apply, apply_late) and max(apply, apply_late) < build):
         errs.append("build-eww.sh: download, digest check, extraction, patch and build are not in that order")
     if re.search(r"\|\s*(?:sudo\s+)?(?:ba|z|da)?sh(?![\w-])", code):
         errs.append("build-eww.sh: pipes something into a shell")
@@ -5060,10 +5098,11 @@ def eww_script_errors(text, patch_exists):
 EWW_GOOD_SCRIPT = """EWW_COMMIT=0123456789abcdef0123456789abcdef01234567
 EWW_ARCHIVE_SHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 EWW_PATCH=/ctx/patches/p.patch
+EWW_ANSWER_PATCH=/ctx/patches/eww-late-answer.patch
 curl -fsSL -o "$w/e.tar.gz" "https://example.org/eww/archive/$EWW_COMMIT.tar.gz"
 echo "$EWW_ARCHIVE_SHA256  $w/e.tar.gz" | sha256sum --check --strict
 tar -xzf "$w/e.tar.gz" -C "$w"
-git -C "$src" apply "$EWW_PATCH"
+git -C "$src" apply "$EWW_PATCH" "$EWW_ANSWER_PATCH"
 cargo fetch --locked
 cargo build --frozen --release
 """
@@ -5089,7 +5128,8 @@ EWW_SELF_TESTS = [
     ("the check after the extraction", "script", EWW_GOOD_SCRIPT.replace(
         'echo "$EWW_ARCHIVE_SHA256  $w/e.tar.gz" | sha256sum --check --strict\ntar -xzf "$w/e.tar.gz" -C "$w"\n',
         'tar -xzf "$w/e.tar.gz" -C "$w"\necho "$EWW_ARCHIVE_SHA256  $w/e.tar.gz" | sha256sum --check --strict\n'), True),
-    ("no patch", "script", EWW_GOOD_SCRIPT.replace('git -C "$src" apply "$EWW_PATCH"\n', ""), True),
+    ("no patch", "script", EWW_GOOD_SCRIPT.replace('git -C "$src" apply "$EWW_PATCH" "$EWW_ANSWER_PATCH"\n', ""), True),
+    ("the late-answer patch not applied", "script", EWW_GOOD_SCRIPT.replace(' "$EWW_ANSWER_PATCH"', ""), True),
     ("an unlocked build", "script", EWW_GOOD_SCRIPT.replace("cargo build --frozen", "cargo build"), True),
     ("a script piped into a shell", "script", EWW_GOOD_SCRIPT + "curl -fsSL https://example.org/x | sh\n", True),
     ("the good Containerfile", "Containerfile", EWW_GOOD_CONTAINERFILE, False),
@@ -5111,7 +5151,7 @@ def eww_rule(which, text, patch_exists):
 
 def cmd_eww_build(root):
     for case, which, text, must_fail in EWW_SELF_TESTS:
-        got = eww_rule(which, text, lambda rel: rel == "patches/p.patch")
+        got = eww_rule(which, text, lambda rel: rel in ("patches/p.patch", "patches/eww-late-answer.patch"))
         if bool(got) != must_fail:
             err(f"self-test '{case}': the check {'missed it' if must_fail else 'refused it'} ({'; '.join(got)})")
     if errors:
@@ -5128,7 +5168,7 @@ def cmd_eww_build(root):
             err(e)
     finish(f"{len(EWW_SELF_TESTS)} self-test cases judged right; the widget program comes from no package repository, "
            "and is built in its own stage on the image's base from a commit pinned by its full hash, a checked digest, "
-           "the repository's patch and the source's lock file")
+           "the repository's patches and the source's lock file")
 
 
 def main():
@@ -5166,6 +5206,8 @@ def main():
         cmd_eww_build(root)
     elif a.check == "arithmetic":
         cmd_arithmetic(root)
+    elif a.check == "game-pause":
+        cmd_game_pause(root)
     elif a.check == "png-size":
         cmd_png_size(a.args[0], int(a.args[1]), int(a.args[2]))
     else:

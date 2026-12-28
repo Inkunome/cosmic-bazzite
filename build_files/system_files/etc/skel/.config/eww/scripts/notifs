@@ -14,8 +14,11 @@ dir="${XDG_CACHE_HOME:-$HOME/.cache}/ink"; mkdir -p "$dir"; marker_file="$dir/no
 JQ='def v: if type=="object" then .data else . end;
     def items: if type=="object" then (.data // []) else . end | if ((.[0]? // null)|type)=="array" then .[0] else . end;
     [ items[]? | {id: ((.id // 0)|v), app: ((.app_name // ."app-name" // "")|v), summary: ((.summary // "")|v), body: ((.body // "")|v)} ]'
-active() { makoctl list -j 2>/dev/null | jq -c "$JQ" 2>/dev/null || echo '[]'; }
-history() { makoctl history -j 2>/dev/null | jq -c "$JQ" 2>/dev/null || echo '[]'; }
+# mako ARGUMENTS...: what makoctl prints, for at most 2 seconds, then it is killed (finding 0016): a poll that does not
+# end holds every other poll of the bar. The list is then empty until the next poll
+mako() { timeout -s KILL 2 makoctl "$@" </dev/null 2>/dev/null; }
+active() { mako list -j | jq -c "$JQ" 2>/dev/null || echo '[]'; }
+history() { mako history -j | jq -c "$JQ" 2>/dev/null || echo '[]'; }
 newest() { jq -r 'map(.id) | max // 0'; }
 
 case "${1:-json}" in
@@ -25,7 +28,7 @@ case "${1:-json}" in
         history | newest > "$marker_file"
         exit 0 ;;
     json)
-        dnd=false; makoctl mode 2>/dev/null | grep -qx do-not-disturb && dnd=true
+        dnd=false; mako mode | grep -qx do-not-disturb && dnd=true
         a=$(active); h=$(history)
         marker=$(cat "$marker_file" 2>/dev/null); top=$(newest <<<"$h")
         digits_only marker || marker=0

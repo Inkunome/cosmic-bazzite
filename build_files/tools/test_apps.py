@@ -2342,17 +2342,17 @@ class Close(Base):
 
     def test_closing_keeps_the_lock_of_the_session_commands(self):
         """As `dash close`: the close waits up to 2 s for the lock that orders the session's open and close commands,
-        closes without it when it stays held (and leaves it to its holder), removes one left over for more than 10 s,
+        closes without it when it stays held (and leaves it to its holder), removes one left over for more than 45 s,
         and releases the lock it took."""
         e = self.e
         e.app("zqxclose", "Zqxclose")
         lock = os.path.join(e.env["XDG_RUNTIME_DIR"], "ink-dash.lock.d")
-        for held in ("free", "held", "left over"):
+        for held in ("free", "held", "held for 36 s by a slow command", "left over"):
             with self.subTest(lock=held):
                 if held != "free":
                     os.mkdir(lock)
-                if held == "left over":
-                    t = time.time() - 20
+                if held not in ("free", "held"):
+                    t = time.time() - (60 if held == "left over" else 36)
                     os.utime(lock, (t, t))
                 e.set_state({}, launcher_open=True)
                 e.run("search", "zqxclose")
@@ -2362,13 +2362,13 @@ class Close(Base):
                 took = time.monotonic() - t0
                 self.started_args("zqxclose")
                 self.assertIn(CLOSE_ARGS, e.args("eww"))
-                self.assertEqual(os.path.isdir(lock), held == "held")
-                if held == "held":
+                self.assertEqual(os.path.isdir(lock), held.startswith("held"))
+                if held.startswith("held"):
                     self.assertGreaterEqual(took, 1.9)
                     os.rmdir(lock)
 
     def test_a_left_over_lock_is_removed_only_by_the_holder_of_its_removal(self):
-        """Finding L-3 of the re-check T-12: two commands that judge the same left-over lock (older than 10 s) could
+        """Finding L-3 of the re-check T-12: two commands that judge the same left-over lock (older than 45 s) could
         both remove it, the second removing the lock the first had just taken, and both hold it. A left-over lock is
         removed only while holding the flock of ink-dash.lock.reap in the runtime folder (which `dash` takes too):
         while another holds it, the close leaves the lock alone, waits its 2 s and closes without it; once it is free,
@@ -2379,7 +2379,7 @@ class Close(Base):
         run = e.env["XDG_RUNTIME_DIR"]
         lock = os.path.join(run, "ink-dash.lock.d")
         os.mkdir(lock)
-        t = time.time() - 20
+        t = time.time() - 60
         os.utime(lock, (t, t))
         e.set_state({}, launcher_open=True)
         q = e.search_q("zqxclose")
@@ -2391,7 +2391,7 @@ class Close(Base):
             self.assertGreaterEqual(time.monotonic() - t0, 1.9)
             self.assertIn(CLOSE_ARGS, e.args("eww"))
             self.assertTrue(os.path.isdir(lock))
-            self.assertLess(os.stat(lock).st_mtime, time.time() - 15, "the left-over lock was replaced")
+            self.assertLess(os.stat(lock).st_mtime, time.time() - 50, "the left-over lock was replaced")
         finally:
             os.close(reap)
         e.clear_log()
@@ -2412,7 +2412,7 @@ class Close(Base):
         for kind in ("writable by its group", "a link to such a file"):
             with self.subTest(kind=kind):
                 os.makedirs(lock, exist_ok=True)
-                t = time.time() - 20
+                t = time.time() - 60
                 os.utime(lock, (t, t))
                 path = reap if kind == "writable by its group" else target
                 with open(path, "w"):
@@ -2501,13 +2501,13 @@ class Close(Base):
         self.assertEqual(sorted(set(os.listdir(e.env["XDG_RUNTIME_DIR"])) - {"ink-apps-run", STUCK_MARK}), [])
 
     def test_an_unanswered_close_leaves_an_empty_mark_and_starts_nothing(self):
-        """R-50 as replaced on 2026-12-12: the close counts as carried out only when, within its 3 s, eww's main loop
+        """R-50 as replaced on 2026-12-12: the close counts as carried out only when, within its 6 s, eww's main loop
         answers a question about its open windows with a list that names the bar or the dock and not the launcher;
         otherwise the script leaves the fixed mark in the runtime folder, empty and its own, and starts no program to
         that end. Not carried out: a close that does not end, a close refused with the launcher still listed, a main
         loop that does not answer (eww 0.6's client then reports success with nothing: the reviewer's H-1 of the
         re-check T-12), a list without the bar and the dock. A main loop that is only slow answers in time and leaves
-        none; so do the windows of an upright screen, the dock and no bar (Q-25). The mark is left within about 3 s of
+        none; so do the windows of an upright screen, the dock and no bar (Q-25). The mark is left within about 6 s of
         the close, and the request that asks whether eww runs (ping, answered without the main loop) is never asked."""
         e = self.e
         e.app("zqxclose", "Zqxclose <b>x</b> \\n")
@@ -2519,7 +2519,7 @@ class Close(Base):
                 ("a list without the bar and the dock (the strip only)", {"bar": "strip-0: strip\n"}, True),
                 ("the windows of an upright screen: the dock, no bar (Q-25)",
                  {"bar": "dock-0: dock\nclock-0: clock-big\nwsd-0: ws-dock\n"}, False),
-                ("a slow main loop, answering within 3 s", {"active_empty": 6}, False)):
+                ("a slow main loop, answering within 6 s", {"active_empty": 25}, False)):
             with self.subTest(case=case):
                 if os.path.lexists(self.mark()):
                     os.unlink(self.mark())
@@ -2536,7 +2536,7 @@ class Close(Base):
                     self.assertEqual(e.run("launch", "zqxclose").returncode, 0)
                 else:
                     self.assertEqual(e.enter("zqxclose").returncode, 0)
-                self.assertLess(time.monotonic() - t0, 8)
+                self.assertLess(time.monotonic() - t0, 11)
                 self.assertNotIn(["ping"], e.args("eww"))
                 self.assertIn(["active-windows"], e.args("eww"))
                 self.started_args("zqxclose")
@@ -2578,12 +2578,22 @@ class Close(Base):
                 self.assert_mark(marked)
         e.nothing_started(self)
 
+    def test_a_click_is_given_the_time_of_its_close(self):
+        """eww stops a button's command at the widget's :timeout: one stopped before the end of its close would leave no
+        mark, and nothing would recover the session (R-50). The 2 s of the lock, the 6 s of the close, and room for the start."""
+        with open(WIDGETS, encoding="utf-8") as f:
+            widgets = f.read().split("(defwidget ")
+        limits = [re.search(r':timeout "(\d+)s"', w) for w in widgets if "scripts/apps launch " in w]
+        self.assertEqual(len(limits), 3)
+        for found in limits:
+            self.assertGreaterEqual(int(found[1]), 2 + load_module().CLOSE_WAIT + 4)
+
     def test_which_windows_show_a_carried_out_close(self):
         """R-50 as replaced on 2026-12-12: the windows that show a close was carried out are the bar and the dock of the
         session's layout as scripts/screens opens them, one per screen (the window `bar` with the id bar-N, the window
         `dock` with the id dock-N, N in ASCII digits), each matched as a whole name, never as a part of one; the
         launcher's window in the answer, under any id, makes it not carried out. The judgement itself, on the answers
-        given to it (the close and the questions are stand-ins in the process, its 3 s cut to 0.3 s)."""
+        given to it (the close and the questions are stand-ins in the process, its 6 s cut to 0.3 s)."""
         mod = load_module()
         mod.CLOSE_WAIT = 0.3
 
@@ -2652,7 +2662,7 @@ class Close(Base):
         e.clear_log()
         t0 = time.monotonic()
         self.assertEqual(e.run("launch", q).returncode, 0)
-        self.assertLess(time.monotonic() - t0, 8)
+        self.assertLess(time.monotonic() - t0, 11)
         self.started_args("zqxclose")
         self.assertEqual(e.calls("eww"), [])
         self.assert_mark(True)

@@ -22,6 +22,7 @@
 # scripts-read-as-they-run (R-56) and dock-starts-detached (R-57); OLD_CHECK_T24=<check-look.py of 40299af> also runs
 # with that copy the forms marked `old`, which it must accept. Added by plan 0009 T-26: first-line-and-locale (R-58, R-59, and the smaller points of the
 # re-check T-25) and files-read; OLD_CHECK_T26=<check-look.py of 247fcb7> does the same there.
+# Feature 0017: game-pause (R-27, R-29: which polls of eww.yuck stop while the variable `game` is true).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -49,8 +50,10 @@ for _ in range(max(nth, 1)):
     at = s.index(old, at + 1)
 open(p, "w").write(s[:at] + new + s[at + len(old):])' "$@" || no "the edit above could not be made"
 }
-# the first launcher's search field (eww.yuck line 500), once converted
+# the first launcher's search field, once converted
 SEARCH='~/.config/eww/scripts/apps search \"$1\""'
+# the place of that command as the check prints it: the line of the first search field
+SEARCH_AT="eww\\.yuck:$(grep -n -m1 -F "$SEARCH" "$root/$EWW/eww.yuck" | cut -d: -f1):"
 
 # the check as it is; since plan 0009 T-3 its pending list is empty, so "converted" (the name the cases below use for the
 # check with an empty pending list) is the same check; "pending" is the check given two pending entries again, so that
@@ -118,7 +121,7 @@ for form in "'{}'" '{}' '\"{}\"' '{0}' "'{0}'"; do
     fresh_converted
     edit "$(Y)" "$SEARCH" "~/.config/eww/scripts/apps search $form\"" 1
     check converted
-    refused "the launcher's search field given the placeholder $form" 'eww\.yuck:500: :onchange of \(input\) in widget launcher: \[R-28\]'
+    refused "the launcher's search field given the placeholder $form" "$SEARCH_AT"' :onchange of \(input\) in widget launcher: \[R-28\]'
 done
 fresh_converted
 edit "$(Y)" 'brightnessctl -q set \"$1%\""))
@@ -272,9 +275,7 @@ case "${1:-toggle}" in'
 check converted
 refused "scripts/dash runs eval" 'scripts/dash: \[R-31\] line [0-9]+: eval runs a command string built at run time'
 fresh_converted
-edit "$(S dash)" 'swaymsg -q mode default
-           timeout 3' 'swaymsg -q "mode $2"
-           timeout 3'
+edit "$(S dash)" 'close) swaymsg -q mode default' 'close) swaymsg -q "mode $2"'
 check converted
 refused "scripts/dash hands the window manager a value" 'scripts/dash: \[R-31\] line [0-9]+: hands the window manager a value built at run time'
 fresh_converted
@@ -493,11 +494,11 @@ case_ value-text
 fresh_converted
 edit "$(Y)" "$SEARCH" '~/.config/eww/scripts/apps search \"$1\"; eval \"$1\""' 1
 check converted
-refused "the search field's command with a second command" 'eww\.yuck:500: :onchange of \(input\).*\[value-text\]'
+refused "the search field's command with a second command" "$SEARCH_AT"' :onchange of \(input\).*\[value-text\]'
 fresh_converted
 edit "$(Y)" "$SEARCH" 'xdg-open \"$1\""' 1
 check converted
-refused "the search field's text given to a program that is not a script" 'eww\.yuck:500: :onchange of \(input\).*\[value-text\]'
+refused "the search field's text given to a program that is not a script" "$SEARCH_AT"' :onchange of \(input\).*\[value-text\]'
 
 case_ positional
 fresh_converted
@@ -586,7 +587,7 @@ for form in '~/.config/eww/scripts/audio set sink \"$1\"' '~/.config/eww/scripts
     fresh_converted
     edit "$(Y)" "$SEARCH" "$form\"" 1
     check converted
-    refused "the search field's command: $form" 'eww\.yuck:500: :onchange of \(input\) in widget launcher: \[R-42\]'
+    refused "the search field's command: $form" "$SEARCH_AT"' :onchange of \(input\) in widget launcher: \[R-42\]'
 done
 fresh_converted
 edit "$(Y)" ':onaccept "setsid -f ~/.config/eww/scripts/apps run \"$1\"")' ':onaccept "setsid -f ~/.config/eww/scripts/apps search \"$1\"")' 1
@@ -817,7 +818,7 @@ byte_form old "a null at the end of the first line" $E/audio '#!/bin/bash\n' '#!
 byte_form old "a byte that is not UTF-8" $E/power '#!/bin/bash\n' '#!/bin/bash\n# \xff\n' 'line 2: a byte that is not valid UTF-8 \(0xff\)'
 byte_form old "a coding line" $E/privacy 'python3\n' 'python3\n#coding=utf-7\n' 'line 2: a coding line'
 byte_form old "a carriage return" usr/bin/ink-sync '#!/bin/bash\n' '#!/bin/bash\n: \r\n' 'line 2: a carriage return'
-byte_form old "a coding line" usr/bin/ink-lock 'python3\n' 'python3\n# coding: utf-7\n' 'line 2: a coding line'
+byte_form old "a coding line" usr/bin/ink-lock '-I\n' '-I\n# coding: utf-7\n' 'line 2: a coding line'
 byte_form old "a carriage return in a file that only its name says a script" etc/profile.d/ink-ssh.sh '\n' '\r\n' 'line 1: a carriage return'
 fresh_converted
 ln -s nowhere "$(S extra)"
@@ -901,12 +902,16 @@ script_form old "a locale in a script that only this rule reads" $E/power "$B" "
 script_form old "the locale of one command" $E/audio 'LC_ALL=C awk' 'LC_ALL=fr_FR awk' '\[R-59\] line [0-9]+: LC_ in a form'
 script_form old "a locale in a sourced file" etc/profile.d/ink-ssh.sh '# the user' 'export LC_ALL=zh_CN.gb18030
 # the user' '\[R-59\] line 1: '
-script_form old "a locale given to what a python script starts" usr/bin/ink-lock 'import glob, json, os, re, shlex, subprocess, sys
-' 'import glob, json, os, re, shlex, subprocess, sys
+script_form old "a locale given to what a python script starts" usr/bin/ink-lock 'import sys
+import time
+' 'import sys
+import time
 os.environ["LC_ALL"] = "zh_CN.gb18030"
 ' '\[R-59\] line [0-9]+: LC_ in a form'
-script_form old "the same, its name by an escape" usr/bin/ink-lock 'import glob, json, os, re, shlex, subprocess, sys
-' 'import glob, json, os, re, shlex, subprocess, sys
+script_form old "the same, its name by an escape" usr/bin/ink-lock 'import sys
+import time
+' 'import sys
+import time
 os.environ["LC\x5fALL"] = "zh_CN.gb18030"
 ' '\[R-59\] line [0-9]+: the name of a locale variable written in pieces'
 # the reproduction M-1 runs its hidden line where that locale is installed; M-2 runs the other file. With no
@@ -1051,6 +1056,34 @@ arith
 accepted "a size checked by the signed guard (the check cannot tell a size from a coordinate: a stated limit)"
 rm -rf "$tmp/a"
 
+case_ game-pause
+# feature 0017 R-27, R-29: the polls of the notification list and of the quick settings stop while `game` is true, and
+# no other one does, the privacy indicator's least of all
+pause_check() { python3 -I "$tmp/tools/real.py" --root "$tmp/r" game-pause >"$tmp/out" 2>&1; }
+pause_refused() {   # pause_refused WHAT REASON: the check fails on the edited copy and says REASON
+    if pause_check; then no "$1: accepted"
+    elif grep -qF -- "$2" "$tmp/out"; then ok "$1: refused"
+    else no "$1: refused for another reason: $(tr '\n' ' ' <"$tmp/out")"; fi
+}
+fresh
+if pause_check; then ok "eww.yuck as it is: accepted"; else no "eww.yuck as it is: $(tr '\n' ' ' <"$tmp/out")"; fi
+for name in priv clock bat sink src; do
+    fresh; edit "$(Y)" "(defpoll $name " "(defpoll $name :run-while {!game} "
+    if [[ $name == priv ]]; then pause_refused "the privacy indicator given the pause" "priv must have no :run-while"
+    else pause_refused "the poll '$name' given the pause" "the poll '$name' must not stop in a game"; fi
+done
+fresh; edit "$(Y)" "(defpoll priv " "(defpoll priv :run-while {vol_pop} "
+pause_refused "the privacy indicator given any condition" "priv must have no :run-while"
+for name in nt qs; do
+    fresh; edit "$(Y)" "(defpoll $name :interval \"$([[ $name == nt ]] && echo 2s || echo 3s)\" :run-while {!game}" \
+        "(defpoll $name :interval \"2s\""
+    pause_refused "the poll '$name' without the pause" "the poll '$name' must have :run-while {!game}"
+done
+fresh; edit "$(Y)" '(defpoll nt :interval "2s" :run-while {!game}' '(defpoll nt :interval "2s" :run-while {game}'
+pause_refused "the pause inverted" "the poll 'nt' must have :run-while {!game}"
+fresh; edit "$(Y)" '(defvar game false)' '(defvar game true)'
+pause_refused "a session that starts in a game" "(defvar game false)"
+
 case_ arithmetic-on-window-manager-output
 # R-46: the two scripts that split the window manager's output into fields, run with an output whose name holds a space
 # and an arithmetic subscript that would create a marker file; the window manager, eww and the screens script are stubs
@@ -1097,6 +1130,18 @@ if [[ -n ${OLD_SCRIPTS:-} ]]; then   # the same on the scripts before plan 0009 
     done
 fi
 rm -rf "$tmp/w"
+
+case_ eww-build-applies-each-patch
+# the build's script must apply the late-answer patch (finding 0014): `eww-build` on a copy of the files it reads
+mkdir -p "$tmp/e/build_files"
+cp "$root/Containerfile" "$tmp/e/"
+cp -r "$root/build_files/build.sh" "$root/build_files/build-eww.sh" "$root/build_files/patches" "$tmp/e/build_files/"
+eww_build() { rc=0; python3 -I "$here/check-look.py" --root "$tmp/e" eww-build >"$tmp/out" 2>&1 || rc=$?; }
+eww_build
+accepted "the repository's build of the widget program"
+edit "$tmp/e/build_files/build-eww.sh" ' "$EWW_ANSWER_PATCH"' ''
+eww_build
+refused "the late-answer patch not applied" 'no line that applies [$]EWW_ANSWER_PATCH'
 
 echo
 if ((failures)); then

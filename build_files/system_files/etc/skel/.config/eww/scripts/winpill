@@ -78,8 +78,14 @@ rt_open() {
     return "$r"
 }
 # ── end of the session's runtime folder ──
-# what this script keeps in the runtime folder (feature 0009 R-54): where it last placed the buttons (ink-winpill.last),
-# the lock of a placing (ink-winpill.lock) and the lock of the watcher (ink-winpill.watch). With no usable runtime
+# feature 0017: the game mode's mark, a regular file of the runtime folder that another program writes and removes;
+# with no usable runtime folder there is none
+game_quiet() { in_runtime game_quiet_here; }
+# shellcheck disable=SC2329 # run through in_runtime
+game_quiet_here() { rt_usable ink-game-mode.quiet && [[ -f ink-game-mode.quiet ]]; }
+# what this script keeps in the runtime folder (feature 0009 R-54): where it last placed the buttons (ink-winpill.last,
+# which says `quiet` once they are taken away for a game), the lock of a placing (ink-winpill.lock) and the lock of the
+# watcher (ink-winpill.watch). With no usable runtime
 # folder: the buttons are placed again at every look, two placings are not kept from running at once, and a second
 # watcher is not kept from starting
 LAST=ink-winpill.last
@@ -93,7 +99,16 @@ monitor_of() { "$dir/screens" map | awk -v o="$1" '$1 == o {print $2}'; }
 show() { ( if rt_open 9 ink-winpill.lock; then flock -w 3 9 || exit 0; fi; show_now ); }
 
 show_now() {
-    local info out ox oy tx tw ty tl xl xr y want mon
+    local info out ox oy tx tw ty tl xl xr y want mon open
+    # feature 0017 R-27: in a game no position is looked up and the buttons are taken away once (the record says so to
+    # every process that places them); the first look after the mark is gone places them again (R-28). The record is
+    # written only once the widget program answers that they are gone: a close that failed is asked again at the next look
+    if game_quiet; then
+        [[ $(rt_read "$LAST") == quiet ]] && return
+        eww close winpill-l winpill-r 9>&- >/dev/null 2>&1
+        open=$(timeout 2 eww active-windows 9>&- 2>/dev/null) && ! grep -q '^winpill-[lr]:' <<<"$open" && rt_write "$LAST" quiet
+        return
+    fi
     # The buttons go on the TOP title bar of the focused window: with groups inside groups (a tabbed group in a tabbed
     # group) there are several bars one under the other, and it is the first that counts. Walk down from the screen to the
     # focused window, take the first tabbed / stacked container on the way and the tab of the next node in it.
@@ -129,11 +144,12 @@ show_now() {
     want="$out $xl $xr $y"
     [[ $(rt_read "$LAST") == "$want" ]] && eww active-windows 2>/dev/null | grep -q '^winpill-r:' && return
     mon=$(monitor_of "$out"); [[ -n $mon ]] || return
-    # `eww open` starts a daemon of its own when none answers (while eww restarts): that one would race the real one
+    # nothing is opened while no widget program answers (eww restarts), and an opening never starts one (finding 0014)
     timeout 2 eww ping >/dev/null 2>&1 || return 0
     eww close winpill-l winpill-r 9>&- >/dev/null 2>&1
-    eww open winpill-l --arg "mon=$mon" --pos "${xl}x${y}" --size "${BW}x${H}" 9>&- >/dev/null 2>&1 &&
-        eww open winpill-r --arg "mon=$mon" --pos "${xr}x${y}" --size "${BW}x${H}" 9>&- >/dev/null 2>&1 && rt_write "$LAST" "$want"
+    rt_remove "$LAST"   # an opening that fails half way must not leave `quiet` as the record of a button on screen
+    eww --no-daemonize open winpill-l --arg "mon=$mon" --pos "${xl}x${y}" --size "${BW}x${H}" 9>&- >/dev/null 2>&1 &&
+        eww --no-daemonize open winpill-r --arg "mon=$mon" --pos "${xr}x${y}" --size "${BW}x${H}" 9>&- >/dev/null 2>&1 && rt_write "$LAST" "$want"
 }
 
 lowest_free() { local n=1 used; used=$(swaymsg -t get_workspaces -r | jq -r '.[].num'); while grep -qx "$n" <<<"$used"; do n=$((n + 1)); done; echo "$n"; }
